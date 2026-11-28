@@ -160,7 +160,7 @@ What mcp-rs creates:
 
 | Resource | Details |
 |---|---|
-| NetworkPolicy `mcp-rs-plugin-deny-all` | Created once per namespace when `network = "none"`. Blocks all traffic to and from pods labeled `mcp-rs.network=none` |
+| NetworkPolicy `mcp-rs-plugin-deny-all` | Created once per namespace when `network = "none"` or `"allowlist"`. Blocks all traffic to and from pods labeled `mcp-rs.network=none` |
 | Job `mcp-rs-<plugin name>-<random>` | `backoffLimit: 0` (never restarted), deleted by Kubernetes 60 seconds after it finishes |
 | Secret (same name as the Job) | Only when `env` is set (or `network = "allowlist"`). Owned by the Job from the moment it is created: mcp-rs creates the Job suspended, then the Secret, then resumes the Job. If the Job is gone, Kubernetes deletes the Secret |
 | Pod `<Job name>-egress` and NetworkPolicies `<Job name>` and `<Job name>-egress` | Only when `network = "allowlist"` (see below). Owned by the Job, like the Secret |
@@ -174,11 +174,13 @@ The plugin's pod runs with:
 | `readOnlyRootFilesystem`, `/tmp` as a 64 Mi in-memory `emptyDir` | Only `/tmp` is writable |
 | `resources.limits` | Memory 512Mi and CPU 500m |
 | `automountServiceAccountToken: false`, `enableServiceLinks: false` | No access token for the Kubernetes API, and no environment variables describing the cluster's services (Kubernetes still sets the API server's address, such as `KUBERNETES_SERVICE_HOST`) |
-| Label `mcp-rs.network=none` | Covered by the NetworkPolicy above (only when `network = "none"`) |
+| Label `mcp-rs.network=none` | Covered by the NetworkPolicy above (unless `network = "allow"`) |
 
 When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl delete` on the Job and the Secret (and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies) and waits up to 10 seconds for it to finish. A tool call still in progress when mcp-rs exits ends with an error. If mcp-rs is killed, the plugin's standard input closes, the plugin exits, and Kubernetes deletes the Job 60 seconds later.
 
-> **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` and `network = "allowlist"` have no effect. Check with your cluster administrator.
+> **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network, kindnet, from kind v0.24.0; v0.23.0 and earlier do not enforce it). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` and `network = "allowlist"` have no effect. Check with your cluster administrator.
+>
+> NetworkPolicies add up: a pod may receive or send whatever any policy that selects it allows. If another NetworkPolicy in the namespace selects the plugin's pod (for example, one with an empty `podSelector` that allows all outgoing traffic), the plugin can also send that traffic, and `network = "none"` and `network = "allowlist"` no longer limit it. Use a namespace for plugins in which no other policy allows their pods to send traffic.
 >
 > Even where it is enforced, traffic between a pod and the node it runs on may still be allowed: Kubernetes leaves this to the network plugin. For example, on a single-node kind cluster, the plugin can still open a connection to the API server, which runs on the same node. The plugin has no service account token, so the API server treats it as an anonymous user.
 
@@ -226,9 +228,9 @@ allowed_hosts = ["api.example.com:443"]
 
 mcp-rs then, before the plugin's pod starts (the Job is created suspended):
 
-1. starts the egress proxy (`mcp-rs egress-proxy`) in a pod of its own, `<Job name>-egress`, with the same restrictions as the plugin (not root, no capabilities, read-only, no service account token), and waits until it listens
-2. creates a NetworkPolicy for the plugin's pod that blocks all incoming traffic and allows outgoing traffic only to the proxy's pod on port 3128. The plugin cannot reach anything else, not even the cluster's DNS server
-3. creates a NetworkPolicy for the proxy's pod that accepts connections only from this plugin's pod. The proxy's own outgoing traffic is not limited by a NetworkPolicy: the proxy decides where to connect, and does not connect to non-public addresses (such as other pods, services and nodes)
+1. starts the egress proxy (`mcp-rs egress-proxy`) in a pod of its own, `<Job name>-egress`, with the same restrictions as the plugin (not root, no capabilities, read-only, no service account token), and waits until it listens (on IPv6 and IPv4, whichever the node supports)
+2. labels the plugin's pod for `mcp-rs-plugin-deny-all` (as with `network = "none"`), and creates a NetworkPolicy for it that allows outgoing traffic only to the proxy's pod on port 3128. Unless another policy allows more (see above), the plugin cannot reach anything else, not even the cluster's DNS server. Because `mcp-rs-plugin-deny-all` stays, the plugin's traffic stays blocked even if this policy is deleted before the pod has stopped
+3. creates a NetworkPolicy for the proxy's pod that accepts connections only from this plugin's pod. mcp-rs does not limit the proxy's own outgoing traffic: the proxy decides where to connect, and does not connect to non-public addresses (such as other pods, services and nodes). If a policy in the namespace blocks outgoing traffic of all pods, allow the proxy's pod (label `mcp-rs.egress-proxy`) to send to the cluster's DNS server (port 53) and to the ports in `allowed_hosts`; otherwise the plugin's requests fail
 4. sets `HTTPS_PROXY` and `HTTP_PROXY` (and the lower-case names) of the plugin to the proxy's pod IP address (in the Job's Secret, with `env`), and resumes the Job
 
 The proxy runs in a separate pod, not in the plugin's pod, because a NetworkPolicy applies to a whole pod and cannot tell its containers apart. The proxy's pod and both NetworkPolicies are owned by the Job, so Kubernetes deletes them with it. The proxy's messages, including each allowed and refused connection, are in its pod's log: `kubectl logs <Job name>-egress`.

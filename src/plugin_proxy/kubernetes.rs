@@ -259,6 +259,12 @@ fn is_allowlist(kubernetes: &PluginKubernetesConfig) -> bool {
     kubernetes.network.as_deref() == Some(ALLOWLIST_NETWORK)
 }
 
+/// すべて拒否するNetworkPolicy（`mcp-rs-plugin-deny-all`）の対象にするか
+/// （`none`と`allowlist`）
+fn needs_deny_all(kubernetes: &PluginKubernetesConfig) -> bool {
+    kubernetes.network.as_deref().unwrap_or("none") != "allow"
+}
+
 fn egress_proxy_image(kubernetes: &PluginKubernetesConfig) -> String {
     kubernetes
         .egress_proxy_image
@@ -330,8 +336,14 @@ fn egress_manifests(
     let port = crate::egress_proxy::LISTEN_PORT;
     let proxy_selector = json!({ "matchLabels": { EGRESS_PROXY_LABEL: instance } });
     let plugin_selector = json!({ "matchLabels": { INSTANCE_LABEL: instance } });
+    // PodのIPはIPv6のこともある（IPv6のクラスター・IPv6が先のデュアル
+    // スタック）。`[::]`と`0.0.0.0`の両方を渡し、待ち受けられた方で待ち受ける
+    // （#830のレビュー。`0.0.0.0`を後にするのは、`--listen`を1つしか受けない
+    // 前の版のプロキシのイメージでも、IPv4では今までどおり動くように）
     let mut args = vec![
         crate::egress_proxy::SUBCOMMAND.to_string(),
+        "--listen".to_string(),
+        format!("[::]:{}", port),
         "--listen".to_string(),
         format!("0.0.0.0:{}", port),
     ];
@@ -481,7 +493,11 @@ fn job_manifest(
 ) -> Value {
     let user = kubernetes.run_as_user.unwrap_or(DEFAULT_RUN_AS_USER);
     let mut pod_labels = labels.clone();
-    if kubernetes.network.as_deref().unwrap_or("none") == "none" {
+    // allowlistでも、すべて拒否するNetworkPolicyの対象にする。NetworkPolicyの
+    // 許可は足し合わせなので、プロキシへの送信はこのプラグイン用の
+    // NetworkPolicyで許す。後片付けで、Podが止まるより先にそれが消えても、
+    // すべて拒否する方が残る（#830のレビュー）
+    if needs_deny_all(kubernetes) {
         pod_labels.insert(NETWORK_LABEL.into(), json!("none"));
     }
 
@@ -607,7 +623,7 @@ pub(super) async fn prepare(
         kubernetes.network.as_deref().unwrap_or("none")
     );
 
-    if kubernetes.network.as_deref().unwrap_or("none") == "none" {
+    if needs_deny_all(kubernetes) {
         kubectl
             .run(
                 &strings(&["apply", "-f", "-"]),
@@ -685,9 +701,13 @@ pub(super) async fn prepare(
                             e
                         )
                     })?;
-                let proxy_ip =
-                    wait_for_egress_proxy(&kubectl, &egress_proxy_name(&name), start_timeout)
-                        .await?;
+                // ここまでにかかった時間も、`start_timeout`に含める（#830のレビュー）
+                let proxy_ip = wait_for_egress_proxy(
+                    &kubectl,
+                    &egress_proxy_name(&name),
+                    start_timeout.saturating_sub(started.elapsed()),
+                )
+                .await?;
                 secret_env.extend(proxy_env(&proxy_ip));
             }
             kubectl
@@ -1040,10 +1060,12 @@ mod tests {
         assert!(validate(&config, &kubernetes).is_ok());
         let labels = labels("p", "x");
         let job = job_manifest(&config, &kubernetes, "n", &labels, true);
-        // 拒否のNetworkPolicyの対象にはしない（このプラグイン用のものを作る）
-        assert!(job["spec"]["template"]["metadata"]["labels"]
-            .get(NETWORK_LABEL)
-            .is_none());
+        // すべて拒否するNetworkPolicyの対象にもする（このプラグイン用のものが
+        // 先に消えても、送信は止まったまま）
+        assert_eq!(
+            job["spec"]["template"]["metadata"]["labels"][NETWORK_LABEL],
+            json!("none")
+        );
         assert_eq!(job["spec"]["suspend"], json!(true));
     }
 
@@ -1103,6 +1125,8 @@ mod tests {
             container["args"],
             json!([
                 "egress-proxy",
+                "--listen",
+                "[::]:3128",
                 "--listen",
                 "0.0.0.0:3128",
                 "--allow",

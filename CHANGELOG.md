@@ -38,8 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   しか選べなかった
   - プロキシ（`mcp-rs egress-proxy`）は、プラグインとは別のPod（`<Job名>-egress`）で
     動かす。NetworkPolicyはPodの中のコンテナを分けられないため
-  - プラグインのPodは、NetworkPolicyで、受信をすべて拒否し、送信はプロキシのPodの
-    3128番だけにする（クラスターのDNSにもつながない）。プロキシのPodは、その
+  - プラグインのPodは、`network = "none"`と同じすべて拒否するNetworkPolicyの対象にし、
+    さらに送信をプロキシのPodの3128番にだけ許すNetworkPolicyを作る（クラスターの
+    DNSにもつながない）。後片付けで、Podが止まるより先に許す方が消えても、
+    すべて拒否する方が残る。プロキシのPodは、その
     プラグインのPodからだけ受ける。プラグインには、プロキシのPodのIPを
     `HTTPS_PROXY`等で（Secretで）教える
   - Jobを一時停止で作り、プロキシのPodとNetworkPolicyを作ってプロキシが待ち受けを
