@@ -3683,6 +3683,8 @@ for line in sys.stdin:
             image_pull_policy: None,
             start_timeout_seconds: None,
             kubectl_command: None,
+            allowed_hosts: None,
+            egress_proxy_image: None,
         }
     }
 
