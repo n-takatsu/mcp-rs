@@ -669,7 +669,10 @@ pub(super) async fn prepare(
         then: None,
     });
     let started = Instant::now();
-    let result = async {
+    // 作るところからPodを待つまでの全体を、`start_timeout`で打ち切る（PR #831の
+    // レビュー。`kubectl`の1回ごとの待ち時間は、残りの時間より長いことがある）。
+    // 打ち切ったら、実行中の`kubectl`は止まり、`cleanup`が後片付けをする
+    let result = tokio::time::timeout(start_timeout, async {
         let uid = kubectl
             .run(
                 &strings(&["create", "-f", "-", "-o", "jsonpath={.metadata.uid}"]),
@@ -737,8 +740,14 @@ pub(super) async fn prepare(
         // プロキシを待った分も含めて、`start_timeout`に収める
         let remaining = start_timeout.saturating_sub(started.elapsed());
         wait_for_running_pod(&kubectl, &instance, remaining).await
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "the plugin did not start within {} seconds (start_timeout_seconds)",
+            start_timeout.as_secs()
+        ))
+    });
     // 失敗なら、`cleanup`が落ちるときに消す
     let pod = result?;
     let cleanup = cleanup.disarm();
