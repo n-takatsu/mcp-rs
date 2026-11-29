@@ -64,6 +64,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // 設定ファイルのプラグインを管理する・レジストリから探す（#616）。
+    // サーバーは起動しない
+    if args.get(1).map(String::as_str) == Some(mcp_rs::plugin_command::SUBCOMMAND) {
+        if let Err(e) = mcp_rs::plugin_command::run(&args[2..]).await {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // 設定を確かめる（#565）。サーバーは起動しない
     if args.get(1).map(String::as_str) == Some(mcp_rs::check::SUBCOMMAND) {
         match mcp_rs::check::run(&args[2..]).await {

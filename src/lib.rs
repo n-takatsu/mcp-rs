@@ -20,6 +20,7 @@ pub mod handlers;
 pub mod init;
 pub mod logging;
 pub mod mcp;
+pub mod plugin_command;
 pub mod plugin_proxy;
 pub(crate) mod private_file;
 pub mod security;

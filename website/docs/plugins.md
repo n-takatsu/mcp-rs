@@ -43,6 +43,25 @@ env = { EXAMPLE_API_KEY = "${EXAMPLE_API_KEY}" }
 - `command`: The executable to start. For a script, give the interpreter as `command` and the script in `args` (for example, `command = "node"`, `args = ["server.js"]`). A name without a folder (such as `node`) is looked up in `PATH`. A relative path with a folder (such as `./server` or `bin/server.exe`) is relative to the folder of the config file (v0.29.0 and later; up to v0.28.0, to the folder mcp-rs was started in, which in Claude Code is the folder you opened). `working_dir` works the same way. In a container or on Kubernetes, both are paths inside the container and are not changed
 - `env`: The only environment variables the plugin receives. `${VAR}` is replaced with mcp-rs's own environment variable. If `VAR` is not set, that entry is not passed at all
 
+## Managing plugins from the command line
+
+From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, and searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins:
+
+```sh
+mcp-rs plugin list                 # name, enabled or not, how it runs, image or command
+mcp-rs plugin disable example      # enabled = false
+mcp-rs plugin enable example       # enabled = true
+mcp-rs plugin remove example       # removes the [[plugins]] entry, with [plugins.container] and the other tables under it
+mcp-rs plugin search filesystem    # --limit <n> (default 10), --registry <url>
+```
+
+- `list`, `enable`, `disable` and `remove` use the config file given with `--config <path>`; without it, the file in `MCP_RS_CONFIG`, or `~/.config/mcp-rs/config.toml`. Use the file your MCP client uses (see [Before you add a plugin](#before-you-add-a-plugin))
+- `enable`, `disable` and `remove` keep the comments in the config file, and keep the previous file as a backup copy next to it (`config.toml.bak-<date>-<time>`), like `mcp-rs init`. They do not write anything when nothing changes. While replacing the file, they lock `.config.toml.mcp-rs-lock` next to it, so two commands run at the same time do not undo each other's change (`mcp-rs init` and `mcp-rs database-keyring set` use the same lock). If another command holds the lock for more than 10 seconds, they stop with an error instead of waiting. The lock file stays; it is empty and safe to leave
+- `list` shows a process plugin's command and the number of its arguments, not the arguments themselves, so a token written in `args` does not end up in the terminal or its logs
+- mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) after a change
+- `search` does not change the config file. For each server, it shows the packages it can be started from (for example `npm`, `pypi`, or a Docker image, which can run in [`[plugins.container]`](#running-a-plugin-in-a-container)) and the environment variables it requires. mcp-rs starts plugins over standard input/output only, so servers offered only over HTTP (remote) cannot be used as plugins. To use one, add `[[plugins]]` by hand as described above
+- Anyone can publish to the MCP Registry, and mcp-rs does not check the servers there. A plugin runs someone else's program: prefer running it in a container, with `network = "none"` or [`"allowlist"`](#reaching-only-some-hosts), and read [What mcp-rs enforces](#what-mcp-rs-enforces)
+
 ## Running a plugin in a container
 
 Add a `[plugins.container]` section after the `[[plugins]]` entry. mcp-rs then starts the plugin with `docker run -i` and talks to it over standard input/output, the same way as a child process.
