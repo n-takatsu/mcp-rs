@@ -185,38 +185,78 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// `mcp-rs egress-proxy --listen <addr> --allow <host:port>...`
+/// `mcp-rs egress-proxy --listen <addr>... --allow <host:port>...`
+///
+/// `--listen`は何度でも書ける。待ち受けられたアドレスすべてで待ち受け、
+/// 1つも待ち受けられなければ失敗する（#830のレビュー。Kubernetesでは、
+/// `[::]`（IPv6のクラスター。Linuxでは IPv4も受ける）と`0.0.0.0`（IPv6が
+/// 無効なノード）の両方を渡す。`[::]`がIPv4も受けると、`0.0.0.0`は使用中で
+/// 待ち受けられないが、それでよい）
 pub async fn run(args: &[String]) -> Result<(), String> {
-    let mut listen: SocketAddr = ([0, 0, 0, 0], LISTEN_PORT).into();
+    let mut listen: Vec<SocketAddr> = Vec::new();
     let mut allow = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--listen" => {
-                listen = rest
-                    .next()
-                    .and_then(|addr| addr.parse().ok())
-                    .ok_or("--listen needs an address such as 0.0.0.0:3128")?;
+                listen.push(
+                    rest.next()
+                        .and_then(|addr| addr.parse().ok())
+                        .ok_or("--listen needs an address such as 0.0.0.0:3128")?,
+                );
             }
             "--allow" => allow.push(rest.next().ok_or("--allow needs host:port")?.clone()),
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
+    if listen.is_empty() {
+        listen.push(([0, 0, 0, 0], LISTEN_PORT).into());
+    }
     let policy = Policy::new(parse_allowed_hosts(&allow)?);
-    let listener = TcpListener::bind(listen)
-        .await
-        .map_err(|e| format!("could not listen on {listen}: {e}"))?;
+    let mut listeners = Vec::new();
+    let mut errors = Vec::new();
+    for address in &listen {
+        match TcpListener::bind(address).await {
+            Ok(listener) => listeners.push(listener),
+            Err(e) => errors.push(format!("could not listen on {address}: {e}")),
+        }
+    }
+    if listeners.is_empty() {
+        return Err(errors.join("; "));
+    }
+    for error in &errors {
+        // ほかのアドレスでは待ち受けている（`[::]`がIPv4も受けると、
+        // `0.0.0.0`は使用中になる）
+        eprintln!("not also listening: {error}");
+    }
     println!("{READY_LINE}");
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    serve(listener, policy).await;
+    serve_all(listeners, policy).await;
     Ok(())
 }
 
 /// 待ち受けて、接続ごとに中継する
 pub async fn serve(listener: TcpListener, policy: Policy) {
+    serve_all(vec![listener], policy).await;
+}
+
+/// いくつかのアドレスで待ち受ける。同時の接続の上限は、全体で1つ
+async fn serve_all(listeners: Vec<TcpListener>, policy: Policy) {
     let policy = Arc::new(policy);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let mut tasks = tokio::task::JoinSet::new();
+    for listener in listeners {
+        tasks.spawn(accept_loop(listener, policy.clone(), slots.clone()));
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    policy: Arc<Policy>,
+    slots: Arc<tokio::sync::Semaphore>,
+) {
     loop {
         let Ok((client, _)) = listener.accept().await else {
             continue;
@@ -233,6 +273,9 @@ pub async fn serve(listener: TcpListener, policy: Policy) {
         });
     }
 }
+
+/// 要求を送らずに閉じた接続の`Refusal::status`（応答もログもしない）
+const CLOSED_WITHOUT_REQUEST: &str = "";
 
 /// 中継を断った理由（応答の状態コードと、ログの文）
 struct Refusal {
@@ -263,6 +306,7 @@ async fn handle(mut client: TcpStream, policy: &Policy) {
             eprintln!("allowed CONNECT {target}");
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         }
+        Err(refusal) if refusal.status == CLOSED_WITHOUT_REQUEST => {}
         Err(refusal) => {
             eprintln!("refused: {}", refusal.reason);
             let body = format!("{}\n", refusal.reason);
@@ -372,6 +416,11 @@ async fn read_head(client: &mut TcpStream) -> Result<(String, Vec<u8>), Refusal>
             )
         })?;
         if read == 0 {
+            if buffer.is_empty() {
+                // 何も送らずに閉じた（KubernetesのreadinessProbeのtcpSocket等）。
+                // 応答もログも要らない（#830）
+                return Err(refuse(CLOSED_WITHOUT_REQUEST, ""));
+            }
             return Err(refuse("400 Bad Request", "the connection was closed"));
         }
         buffer.extend_from_slice(&chunk[..read]);
@@ -483,6 +532,32 @@ mod tests {
         }
         let text = String::from_utf8(response).unwrap();
         (text.lines().next().unwrap_or("").to_string(), stream)
+    }
+
+    #[tokio::test]
+    async fn test_run_fails_only_when_no_address_can_be_listened_on() {
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = busy.local_addr().unwrap().to_string();
+        let args = |listen: &[&str]| {
+            let mut args = Vec::new();
+            for address in listen {
+                args.push("--listen".to_string());
+                args.push(address.to_string());
+            }
+            args.push("--allow".to_string());
+            args.push("example.com:443".to_string());
+            args
+        };
+        let error = run(&args(&[&address])).await.unwrap_err();
+        assert!(error.contains("could not listen"), "{error}");
+
+        // 1つでも待ち受けられれば、動き続ける
+        let running = tokio::time::timeout(
+            Duration::from_millis(300),
+            run(&args(&[&address, "127.0.0.1:0"])),
+        )
+        .await;
+        assert!(running.is_err(), "run returned: {running:?}");
     }
 
     #[tokio::test]

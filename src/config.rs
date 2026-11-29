@@ -659,7 +659,8 @@ pub struct PluginKubernetesConfig {
     pub namespace: Option<String>,
     /// kubeconfigのコンテキスト。省略時は現在のコンテキスト
     pub context: Option<String>,
-    /// `none`（既定、通信を拒否するNetworkPolicyの対象にする）か`allow`
+    /// `none`（既定、通信を拒否するNetworkPolicyの対象にする）・`allowlist`
+    /// （`allowed_hosts`にだけ、中継のプロキシのPodを通してつなぐ。#830）・`allow`
     pub network: Option<String>,
     /// メモリの上限（例: `"512Mi"`）。省略時は`512Mi`
     pub memory: Option<String>,
@@ -677,6 +678,12 @@ pub struct PluginKubernetesConfig {
     pub start_timeout_seconds: Option<u64>,
     /// 使うコマンド。省略時は`kubectl`
     pub kubectl_command: Option<String>,
+    /// `network = "allowlist"`で、つないでよい行き先（`"api.example.com:443"`、
+    /// `"*.example.com:443"`。#830）。`[plugins.container]`の`allowed_hosts`と同じ
+    pub allowed_hosts: Option<Vec<String>>,
+    /// `network = "allowlist"`で、中継のプロキシのPodに使うイメージ。省略時は、
+    /// このmcp-rsと同じ版のmcp-rsのイメージ（`ghcr.io/n-takatsu/mcp-rs:<版>`）
+    pub egress_proxy_image: Option<String>,
 }
 
 /// コンテナにマウントするホストのフォルダ

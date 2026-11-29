@@ -31,8 +31,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Docker 25以降が要る
   - 許した行き先そのものへの持ち出し、DNSの問い合わせに載せた持ち出し（Dockerの
     版による。Docker 29.9では引けないことを確かめた）、
-    プロンプトインジェクションは防げないこと、子プロセスと
-    Kubernetesのプラグインには効かないことを、文書に書いた
+    プロンプトインジェクションは防げないこと、子プロセスのプラグインには
+    効かないことを、文書に書いた
+- Kubernetesのプラグインでも、`network = "allowlist"`と`allowed_hosts`
+  （`egress_proxy_image`も）を使えるようにした（#830）。今までは`none`か`allow`
+  しか選べなかった
+  - プロキシ（`mcp-rs egress-proxy`）は、プラグインとは別のPod（`<Job名>-egress`）で
+    動かす。NetworkPolicyはPodの中のコンテナを分けられないため
+  - プラグインのPodは、`network = "none"`と同じすべて拒否するNetworkPolicyの対象にし、
+    さらに送信をプロキシのPodの3128番にだけ許すNetworkPolicyを作る（クラスターの
+    DNSにもつながない）。後片付けで、Podが止まるより先に許す方が消えても、
+    すべて拒否する方が残る。プロキシのPodは、その
+    プラグインのPodからだけ受ける。プラグインには、プロキシのPodのIPを
+    `HTTPS_PROXY`等で（Secretで）教える
+  - Jobを一時停止で作り、プロキシのPodとNetworkPolicyを作ってプロキシが待ち受けを
+    始めてから、一時停止を解く。どれもJobを所有者にし、Jobと一緒に消える
+  - kind（Calico）で、許可した行き先にだけつながり、ほかの名前・平文のHTTPは
+    断られ、外のアドレス・クラスターのDNS・APIサーバー・ノードには直接
+    つながらないことを確かめた
+  - 権限は、`pods`の`create`・`delete`と、`networkpolicies`の`delete`が増える
 
 ### Changed
 

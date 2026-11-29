@@ -121,7 +121,7 @@ What it does not protect:
 - A plugin can still send data to the allowed hosts themselves
 - On Docker older than 28 (or another engine, such as Podman, that does not support the isolated gateway), the plugin can reach services on the Docker host at the internal network's gateway address without going through the proxy (on Docker 29.9 without the isolated gateway, this was checked to be possible). mcp-rs warns in the log in that case. Do not leave services without authentication listening on all addresses of such a host
 - Name lookups of the plugin are answered by Docker's own DNS server. On Docker 29.9, it does not look up outside names for an internal network (checked); other versions may differ, and then a plugin may be able to send small amounts of data in DNS queries
-- It applies to container plugins only. A child-process plugin has no isolation, and on Kubernetes `network` is still `none` or `allow`
+- It applies to container and Kubernetes plugins only (for Kubernetes, see [Reaching only some hosts on Kubernetes](#reaching-only-some-hosts-on-kubernetes)). A child-process plugin has no isolation
 - Limiting the network does not stop prompt injection: a plugin can still write instructions for the AI in its tool descriptions and results. Do not use a plugin you do not trust in the same conversation as tools that change things (WordPress, `[database]` with `allow_write`); check what such tools are about to do before you approve them; and in HTTP mode, give separate API keys the tools they need
 
 ## Running a plugin on Kubernetes
@@ -141,7 +141,7 @@ image = "registry.example.com/my-mcp-server:1.0"
 # Optional:
 # namespace = "mcp-plugins"          # default: the current namespace of your kubeconfig
 # context = "my-cluster"             # default: the current context of your kubeconfig
-# network = "none"                   # default. "allow" lets the plugin use the network
+# network = "none"                   # default. "allowlist" (v0.32.0 and later) reaches only allowed_hosts; "allow" lets the plugin use the network
 # memory = "512Mi"                   # default
 # cpu = "500m"                       # default
 # run_as_user = 65532                # default. 0 (root) is not allowed
@@ -160,9 +160,10 @@ What mcp-rs creates:
 
 | Resource | Details |
 |---|---|
-| NetworkPolicy `mcp-rs-plugin-deny-all` | Created once per namespace when `network = "none"`. Blocks all traffic to and from pods labeled `mcp-rs.network=none` |
+| NetworkPolicy `mcp-rs-plugin-deny-all` | Created once per namespace when `network = "none"` or `"allowlist"`. Blocks all traffic to and from pods labeled `mcp-rs.network=none` |
 | Job `mcp-rs-<plugin name>-<random>` | `backoffLimit: 0` (never restarted), deleted by Kubernetes 60 seconds after it finishes |
-| Secret (same name as the Job) | Only when `env` is set. Owned by the Job from the moment it is created: mcp-rs creates the Job suspended, then the Secret, then resumes the Job. If the Job is gone, Kubernetes deletes the Secret |
+| Secret (same name as the Job) | Only when `env` is set (or `network = "allowlist"`). Owned by the Job from the moment it is created: mcp-rs creates the Job suspended, then the Secret, then resumes the Job. If the Job is gone, Kubernetes deletes the Secret |
+| Pod `<Job name>-egress` and NetworkPolicies `<Job name>` and `<Job name>-egress` | Only when `network = "allowlist"` (see below). Owned by the Job, like the Secret |
 
 The plugin's pod runs with:
 
@@ -175,9 +176,21 @@ The plugin's pod runs with:
 | `automountServiceAccountToken: false`, `enableServiceLinks: false` | No access token for the Kubernetes API, and no environment variables describing the cluster's services (Kubernetes still sets the API server's address, such as `KUBERNETES_SERVICE_HOST`) |
 | Label `mcp-rs.network=none` | Covered by the NetworkPolicy above (unless `network = "allow"`) |
 
-When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl delete` on the Job and the Secret and waits up to 10 seconds for it to finish. A tool call still in progress when mcp-rs exits ends with an error. If mcp-rs is killed, the plugin's standard input closes, the plugin exits, and Kubernetes deletes the Job 60 seconds later.
+When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl delete` on the Job and the Secret (and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies) and waits up to 10 seconds for it to finish. A tool call still in progress when mcp-rs exits ends with an error. If mcp-rs is killed, the plugin's standard input closes, the plugin exits, and Kubernetes deletes the Job 60 seconds later.
 
-> **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` has no effect. Check with your cluster administrator.
+If mcp-rs is killed while it is starting a plugin with `env` or `network = "allowlist"` (before it resumes the suspended Job), the Job stays suspended and is not deleted, and neither are its Secret and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies. The proxy's pod keeps running and counts toward the namespace's quotas, but accepts connections only from the plugin's pod, which never starts. Look for such Jobs (`SUSPENDED` is `true`), and delete them: Kubernetes then deletes what it owns. Listing Jobs needs `list` on `jobs`, which the Role below does not grant (mcp-rs does not need it), so run these as a user who has it, such as the namespace's administrator. Add `-n` and `--context` with the `namespace` and `context` of `[plugins.kubernetes]` if you set them:
+
+```sh
+kubectl get jobs -l mcp-rs.plugin -n mcp-plugins --context my-cluster \
+  -o custom-columns=NAME:.metadata.name,SUSPENDED:.spec.suspend
+kubectl delete job <Job name> -n mcp-plugins --context my-cluster
+```
+
+> **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network, kindnet, from kind v0.24.0; v0.23.0 and earlier do not enforce it). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` and `network = "allowlist"` have no effect. Check with your cluster administrator.
+>
+> NetworkPolicies add up: a pod may receive or send whatever any policy that selects it allows. If another NetworkPolicy in the namespace selects the plugin's pod (for example, one with an empty `podSelector` that allows all outgoing traffic), the plugin can also send that traffic, and `network = "none"` and `network = "allowlist"` no longer limit it. Use a namespace for plugins in which no other policy allows their pods to send traffic.
+>
+> A NetworkPolicy takes effect only after the network plugin has applied it, and the Kubernetes API does not tell when that has happened. Right after `mcp-rs-plugin-deny-all` (and, with `network = "allowlist"`, the plugin's own policy) is first created, a plugin pod that starts before the policy is in effect on its node may be able to send traffic for that short time. Creating `mcp-rs-plugin-deny-all` in the namespace in advance (for example, by starting a plugin with `network = "none"` once, and waiting a while before using other plugins) reduces this risk, but does not guarantee it: Kubernetes guarantees isolation only for pods created after the network plugin has processed the policy, which cannot be observed.
 >
 > Even where it is enforced, traffic between a pod and the node it runs on may still be allowed: Kubernetes leaves this to the network plugin. For example, on a single-node kind cluster, the plugin can still open a connection to the API server, which runs on the same node. The plugin has no service account token, so the API server treats it as an anonymous user.
 
@@ -198,18 +211,51 @@ rules:
     verbs: ["create", "delete"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    verbs: ["get", "create", "patch"]
+    verbs: ["get", "create", "patch", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]
     resources: ["pods/attach"]
     verbs: ["create"]
 ```
 
-Until v0.29.0, mcp-rs needed `patch` on `secrets` instead of `get` and `patch` on `jobs`. `get` and `patch` on `jobs` are used only for plugins with `env` (`kubectl patch` reads the Job before changing it).
+Until v0.29.0, mcp-rs needed `patch` on `secrets` instead of `get` and `patch` on `jobs`. `get` and `patch` on `jobs` are used only for plugins with `env` or `network = "allowlist"` (`kubectl patch` reads the Job before changing it). `create` and `delete` on `pods`, and `delete` on `networkpolicies`, are used only with `network = "allowlist"` (from v0.32.0).
 
-Plugins with `env` need Kubernetes 1.22 or later (the Job's `spec.suspend`, on by default since 1.22). Plugins without `env` do not use it.
+A Role cannot limit `create` and `delete` to the names mcp-rs uses, so these permissions apply to every Job, Secret, pod and NetworkPolicy in the namespace. Whoever can use them (or takes over mcp-rs's credentials) can delete other workloads there, and NetworkPolicies that protect them, including `mcp-rs-plugin-deny-all`. Give mcp-rs a namespace of its own for plugins, without other workloads, and do not grant these permissions in a shared namespace.
+
+Plugins with `env` or `network = "allowlist"` need Kubernetes 1.22 or later (the Job's `spec.suspend`, on by default since 1.22). Other plugins do not use it.
+
+### Reaching only some hosts on Kubernetes
+
+From v0.32.0, `network = "allowlist"` works on Kubernetes as well, with the same `allowed_hosts` and `egress_proxy_image` as [in a container](#reaching-only-some-hosts):
+
+```toml
+[plugins.kubernetes]
+image = "registry.example.com/search-mcp@sha256:..."   # pin the image by digest
+network = "allowlist"
+allowed_hosts = ["api.example.com:443"]
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+```
+
+mcp-rs then, before the plugin's pod starts (the Job is created suspended):
+
+1. starts the egress proxy (`mcp-rs egress-proxy`) in a pod of its own, `<Job name>-egress`, with the same restrictions as the plugin (not root, no capabilities, read-only, no service account token), and waits until it listens (on IPv6 and IPv4, whichever the node supports)
+2. labels the plugin's pod for `mcp-rs-plugin-deny-all` (as with `network = "none"`), and creates a NetworkPolicy for it that allows outgoing traffic only to the proxy's pod on port 3128. Unless another policy allows more (see above), the plugin cannot reach anything else, not even the cluster's DNS server. Because `mcp-rs-plugin-deny-all` stays, the plugin's traffic stays blocked even if this policy is deleted before the pod has stopped
+3. creates a NetworkPolicy for the proxy's pod that accepts connections only from this plugin's pod. mcp-rs does not limit the proxy's own outgoing traffic: the proxy decides where to connect, and does not connect to non-public addresses (such as other pods, services and nodes). If a policy in the namespace blocks outgoing traffic of all pods, allow the proxy's pod (label `mcp-rs.egress-proxy`) to send to the cluster's DNS server (port 53) and to the ports in `allowed_hosts`; otherwise the plugin's requests fail
+4. sets `HTTPS_PROXY` and `HTTP_PROXY` (and the lower-case names) of the plugin to the proxy's pod IP address (in the Job's Secret, with `env`), and resumes the Job
+
+The proxy runs in a separate pod, not in the plugin's pod, because a NetworkPolicy applies to a whole pod and cannot tell its containers apart. The proxy's pod and both NetworkPolicies are owned by the Job, so Kubernetes deletes them with it. The proxy's messages, including each allowed and refused connection, are in its pod's log: `kubectl logs <Job name>-egress`.
+
+On a kind cluster with Calico, a test plugin reached an allowed host, was refused (403) for another host and for plain HTTP (405), and could not connect directly to an outside address, to the cluster's DNS server, to the API server's service address or to the node.
+
+Before using it:
+
+- Make the proxy image available to the cluster, the same as the plugin image: `ghcr.io/n-takatsu/mcp-rs:<version>` (the version of your mcp-rs, without the `v`), or a copy in your own registry with `egress_proxy_image`
+- The plugin must use the proxy settings in `HTTPS_PROXY`, and must not need to look up the allowed host's name itself: most HTTP libraries send the name to the proxy (`CONNECT api.example.com:443`) without looking it up
+- The proxy's pod counts toward the namespace's quotas (memory limit 64Mi, CPU 250m)
+
+What it does not protect: the same as [in a container](#reaching-only-some-hosts) (data sent to the allowed hosts themselves, and prompt injection). In addition, it has no effect where the network plugin does not enforce NetworkPolicy (see above), and where the network plugin allows traffic between a pod and its node.
 
 If the plugin cannot start (for example, the image cannot be pulled, or the pod does not start within `start_timeout_seconds`), the warning says why, and `kubectl`'s own message is in the log lines that start with `[plugin <name>]`.
 
