@@ -605,68 +605,54 @@ fn not_plugin(name: &str) -> String {
 }
 
 /// What a plugin binding (`PluginConfig::keyring_binding`) says, for people
-/// to read. The arguments of a command are counted, not shown: they may hold
+/// to read: the image or the command, the number of arguments and where it
+/// runs. The arguments and the values of `env` are not shown: they may hold
 /// a token (PR #843 review). The binding itself is compared in full.
 pub fn describe_plugin_binding(runs: &str) -> String {
-    let field = |value: &serde_json::Value, key: &str| {
+    let unreadable = || "(something mcp-rs cannot read)".to_string();
+    let Some(json) = runs.strip_prefix("plugin ") else {
+        return unreadable();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return unreadable();
+    };
+    let text = |value: &serde_json::Value, key: &str| {
         value
             .get(key)
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     };
-    let (kind, json) = runs.split_once(' ').unwrap_or((runs, ""));
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return "(something mcp-rs cannot read)".to_string();
+    let arguments = value
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let command = match text(&value, "command").filter(|c| !c.is_empty()) {
+        Some(command) => format!("the command {command}"),
+        None => "the image's command".to_string(),
     };
-    let image = field(&value, "image").unwrap_or_default();
-    let count = |key: &str| {
-        value
-            .get(key)
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, Vec::len)
-    };
-    let arguments = |n: usize| format!("{n} argument{}", if n == 1 { "" } else { "s" });
-    // コンテナの中で動かすコマンド・引数の数・通信
-    let inside = || {
-        let command = field(&value, "command").unwrap_or_default();
-        let command = if command.is_empty() {
-            "the image's command".to_string()
-        } else {
-            format!("the command {command}")
-        };
+    let what = format!(
+        "{command} with {arguments} argument{}",
+        if arguments == 1 { "" } else { "s" }
+    );
+    let runtime = |key: &str| value.get(key).filter(|v| v.is_object());
+    if let Some(container) = runtime("container") {
         format!(
-            "{command} with {}, network {}",
-            arguments(count("args")),
-            field(&value, "network").unwrap_or_default()
+            "the image {} in a container ({what})",
+            text(container, "image").unwrap_or_default()
         )
-    };
-    match kind {
-        "container" => format!(
-            "the image {image} in a container ({}; started with {})",
-            inside(),
-            field(&value, "docker_command").unwrap_or_default()
-        ),
-        "kubernetes" => format!(
-            "the image {image} on Kubernetes ({}; context {}, namespace {}, started with {})",
-            inside(),
-            field(&value, "context").unwrap_or_else(|| "(current)".to_string()),
-            field(&value, "namespace").unwrap_or_else(|| "(current)".to_string()),
-            field(&value, "kubectl_command").unwrap_or_default()
-        ),
-        "process" => {
-            let arguments = value
-                .get("args")
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, Vec::len);
-            format!(
-                "the command {} with {arguments} argument{} in {}",
-                field(&value, "command").unwrap_or_default(),
-                if arguments == 1 { "" } else { "s" },
-                field(&value, "working_dir")
-                    .unwrap_or_else(|| "the folder mcp-rs starts in".to_string())
-            )
-        }
-        _ => "(something mcp-rs cannot read)".to_string(),
+    } else if let Some(kubernetes) = runtime("kubernetes") {
+        format!(
+            "the image {} on Kubernetes ({what}; context {}, namespace {})",
+            text(kubernetes, "image").unwrap_or_default(),
+            text(kubernetes, "context").unwrap_or_else(|| "(current)".to_string()),
+            text(kubernetes, "namespace").unwrap_or_else(|| "(current)".to_string())
+        )
+    } else {
+        format!(
+            "{what} in {}",
+            text(&value, "working_dir")
+                .unwrap_or_else(|| "the folder mcp-rs starts in".to_string())
+        )
     }
 }
 
@@ -688,7 +674,7 @@ pub fn load_plugin_credentials(
         let configured = describe_plugin_binding(runs);
         // 表示が同じでも、引数等が違えば渡さない
         let detail = if stored_runs == configured {
-            " (with other arguments)"
+            " (with other settings)"
         } else {
             ""
         };

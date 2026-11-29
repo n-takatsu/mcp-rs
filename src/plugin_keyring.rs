@@ -298,7 +298,7 @@ fn set(
                     printable(&describe_plugin_binding(&stored)),
                     printable(&describe_plugin_binding(&runs)),
                     if describe_plugin_binding(&stored) == describe_plugin_binding(&runs) {
-                        " (with other arguments)"
+                        " (with other settings)"
                     } else {
                         ""
                     }
@@ -322,7 +322,8 @@ fn set(
             io.say("Use letters, digits and _ (not starting with a digit).");
             continue;
         }
-        if config.env.contains_key(&variable) {
+        let same = |existing: &String| crate::plugin_proxy::same_env_name(existing, &variable);
+        if config.env.keys().any(same) {
             io.say(&format!(
                 "{variable} is already in env of [[plugins]]. Remove it there to store it here."
             ));
@@ -339,6 +340,8 @@ fn set(
             io.say("The value is empty; it was not stored.");
             continue;
         }
+        // Windowsでは、大文字・小文字だけが違う名前を置き換える
+        env.retain(|existing, _| !same(existing));
         env.insert(variable, value);
         changed = true;
     }
@@ -455,7 +458,13 @@ mod tests {
         }
     }
 
-    const GITHUB_RUNS: &str = r#"container {"image":"ghcr.io/github/github-mcp-server","docker_command":"docker","command":"","args":[],"network":"bridge","allowed_hosts":null}"#;
+    /// `set`と同じく、`keyring`を書いた形で作った結び付け
+    fn runs_of(path: &Path, plugin: &str) -> String {
+        let mut config = read_plugin(&std::fs::read_to_string(path).unwrap(), plugin).unwrap();
+        config.keyring = Some(plugin.to_string());
+        config.resolve_paths(path.parent());
+        config.keyring_binding()
+    }
 
     const CONFIG: &str = r#"# plugins
 [[plugins]]
@@ -555,23 +564,27 @@ args = ["server.js"]
                 .count(),
             1
         );
-        let stored = load_plugin_credentials(&store, "github", GITHUB_RUNS).unwrap();
+        let stored = load_plugin_credentials(&store, "github", &runs_of(&path, "github")).unwrap();
         assert_eq!(stored.env.len(), 1);
         assert_eq!(*stored.env["GITHUB_TOKEN"], "ghp_secret");
         // 別のイメージには渡さない
-        let err = load_plugin_credentials(&store, "github", &GITHUB_RUNS.replace("bridge", "host"))
-            .unwrap_err();
+        let err = load_plugin_credentials(
+            &store,
+            "github",
+            &runs_of(&path, "github").replace("bridge", "host"),
+        )
+        .unwrap_err();
         assert!(err.contains("not passed to another program"), "{err}");
         assert!(!err.contains("ghp_secret"));
         assert_eq!(
             show(&store, "github").unwrap(),
-            "for: the image ghcr.io/github/github-mcp-server in a container (the image's command with 0 arguments, network bridge; started with docker)\nvariables: GITHUB_TOKEN (values stored, not shown)"
+            "for: the image ghcr.io/github/github-mcp-server in a container (the image's command with 0 arguments)\nvariables: GITHUB_TOKEN (values stored, not shown)"
         );
 
         // もう一度入れると、前の値を残して足す。`keyring`はもうあるので聞かない
         let mut io = Script::new(&["OTHER", "value", ""]);
         set(&mut io, &store, "github", &path).unwrap();
-        let stored = load_plugin_credentials(&store, "github", GITHUB_RUNS).unwrap();
+        let stored = load_plugin_credentials(&store, "github", &runs_of(&path, "github")).unwrap();
         assert_eq!(
             stored.env.keys().collect::<Vec<_>>(),
             vec!["GITHUB_TOKEN", "OTHER"]
@@ -590,14 +603,8 @@ args = ["server.js"]
         assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG);
         // `keyring`を書けば設定ファイルのフォルダで動くので、作業フォルダも
         // 結び付く。引数は表示しない（PR #843のレビュー）
-        let runs = format!(
-            "process {}",
-            serde_json::json!({
-                "command": "node",
-                "args": ["server.js"],
-                "working_dir": folder.path().to_string_lossy(),
-            })
-        );
+        let runs = runs_of(&path, "local");
+        assert!(runs.contains(&serde_json::to_string(&folder.path().to_string_lossy()).unwrap()));
         assert!(load_plugin_credentials(&store, "local", &runs).is_ok());
         let shown = show(&store, "local").unwrap();
         assert!(

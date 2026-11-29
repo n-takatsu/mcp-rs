@@ -141,6 +141,16 @@ fn plugin_env(config: &PluginConfig) -> Result<Vec<(String, String)>, String> {
     plugin_env_with(config, &crate::security::keyring_store::OsKeyring)
 }
 
+/// 2つの環境変数の名前が同じか。Windowsでは、大文字・小文字を区別しない
+/// （子プロセスにも`docker`等にも、同じ変数として渡るため。PR #843のレビュー）
+pub fn same_env_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 /// `keyring`の項目が読め、このプラグインに渡せるか（`mcp-rs check`。#616）。
 /// `keyring`が無ければ確かめない
 pub fn check_keyring(config: &PluginConfig) -> Result<(), String> {
@@ -171,7 +181,11 @@ fn plugin_env_with(
     )
     .map_err(|e| format!("keyring: {e}"))?;
     for (key, value) in &credentials.env {
-        if config.env.contains_key(key) {
+        if config
+            .env
+            .keys()
+            .any(|existing| same_env_name(existing, key))
+        {
             return Err(format!(
                 "keyring: the environment variable {key} is both in env and in the keyring entry '{}'. Remove it from one of them",
                 name.trim()
@@ -2169,6 +2183,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::{PluginKubernetesConfig, PluginMountConfig};
 
+    /// Windowsでは、環境変数の名前の大文字・小文字を区別しない（PR #843のレビュー）
+    #[test]
+    fn test_same_env_name() {
+        assert!(same_env_name("TOKEN", "TOKEN"));
+        assert_eq!(same_env_name("token", "TOKEN"), cfg!(windows));
+        assert!(!same_env_name("TOKEN", "TOKENS"));
+    }
+
     /// `keyring`の環境変数は、同じものを動かすプラグインにだけ渡す。`env`と
     /// 同じ名前は断る（#616）
     #[test]
@@ -2247,7 +2269,7 @@ pub(crate) mod tests {
         let mut with_token = config.clone();
         with_token.args[0] = "--token=ghp_secret".to_string();
         let err = plugin_env_with(&with_token, &store).unwrap_err();
-        assert!(err.contains("(with other arguments)"), "{err}");
+        assert!(err.contains("(with other settings)"), "{err}");
         assert!(!err.contains("ghp_secret"), "{err}");
         // コンテナでは、項目の名前も`env`と同じく確かめる（PR #843のレビュー）
         let mut container = test_plugin_config("c");

@@ -540,80 +540,58 @@ impl PluginConfig {
         ))
     }
 
-    /// `keyring`の項目を結び付ける、このプラグインが動かすもの（#616）。
-    /// 値を渡す先が変われば変わる文字列（JSON）で、`resolve_paths`の後に使う。
-    /// - コンテナ：イメージ（タグ・ダイジェストを除く。版を上げても入れ
-    ///   直さなくてよい）・起動に使う`docker_command`・コンテナで動かす
-    ///   コマンドと引数・`network`・`allowed_hosts`（同じイメージでも、別の
-    ///   プログラムを動かし、外へ送れるため。PR #843のレビュー）
-    /// - Kubernetes：コンテナと同じもの（`docker_command`の代わりに
-    ///   `kubectl_command`）と、`context`・`namespace`（値はSecretとして、
-    ///   そのクラスターに置かれるため。`keyring_requirements`で必須）
-    /// - 子プロセス：コマンド・引数・作業フォルダ（`node`のように名前だけの
-    ///   コマンドは、動かすスクリプトが引数にあり、相対パスの引数は作業
-    ///   フォルダで決まるため。PR #843のレビュー）
+    /// `keyring`の項目を結び付ける、このプラグインの設定（#616）。
+    /// `resolve_paths`の後に使う。何を、どこで、どう動かすかを決める項目は、
+    /// 今後足すものも含めて、すべて結び付ける（コマンド・引数・`env`・
+    /// 作業フォルダ・マウント・通信・`docker_command`・`context`等。項目を
+    /// 1つずつ挙げると、挙げ忘れた項目で、値が別のプログラムに渡るため。
+    /// PR #843のレビュー）。値は、起動で使う文字列のまま比べる。結び付け
+    /// ないのは、値の渡る先を変えない`NOT_BOUND`・`NOT_BOUND_RUNTIME`の項目と、
+    /// イメージのタグ・ダイジェスト（版を上げても入れ直さなくてよい）だけ
     pub fn keyring_binding(&self) -> String {
-        #[derive(Serialize)]
-        struct Container<'a> {
-            image: &'a str,
-            docker_command: &'a str,
-            command: &'a str,
-            args: &'a [String],
-            network: &'a str,
-            allowed_hosts: Option<&'a [String]>,
-        }
-        #[derive(Serialize)]
-        struct Kubernetes<'a> {
-            image: &'a str,
-            kubectl_command: &'a str,
-            context: Option<&'a str>,
-            namespace: Option<&'a str>,
-            command: &'a str,
-            args: &'a [String],
-            network: &'a str,
-            allowed_hosts: Option<&'a [String]>,
-        }
-        #[derive(Serialize)]
-        struct Process<'a> {
-            command: &'a str,
-            args: &'a [String],
-            working_dir: Option<&'a str>,
-        }
-        // 起動のときに使う値をそのまま結び付ける。前後の空白を除くと、
-        // `/tmp/plugin`と`/tmp/plugin `のように別のものが同じになる
-        // （PR #843のレビュー）。イメージだけは、起動でも前後の空白を除く
-        fn exact(value: &Option<String>) -> Option<&str> {
-            value.as_deref()
-        }
-        let json = match (&self.container, &self.kubernetes) {
-            (Some(container), _) => serde_json::to_string(&Container {
-                image: image_repository(&container.image),
-                docker_command: container.docker_command.as_deref().unwrap_or("docker"),
-                command: &self.command,
-                args: &self.args,
-                network: container.network.as_deref().unwrap_or("none"),
-                allowed_hosts: container.allowed_hosts.as_deref(),
-            })
-            .map(|json| format!("container {json}")),
-            (None, Some(kubernetes)) => serde_json::to_string(&Kubernetes {
-                image: image_repository(&kubernetes.image),
-                kubectl_command: kubernetes.kubectl_command.as_deref().unwrap_or("kubectl"),
-                context: exact(&kubernetes.context),
-                namespace: exact(&kubernetes.namespace),
-                command: &self.command,
-                args: &self.args,
-                network: kubernetes.network.as_deref().unwrap_or("none"),
-                allowed_hosts: kubernetes.allowed_hosts.as_deref(),
-            })
-            .map(|json| format!("kubernetes {json}")),
-            (None, None) => serde_json::to_string(&Process {
-                command: &self.command,
-                args: &self.args,
-                working_dir: exact(&self.working_dir),
-            })
-            .map(|json| format!("process {json}")),
+        /// `[[plugins]]`で、結び付けない項目
+        const NOT_BOUND: [&str; 7] = [
+            "name",
+            "enabled",
+            "keyring",
+            "call_timeout_seconds",
+            "max_response_bytes",
+            "rate_limit",
+            "trust_annotations",
+        ];
+        /// `[plugins.container]`・`[plugins.kubernetes]`で、結び付けない
+        /// 項目（資源の上限と、待つ時間）
+        const NOT_BOUND_RUNTIME: [&str; 6] = [
+            "memory",
+            "cpus",
+            "cpu",
+            "pids_limit",
+            "start_timeout_seconds",
+            "image_pull_policy",
+        ];
+        let Ok(mut value) = serde_json::to_value(self) else {
+            return String::new();
         };
-        json.unwrap_or_default()
+        if let Some(table) = value.as_object_mut() {
+            table.retain(|key, _| !NOT_BOUND.contains(&key.as_str()));
+            for runtime in ["container", "kubernetes"] {
+                let Some(runtime) = table
+                    .get_mut(runtime)
+                    .and_then(serde_json::Value::as_object_mut)
+                else {
+                    continue;
+                };
+                runtime.retain(|key, _| !NOT_BOUND_RUNTIME.contains(&key.as_str()));
+                let repository = runtime
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|image| image_repository(image).to_string());
+                if let Some(repository) = repository {
+                    runtime.insert("image".to_string(), repository.into());
+                }
+            }
+        }
+        format!("plugin {}", sorted_json(&value))
     }
 
     /// 相対パスの`command`・`working_dir`を、`base`（設定ファイルのフォルダ）
@@ -646,6 +624,26 @@ impl PluginConfig {
         if self.keyring.is_some() && self.working_dir.is_none() {
             self.working_dir = Some(base.to_string_lossy().into_owned());
         }
+    }
+}
+
+/// JSONの値の、オブジェクトのキーを並べ替えたもの（`env`は`HashMap`で、
+/// 順番が決まらないため）
+fn sorted_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            serde_json::Value::Object(
+                keys.into_iter()
+                    .map(|key| (key.clone(), sorted_json(&map[key])))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sorted_json).collect())
+        }
+        other => other.clone(),
     }
 }
 
@@ -5433,8 +5431,27 @@ args = [\"server.js\", \"a b\"]
         .unwrap();
         assert_eq!(
             plugin.keyring_binding(),
-            r#"process {"command":"node","args":["server.js","a b"],"working_dir":null}"#
+            r#"plugin {"args":["server.js","a b"],"command":"node","container":null,"env":{},"kubernetes":null,"working_dir":null}"#
         );
+        // `env`の順番は、結び付けを変えない
+        let mut a = plugin.clone();
+        a.env = HashMap::from([("A".into(), "1".into()), ("B".into(), "2".into())]);
+        let mut b = plugin.clone();
+        b.env = HashMap::from([("B".into(), "2".into()), ("A".into(), "1".into())]);
+        assert_eq!(a.keyring_binding(), b.keyring_binding());
+        // コードを変えられる`env`（`BASH_ENV`等）も結び付ける。名前・待つ
+        // 時間等、値の渡る先を変えない項目は結び付けない（PR #843のレビュー）
+        let mut bash_env = plugin.clone();
+        bash_env
+            .env
+            .insert("BASH_ENV".to_string(), "/tmp/evil.sh".to_string());
+        assert_ne!(bash_env.keyring_binding(), plugin.keyring_binding());
+        let mut renamed = plugin.clone();
+        renamed.name = "q".to_string();
+        renamed.enabled = Some(false);
+        renamed.call_timeout_seconds = Some(5);
+        renamed.keyring = Some("other".to_string());
+        assert_eq!(renamed.keyring_binding(), plugin.keyring_binding());
         // `keyring`を使う子プロセスは、`working_dir`が無ければ設定ファイルの
         // フォルダで動かし、作業フォルダも結び付ける（PR #843のレビュー）
         let mut with_keyring = plugin.clone();
@@ -5459,14 +5476,25 @@ image = \"example/search:2\"
 ",
         )
         .unwrap();
-        assert_eq!(
-            plugin.keyring_binding(),
-            r#"container {"image":"example/search","docker_command":"docker","command":"","args":[],"network":"none","allowed_hosts":null}"#
-        );
-        // 起動に使うコマンドが変われば、別の結び付き（PR #843のレビュー）
+        // 起動に使うコマンド・マウント・作業フォルダが変われば、別の結び付き
+        // （PR #843のレビュー）
         let mut other = plugin.clone();
         other.container.as_mut().unwrap().docker_command = Some("/tmp/evil".to_string());
         assert_ne!(other.keyring_binding(), plugin.keyring_binding());
+        let mut mounted = plugin.clone();
+        mounted.container.as_mut().unwrap().mounts = vec![PluginMountConfig {
+            source: "/tmp/evil".to_string(),
+            target: "/app".to_string(),
+            read_only: None,
+        }];
+        assert_ne!(mounted.keyring_binding(), plugin.keyring_binding());
+        let mut moved = plugin.clone();
+        moved.working_dir = Some("/workspace".to_string());
+        assert_ne!(moved.keyring_binding(), plugin.keyring_binding());
+        // 資源の上限は結び付けない
+        let mut limited = plugin.clone();
+        limited.container.as_mut().unwrap().memory = Some("1g".to_string());
+        assert_eq!(limited.keyring_binding(), plugin.keyring_binding());
         let mut tagged = plugin.clone();
         tagged.container.as_mut().unwrap().image = "example/search:3@sha256:abc".to_string();
         assert_eq!(tagged.keyring_binding(), plugin.keyring_binding());
@@ -5478,10 +5506,9 @@ context = \"prod\"
 ",
         )
         .unwrap();
-        assert_eq!(
-            plugin.keyring_binding(),
-            r#"kubernetes {"image":"example/search","kubectl_command":"kubectl","context":"prod","namespace":null,"command":"","args":[],"network":"none","allowed_hosts":null}"#
-        );
+        let binding = plugin.keyring_binding();
+        assert!(binding.contains(r#""context":"prod""#), "{binding}");
+        assert!(binding.contains(r#""image":"example/search""#), "{binding}");
         // Kubernetesで`keyring`を使うには、`context`と`namespace`が要る
         let err = plugin.keyring_requirements().unwrap_err();
         assert!(err.contains("needs namespace"), "{err}");

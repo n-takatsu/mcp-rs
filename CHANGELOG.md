@@ -30,12 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   渡せるようにした（#616の2つ目の段階）
   - `[[plugins]]`に`keyring = "<名前>"`と書くと、その項目の環境変数を`env`に
     加えて渡す。`env`と同じ名前があれば起動しない
-  - 項目は、入れたときのプラグインが動かすものと、値の渡る先に結び付く。
-    コンテナはイメージ（タグ・ダイジェストを除く）・`docker_command`・
-    コンテナで動かす`command`と`args`・`network`・`allowed_hosts`、Kubernetesは
-    コンテナと同じもの（`docker_command`の代わりに`kubectl_command`）と
-    `context`・`namespace`（`keyring`を使うときは必須）、子プロセスは
-    コマンド・引数・`working_dir`。別のものを動かす設定には渡さないので、
+  - 項目は、入れたときのプラグインの設定に結び付く。何を、どこで、どう
+    動かすかを決める項目（`command`・`args`・`env`・`working_dir`と、
+    `[plugins.container]`・`[plugins.kubernetes]`のすべて。マウント・通信・
+    `docker_command`・`context`等）を、書いたとおりに比べる。結び付けないのは、
+    名前・`enabled`・待つ時間・大きさの上限・レート制限・資源の上限と、
+    イメージのタグ・ダイジェストだけ。Kubernetesでは`context`と`namespace`が
+    必須。別のものを動かす設定には渡さないので、
     他人が書いた設定ファイルが、値を別のプログラムに渡すことはできない
     （WordPressのURL・`[database]`のホストと同じ考え方）。`keyring`を使う
     子プロセスは、`working_dir`が無ければ設定ファイルのフォルダで動かす。
