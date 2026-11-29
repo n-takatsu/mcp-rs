@@ -329,8 +329,10 @@ fn set(
             ));
             continue;
         }
-        // コンテナ・Kubernetesで使えない名前（`DOCKER_HOST`・`PATH`等）は、
-        // 値を聞く前に断る。起動と`check`も断るため（PR #843のレビュー）
+        // その動かし方で使えない名前（コンテナでは`DOCKER_HOST`・`PATH`等、
+        // Kubernetesでは形式の合わない名前や、`network = "allowlist"`の
+        // プロキシの変数）は、値を聞く前に断る。起動と`check`も断るため
+        // （PR #843のレビュー）
         if let Err(e) = runtime_allows(&config, &variable) {
             io.say(&format!("{variable} cannot be used: {e}"));
             continue;
