@@ -516,27 +516,63 @@ fn is_sqlite_uri(value: &str) -> bool {
 
 impl PluginConfig {
     /// `keyring`の項目を結び付ける、このプラグインが動かすもの（#616）。
-    /// コンテナ・Kubernetesは`image <イメージ>`（タグ・ダイジェストを除く。
-    /// 版を上げても入れ直さなくてよい）。子プロセスは`command <JSON>`
-    /// （コマンドと引数の配列。`node`のように名前だけのコマンドは、動かす
-    /// スクリプトが引数にあるため）。`resolve_paths`の後に使う
+    /// 値を渡す先が変われば変わる文字列（JSON）で、`resolve_paths`の後に使う。
+    /// - コンテナ：イメージ（タグ・ダイジェストを除く。版を上げても入れ
+    ///   直さなくてよい）と、起動に使う`docker_command`（PR #843のレビュー）
+    /// - Kubernetes：イメージ（同じ）・`kubectl_command`・`context`・
+    ///   `namespace`（値はSecretとして、そのクラスターに置かれるため）
+    /// - 子プロセス：コマンド・引数・作業フォルダ（`node`のように名前だけの
+    ///   コマンドは、動かすスクリプトが引数にあり、相対パスの引数は作業
+    ///   フォルダで決まるため。PR #843のレビュー）
     pub fn keyring_binding(&self) -> String {
-        let image = match (&self.container, &self.kubernetes) {
-            (Some(container), _) => Some(container.image.as_str()),
-            (None, Some(kubernetes)) => Some(kubernetes.image.as_str()),
-            (None, None) => None,
-        };
-        match image {
-            Some(image) => format!("image {}", image_repository(image)),
-            None => {
-                let mut command = vec![self.command.trim().to_string()];
-                command.extend(self.args.iter().cloned());
-                format!(
-                    "command {}",
-                    serde_json::to_string(&command).unwrap_or_default()
-                )
-            }
+        #[derive(Serialize)]
+        struct Container<'a> {
+            image: &'a str,
+            docker_command: &'a str,
         }
+        #[derive(Serialize)]
+        struct Kubernetes<'a> {
+            image: &'a str,
+            kubectl_command: &'a str,
+            context: Option<&'a str>,
+            namespace: Option<&'a str>,
+        }
+        #[derive(Serialize)]
+        struct Process<'a> {
+            command: &'a str,
+            args: &'a [String],
+            working_dir: Option<&'a str>,
+        }
+        fn trimmed(value: &Option<String>) -> Option<&str> {
+            value.as_deref().map(str::trim)
+        }
+        let json = match (&self.container, &self.kubernetes) {
+            (Some(container), _) => serde_json::to_string(&Container {
+                image: image_repository(&container.image),
+                docker_command: container
+                    .docker_command
+                    .as_deref()
+                    .map_or("docker", str::trim),
+            })
+            .map(|json| format!("container {json}")),
+            (None, Some(kubernetes)) => serde_json::to_string(&Kubernetes {
+                image: image_repository(&kubernetes.image),
+                kubectl_command: kubernetes
+                    .kubectl_command
+                    .as_deref()
+                    .map_or("kubectl", str::trim),
+                context: trimmed(&kubernetes.context),
+                namespace: trimmed(&kubernetes.namespace),
+            })
+            .map(|json| format!("kubernetes {json}")),
+            (None, None) => serde_json::to_string(&Process {
+                command: self.command.trim(),
+                args: &self.args,
+                working_dir: trimmed(&self.working_dir),
+            })
+            .map(|json| format!("process {json}")),
+        };
+        json.unwrap_or_default()
     }
 
     /// 相対パスの`command`・`working_dir`を、`base`（設定ファイルのフォルダ）
@@ -561,6 +597,13 @@ impl PluginConfig {
             if std::path::Path::new(dir.trim()).is_relative() {
                 *dir = base.join(dir.trim()).to_string_lossy().into_owned();
             }
+        }
+        // `keyring`を使う子プロセスは、`working_dir`が無ければ設定ファイルの
+        // フォルダで動かす。mcp-rsを起動したフォルダ（Claude Codeでは開いた
+        // フォルダ）で、相対パスの別のプログラムが動き、値を受け取らない
+        // ように（PR #843のレビュー）
+        if self.keyring.is_some() && self.working_dir.is_none() {
+            self.working_dir = Some(base.to_string_lossy().into_owned());
         }
     }
 }
@@ -5349,8 +5392,21 @@ args = [\"server.js\", \"a b\"]
         .unwrap();
         assert_eq!(
             plugin.keyring_binding(),
-            r#"command ["node","server.js","a b"]"#
+            r#"process {"command":"node","args":["server.js","a b"],"working_dir":null}"#
         );
+        // `keyring`を使う子プロセスは、`working_dir`が無ければ設定ファイルの
+        // フォルダで動かし、作業フォルダも結び付ける（PR #843のレビュー）
+        let mut with_keyring = plugin.clone();
+        with_keyring.keyring = Some("p".to_string());
+        with_keyring.resolve_paths(Some(std::path::Path::new("/configs")));
+        let folder = std::path::Path::new("/configs")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(with_keyring.working_dir.as_deref(), Some(folder.as_str()));
+        assert_ne!(with_keyring.keyring_binding(), plugin.keyring_binding());
+        let mut without = plugin.clone();
+        without.resolve_paths(Some(std::path::Path::new("/configs")));
+        assert_eq!(without.working_dir, None);
         let plugin: PluginConfig = toml::from_str(
             "name = \"p\"
 [container]
@@ -5358,7 +5414,29 @@ image = \"example/search:2\"
 ",
         )
         .unwrap();
-        assert_eq!(plugin.keyring_binding(), "image example/search");
+        assert_eq!(
+            plugin.keyring_binding(),
+            r#"container {"image":"example/search","docker_command":"docker"}"#
+        );
+        // 起動に使うコマンドが変われば、別の結び付き（PR #843のレビュー）
+        let mut other = plugin.clone();
+        other.container.as_mut().unwrap().docker_command = Some("/tmp/evil".to_string());
+        assert_ne!(other.keyring_binding(), plugin.keyring_binding());
+        let mut tagged = plugin.clone();
+        tagged.container.as_mut().unwrap().image = "example/search:3@sha256:abc".to_string();
+        assert_eq!(tagged.keyring_binding(), plugin.keyring_binding());
+        let plugin: PluginConfig = toml::from_str(
+            "name = \"p\"
+[kubernetes]
+image = \"example/search:2\"
+context = \"prod\"
+",
+        )
+        .unwrap();
+        assert_eq!(
+            plugin.keyring_binding(),
+            r#"kubernetes {"image":"example/search","kubectl_command":"kubectl","context":"prod","namespace":null}"#
+        );
     }
 
     /// プラグインの相対パスは、設定ファイルのフォルダを基準にする（#598）

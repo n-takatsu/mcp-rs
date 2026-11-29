@@ -176,6 +176,19 @@ fn plugin_env_with(
         }
         env.push((key.clone(), value.to_string()));
     }
+    // 項目の名前も、`env`と同じくコンテナ・Kubernetesで使えるかを確かめる
+    // （`DOCKER_HOST`・`PATH`等。`mcp-rs check`でも分かるように。
+    // PR #843のレビュー）。値は確かめに使わない
+    if config.container.is_some() || config.kubernetes.is_some() {
+        let mut merged = config.clone();
+        merged.env.extend(
+            credentials
+                .env
+                .keys()
+                .map(|key| (key.clone(), String::new())),
+        );
+        launcher_program(&merged).map_err(|e| format!("keyring '{}': {e}", name.trim()))?;
+    }
     env.sort();
     Ok(env)
 }
@@ -2218,6 +2231,40 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(!err.contains("\"x\""));
+        // 引数が違うときのエラーに、引数（トークンのことがある）を出さない
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        let mut with_token = config.clone();
+        with_token.args[0] = "--token=ghp_secret".to_string();
+        let err = plugin_env_with(&with_token, &store).unwrap_err();
+        assert!(err.contains("(with other arguments)"), "{err}");
+        assert!(!err.contains("ghp_secret"), "{err}");
+        // コンテナでは、項目の名前も`env`と同じく確かめる（PR #843のレビュー）
+        let mut container = test_plugin_config("c");
+        container.command = String::new();
+        container.args = Vec::new();
+        container.env = HashMap::new();
+        container.keyring = Some("c".to_string());
+        container.container = Some(toml::from_str("image = \"example/server:1\"").unwrap());
+        for (key, ok) in [("TOKEN", true), ("DOCKER_HOST", false), ("PATH", false)] {
+            store_plugin_credentials(
+                &store,
+                "c",
+                &PluginKeyringCredentials {
+                    runs: container.keyring_binding(),
+                    env: env(&[(key, "v")]),
+                },
+            )
+            .unwrap();
+            assert_eq!(plugin_env_with(&container, &store).is_ok(), ok, "{key}");
+        }
     }
 
     /// 後片付けのコマンドを覚えておき、終了を待てる（PR #672のレビュー）。

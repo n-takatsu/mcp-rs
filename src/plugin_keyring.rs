@@ -30,8 +30,8 @@ use crate::init::{
 };
 use crate::plugin_command::{find_plugin, parse_document, printable, read_config};
 use crate::security::keyring_store::{
-    load_plugin_credentials, plugin_entry, store_plugin_credentials, OsKeyring, PluginEntry,
-    PluginKeyringCredentials, SecretStore,
+    describe_plugin_binding, load_plugin_credentials, plugin_entry, store_plugin_credentials,
+    OsKeyring, PluginEntry, PluginKeyringCredentials, SecretStore,
 };
 
 /// サブコマンドの名前（`mcp-rs plugin keyring`）
@@ -165,7 +165,7 @@ fn show(store: &dyn SecretStore, name: &str) -> Result<String, String> {
     match plugin_entry(store, name)? {
         Some(PluginEntry::Plugin { runs, names }) => Ok(format!(
             "for: {}\nvariables: {} (values stored, not shown)",
-            printable(&runs),
+            printable(&describe_plugin_binding(&runs)),
             printable(&names.join(", "))
         )),
         Some(PluginEntry::Other) => Err(not_plugin(name)),
@@ -212,9 +212,9 @@ fn valid_variable_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// 設定ファイルの、`plugin`という名前の`[[plugins]]`。起動のときと同じく、
-/// 相対パスは設定ファイルのフォルダを基準にする
-fn read_plugin(path: &Path, content: &str, plugin: &str) -> Result<PluginConfig, String> {
+/// 設定ファイルの、`plugin`という名前の`[[plugins]]`。パスはまだ解決しない
+/// （`keyring`を決めてから、起動のときと同じく`resolve_paths`する）
+fn read_plugin(content: &str, plugin: &str) -> Result<PluginConfig, String> {
     let document = parse_document(content)?;
     let index = find_plugin(&document, plugin)?;
     let table: toml::Table = content
@@ -227,14 +227,13 @@ fn read_plugin(path: &Path, content: &str, plugin: &str) -> Result<PluginConfig,
         .and_then(|plugins| plugins.get(index))
         .cloned()
         .ok_or("the plugin was not found")?;
-    let mut config: PluginConfig = value.try_into().map_err(|e: toml::de::Error| {
+    let config: PluginConfig = value.try_into().map_err(|e: toml::de::Error| {
         format!(
             "cannot read the plugin '{}': {}",
             printable(plugin),
             crate::config::redact_config_error(e.message())
         )
     })?;
-    config.resolve_paths(path.parent());
     Ok(config)
 }
 
@@ -247,14 +246,18 @@ fn set(
 ) -> Result<(), Box<dyn std::error::Error>> {
     check_store(store)?;
     let content = read_config(path)?;
-    let config = read_plugin(path, &content, plugin)?;
-    let name = config
-        .keyring
+    let mut config = read_plugin(&content, plugin)?;
+    let configured = config.keyring.clone();
+    let name = configured
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(plugin)
         .to_string();
+    // 起動のときは`keyring`がある。`working_dir`の既定（設定ファイルの
+    // フォルダ）が変わるので、`keyring`を書いた形で結び付けを作る
+    config.keyring = Some(name.clone());
+    config.resolve_paths(path.parent());
     let runs = config.keyring_binding();
     // WordPress・データベースの資格情報を、プラグインの環境変数で上書きしない
     let mut env: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
@@ -273,10 +276,15 @@ fn set(
                 ));
             } else {
                 io.say(&format!(
-                    "'{}' was stored for a plugin that runs {}; this plugin runs {}. Enter all the variables again.",
+                    "'{}' was stored for a plugin that runs {}; this plugin runs {}{}. Enter all the variables again.",
                     printable(&name),
-                    printable(&stored),
-                    printable(&runs)
+                    printable(&describe_plugin_binding(&stored)),
+                    printable(&describe_plugin_binding(&runs)),
+                    if describe_plugin_binding(&stored) == describe_plugin_binding(&runs) {
+                        " (with other arguments)"
+                    } else {
+                        ""
+                    }
                 ));
             }
         }
@@ -285,7 +293,7 @@ fn set(
     io.say(&format!(
         "The plugin '{}' runs {}. Its variables are passed only to a plugin that runs the same.",
         printable(plugin),
-        printable(&runs)
+        printable(&describe_plugin_binding(&runs))
     ));
     let mut changed = false;
     loop {
@@ -321,7 +329,7 @@ fn set(
         printable(plugin),
         printable(&name)
     ));
-    if config.keyring.as_deref().map(str::trim) != Some(name.as_str()) {
+    if configured.as_deref().map(str::trim) != Some(name.as_str()) {
         let question = format!(
             "Add keyring = \"{}\" to the plugin '{}' in {}?",
             printable(&name),
@@ -424,6 +432,9 @@ mod tests {
         }
     }
 
+    const GITHUB_RUNS: &str =
+        r#"container {"image":"ghcr.io/github/github-mcp-server","docker_command":"docker"}"#;
+
     const CONFIG: &str = r#"# plugins
 [[plugins]]
 name = "github"   # the GitHub server
@@ -493,7 +504,7 @@ args = ["server.js"]
         assert!(!shown.contains("ghp_secret"), "{shown}");
         assert!(shown.contains("already in env"), "{shown}");
         assert!(
-            shown.contains("image ghcr.io/github/github-mcp-server"),
+            shown.contains("the image ghcr.io/github/github-mcp-server in a container"),
             "{shown}"
         );
         let written = std::fs::read_to_string(&path).unwrap();
@@ -511,26 +522,27 @@ args = ["server.js"]
                 .count(),
             1
         );
-        let stored =
-            load_plugin_credentials(&store, "github", "image ghcr.io/github/github-mcp-server")
-                .unwrap();
+        let stored = load_plugin_credentials(&store, "github", GITHUB_RUNS).unwrap();
         assert_eq!(stored.env.len(), 1);
         assert_eq!(*stored.env["GITHUB_TOKEN"], "ghp_secret");
         // 別のイメージには渡さない
-        let err = load_plugin_credentials(&store, "github", "image example/evil").unwrap_err();
+        let err = load_plugin_credentials(
+            &store,
+            "github",
+            r#"container {"image":"example/evil","docker_command":"docker"}"#,
+        )
+        .unwrap_err();
         assert!(err.contains("not passed to another program"), "{err}");
         assert!(!err.contains("ghp_secret"));
         assert_eq!(
             show(&store, "github").unwrap(),
-            "for: image ghcr.io/github/github-mcp-server\nvariables: GITHUB_TOKEN (values stored, not shown)"
+            "for: the image ghcr.io/github/github-mcp-server in a container (started with docker)\nvariables: GITHUB_TOKEN (values stored, not shown)"
         );
 
         // もう一度入れると、前の値を残して足す。`keyring`はもうあるので聞かない
         let mut io = Script::new(&["OTHER", "value", ""]);
         set(&mut io, &store, "github", &path).unwrap();
-        let stored =
-            load_plugin_credentials(&store, "github", "image ghcr.io/github/github-mcp-server")
-                .unwrap();
+        let stored = load_plugin_credentials(&store, "github", GITHUB_RUNS).unwrap();
         assert_eq!(
             stored.env.keys().collect::<Vec<_>>(),
             vec!["GITHUB_TOKEN", "OTHER"]
@@ -547,12 +559,23 @@ args = ["server.js"]
         let mut io = Script::new(&["API_KEY", "k", "", "n"]);
         set(&mut io, &store, "local", &path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG);
+        // `keyring`を書けば設定ファイルのフォルダで動くので、作業フォルダも
+        // 結び付く。引数は表示しない（PR #843のレビュー）
         let runs = format!(
-            "command {}",
-            serde_json::to_string(&["node", "server.js"]).unwrap()
+            "process {}",
+            serde_json::json!({
+                "command": "node",
+                "args": ["server.js"],
+                "working_dir": folder.path().to_string_lossy(),
+            })
         );
         assert!(load_plugin_credentials(&store, "local", &runs).is_ok());
-        let _ = folder;
+        let shown = show(&store, "local").unwrap();
+        assert!(
+            shown.contains("the command node with 1 argument in "),
+            "{shown}"
+        );
+        assert!(!shown.contains("server.js"), "{shown}");
         // 何も入れなければ、何もしない
         let mut io = Script::new(&[""]);
         set(&mut io, &store, "github", &path).unwrap();

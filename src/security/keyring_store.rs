@@ -604,6 +604,49 @@ fn not_plugin(name: &str) -> String {
     )
 }
 
+/// What a plugin binding (`PluginConfig::keyring_binding`) says, for people
+/// to read. The arguments of a command are counted, not shown: they may hold
+/// a token (PR #843 review). The binding itself is compared in full.
+pub fn describe_plugin_binding(runs: &str) -> String {
+    let field = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let (kind, json) = runs.split_once(' ').unwrap_or((runs, ""));
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return "(something mcp-rs cannot read)".to_string();
+    };
+    let image = field(&value, "image").unwrap_or_default();
+    match kind {
+        "container" => format!(
+            "the image {image} in a container (started with {})",
+            field(&value, "docker_command").unwrap_or_default()
+        ),
+        "kubernetes" => format!(
+            "the image {image} on Kubernetes (context {}, namespace {}, started with {})",
+            field(&value, "context").unwrap_or_else(|| "(current)".to_string()),
+            field(&value, "namespace").unwrap_or_else(|| "(current)".to_string()),
+            field(&value, "kubectl_command").unwrap_or_default()
+        ),
+        "process" => {
+            let arguments = value
+                .get("args")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            format!(
+                "the command {} with {arguments} argument{} in {}",
+                field(&value, "command").unwrap_or_default(),
+                if arguments == 1 { "" } else { "s" },
+                field(&value, "working_dir")
+                    .unwrap_or_else(|| "the folder mcp-rs starts in".to_string())
+            )
+        }
+        _ => "(something mcp-rs cannot read)".to_string(),
+    }
+}
+
 /// Read the plugin environment variables named `name` and check that they
 /// are for a plugin that runs `runs` (`PluginConfig::keyring_binding`).
 pub fn load_plugin_credentials(
@@ -618,9 +661,16 @@ pub fn load_plugin_credentials(
         )
     })?;
     if stored.runs != runs {
+        let stored_runs = describe_plugin_binding(&stored.runs);
+        let configured = describe_plugin_binding(runs);
+        // 表示が同じでも、引数等が違えば渡さない
+        let detail = if stored_runs == configured {
+            " (with other arguments)"
+        } else {
+            ""
+        };
         return Err(format!(
-            "the environment variables named '{name}' are for a plugin that runs {}, but this plugin runs {runs}. They are not passed to another program. Store them again with `mcp-rs plugin keyring set <plugin name>`",
-            stored.runs
+            "the environment variables named '{name}' are for a plugin that runs {stored_runs}, but this plugin runs {configured}{detail}. They are not passed to another program. Store them again with `mcp-rs plugin keyring set <plugin name>`"
         ));
     }
     Ok(PluginKeyringCredentials {
