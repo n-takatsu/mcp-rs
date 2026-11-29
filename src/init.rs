@@ -1298,6 +1298,7 @@ impl Setup<'_> {
         // 等）、書き足さない（重複した`[database]`で壊さない）
         let backup = {
             let mut unwritten = self.unwritten_entries.lock();
+            let _lock = lock_config(&self.config_path)?;
             check_unchanged(&self.config_path, &content, "init")?;
             let backup = append_to_config_file(&self.config_path, &section)?;
             if let Some(entry) = &answers.keyring {
@@ -1416,8 +1417,17 @@ impl Setup<'_> {
                 }
             };
             // 質問の間に、ほかで設定ファイルが変わっていれば、上書きしない
-            // （PR #671のレビュー）
+            // （PR #671のレビュー）。確かめてから書き終わるまでロックする
+            // （PR #832のレビュー）
+            let lock = match lock_config(&self.config_path) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    self.could_not_add(&format!("cannot write the config file ({e})"), &entry)?;
+                    return Ok(added);
+                }
+            };
             if std::fs::read_to_string(&self.config_path).ok().as_deref() != Some(&original) {
+                drop(lock);
                 self.could_not_add(
                     "the config file was changed while mcp-rs init was asking. Run mcp-rs init again",
                     &entry,
@@ -1433,6 +1443,7 @@ impl Setup<'_> {
                 }
                 written
             };
+            drop(lock);
             let backup = match written {
                 Ok(backup) => backup,
                 Err(e) => {
@@ -3411,6 +3422,45 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// 設定ファイルを確かめてから置き換え終わるまで、ほかのmcp-rsのコマンドを
+/// 待たせるロック（PR #832のレビュー）。返したファイルを捨てると外れる。
+/// `check_unchanged`の後、置き換えの前に、ほかの実行が書くと、その変更が
+/// 消えるため。ロックは、設定ファイルの隣の`.<名前>.mcp-rs-lock`に掛ける
+/// （設定ファイルは名前の付け替えで置き換わり、Windowsではロックしたファイルを
+/// 別に開いて読めないため）。シンボリックリンクは、リンク先の隣に置く。
+/// ロック用のファイルは消さない（消すと、待っていた実行と次の実行が別の
+/// ファイルをロックする）
+pub(crate) fn lock_config(path: &Path) -> io::Result<std::fs::File> {
+    let resolved = symlink_target(path)?;
+    let path = resolved.as_deref().unwrap_or(path);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_dir_all(parent)?;
+    }
+    let lock_path = path.with_file_name(format!(".{name}.mcp-rs-lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot open the lock file {}: {e}", lock_path.display()),
+            )
+        })?;
+    file.lock().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot lock {}: {e}", lock_path.display()),
+        )
+    })?;
+    Ok(file)
+}
+
 /// 質問の間に、ほかで設定ファイルが変わっていないかを確かめる（#779）。
 /// `original`は、質問の前に読んだ中身。変わっていれば（読めなくなった
 /// ときも）、`mcp-rs <command>`をやり直すように知らせるエラー
@@ -3456,6 +3506,7 @@ fn write_config_file_if_unchanged(
     content: &str,
     before: &Option<Vec<u8>>,
 ) -> io::Result<Option<PathBuf>> {
+    let _lock = lock_config(path)?;
     if read_config_state(path)? != *before {
         return Err(io::Error::other(
             "the config file was changed while mcp-rs init was asking, so it was not replaced. Run mcp-rs init again",
@@ -4626,6 +4677,40 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "a");
         crate::private_file::assert_private_on_windows(&path);
         crate::private_file::assert_private_on_windows(&backup);
+    }
+
+    /// 設定ファイルのロックは、外れるまでほかのロックを待たせる。リンクと
+    /// リンク先は同じロック（PR #832のレビュー）
+    #[test]
+    fn test_lock_config_excludes_other_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("config.toml");
+        let lock = lock_config(&path).unwrap();
+        let lock_path = dir.path().join("new").join(".config.toml.mcp-rs-lock");
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        other.try_lock().unwrap();
+        drop(other);
+        assert!(!path.exists());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.toml");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let held = lock_config(&link).unwrap();
+            let other = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            assert!(other.try_lock().is_err());
+            drop(held);
+        }
     }
 
     /// 書き換えは、一時ファイルを残さない（#599）

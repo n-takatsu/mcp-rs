@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use crate::config::DatabaseSettings;
 use crate::init::{
     append_to_config_file, ask_database, ask_database_password, ask_with_default, check_store,
-    check_unchanged, confirm, database_toml, make_backup, put_back_entry, write_atomically, Prompt,
-    Terminal,
+    check_unchanged, confirm, database_toml, lock_config, make_backup, put_back_entry,
+    write_atomically, Prompt, Terminal,
 };
 use crate::security::keyring_store::{
     database_entry, store_database_credentials, DatabaseEntry, DatabaseKeyringCredentials,
@@ -261,7 +261,9 @@ fn add_section(
         return Ok(None);
     }
     // 質問の間に変わった設定ファイルには書き足さない（#779。
-    // `[database]`が足されていると、重複して壊れる）
+    // `[database]`が足されていると、重複して壊れる）。確かめてから書き
+    // 終わるまでロックする（PR #832のレビュー）
+    let _lock = lock_config(path)?;
     check_unchanged(path, content, "database-keyring set")?;
     Ok(Some(append_to_config_file(path, &database_toml(answers)?)?))
 }
@@ -468,10 +470,13 @@ fn change_config(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let updated = edit_database(content, name, changes)?;
     // 質問の間に、ほかで設定ファイルが変わっていれば、古い中身から作った
-    // ものを書かない（#779。変わった分が失われる）
+    // ものを書かない（#779。変わった分が失われる）。確かめてから書き
+    // 終わるまでロックする（PR #832のレビュー）
+    let lock = lock_config(path)?;
     check_unchanged(path, content, "database-keyring set")?;
     let backup = make_backup(path, true)?;
     write_atomically(path, &updated, true)?;
+    drop(lock);
     io.say(&format!(
         "Changed [database] in {} (kept the previous file as {}). mcp-rs uses it the next time it starts.",
         path.display(),

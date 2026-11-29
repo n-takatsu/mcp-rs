@@ -519,12 +519,16 @@ fn apply_change(path: &Path, content: &str, change: Change, name: &str) -> Resul
     };
     let command = format!("{SUBCOMMAND} {}", change.command());
     // 読んだ後に、ほかで設定ファイルが変わっていれば、古い中身から作った
-    // ものを書かない（変わった分が失われる）
+    // ものを書かない（変わった分が失われる）。確かめてから書き終わるまで
+    // ロックし、同時に動いたほかのmcp-rsのコマンドが、その間に書かない
+    // ようにする（PR #832のレビュー）
+    let lock = crate::init::lock_config(path).map_err(|e| e.to_string())?;
     crate::init::check_unchanged(path, content, &command).map_err(|e| e.to_string())?;
     let backup = crate::init::make_backup(path, true)
         .map_err(|e| format!("cannot keep a backup copy of {}: {e}", path.display()))?;
     crate::init::write_atomically(path, &updated, true)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    drop(lock);
     let done = match change {
         Change::Enable => "Enabled",
         Change::Disable => "Disabled",
@@ -980,7 +984,9 @@ image = "registry.example.com/cluster:1"
         // 変える必要がなければ、書かず、控えも作らない
         let message = apply_change(&path, &written, Change::Disable, "search").unwrap();
         assert!(message.contains("already disabled"));
-        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2);
+        // 設定ファイル・控え・ロック用のファイル（PR #832のレビュー）
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 3);
+        assert!(folder.path().join(".config.toml.mcp-rs-lock").exists());
         // 読んだ後に変わっていれば、書かない
         assert!(apply_change(&path, CONFIG, Change::Enable, "web").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);

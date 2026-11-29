@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     （`[plugins.container]`等ごと）消す。コメントを残し、`mcp-rs init`と同じく
     前のファイルを控えに残して、一時ファイルを経て置き換える。変えた後は
     再起動が要ることを知らせる
+  - 設定ファイルを書き換えるコマンド（`plugin`・`init`・`database-keyring set`）
+    は、確かめてから置き換え終わるまで、設定ファイルの隣の
+    `.config.toml.mcp-rs-lock`をロックする。同時に動いた2つのコマンドの
+    片方の変更が消えないように（PR #832のレビュー）
   - `search`: MCPの公式のレジストリ（MCP Registry）から探し、使えるパッケージ
     （npm・PyPI・Dockerのイメージ等）と、要る環境変数を出す。HTTPでしか
     使えない（リモートの）サーバーは、プラグインにできないと示す。
