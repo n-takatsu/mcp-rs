@@ -623,13 +623,25 @@ pub(super) async fn prepare(
         kubernetes.network.as_deref().unwrap_or("none")
     );
 
+    // ここからPodを待つまでの全体を、`start_timeout`に収める（PR #831のレビュー）
+    let started = Instant::now();
+    let timed_out = || {
+        format!(
+            "the plugin did not start within {} seconds (start_timeout_seconds)",
+            start_timeout.as_secs()
+        )
+    };
     if needs_deny_all(kubernetes) {
-        kubectl
-            .run(
+        // 名前空間で共有するNetworkPolicy。後片付けでは消さない
+        tokio::time::timeout(
+            start_timeout,
+            kubectl.run(
                 &strings(&["apply", "-f", "-"]),
                 Some(&network_policy_manifest().to_string()),
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| timed_out())??;
     }
 
     let mut delete_args = vec!["delete".to_string(), format!("job/{}", name)];
@@ -668,11 +680,10 @@ pub(super) async fn prepare(
         ignore_already_removed: false,
         then: None,
     });
-    let started = Instant::now();
-    // 作るところからPodを待つまでの全体を、`start_timeout`で打ち切る（PR #831の
-    // レビュー。`kubectl`の1回ごとの待ち時間は、残りの時間より長いことがある）。
+    // 作るところからPodを待つまでの全体を、`start_timeout`の残りで打ち切る（PR #831
+    // のレビュー。`kubectl`の1回ごとの待ち時間は、残りの時間より長いことがある）。
     // 打ち切ったら、実行中の`kubectl`は止まり、`cleanup`が後片付けをする
-    let result = tokio::time::timeout(start_timeout, async {
+    let result = tokio::time::timeout(start_timeout.saturating_sub(started.elapsed()), async {
         let uid = kubectl
             .run(
                 &strings(&["create", "-f", "-", "-o", "jsonpath={.metadata.uid}"]),
@@ -742,12 +753,7 @@ pub(super) async fn prepare(
         wait_for_running_pod(&kubectl, &instance, remaining).await
     })
     .await
-    .unwrap_or_else(|_| {
-        Err(format!(
-            "the plugin did not start within {} seconds (start_timeout_seconds)",
-            start_timeout.as_secs()
-        ))
-    });
+    .unwrap_or_else(|_| Err(timed_out()));
     // 失敗なら、`cleanup`が落ちるときに消す
     let pod = result?;
     let cleanup = cleanup.disarm();
