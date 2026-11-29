@@ -539,6 +539,9 @@ impl Setup<'_> {
             // 書く間はCtrl+Cで消さず、書けたら消すものから外す（#774）。
             // ここまでに作った項目（WordPressとデータベース。#779）は、
             // すべてこの設定ファイルが指す
+            // ファイルのロックは、Ctrl+Cが使う`unwritten_entries`より先に取る
+            // （待つ間も、Ctrl+Cで片付けられるように。PR #832のレビュー）
+            let lock = lock_config(&self.config_path)?;
             let backup = {
                 let mut unwritten = self.unwritten_entries.lock();
                 let backup =
@@ -546,6 +549,7 @@ impl Setup<'_> {
                 unwritten.clear();
                 backup
             };
+            drop(lock);
             if let Some(backup) = backup {
                 self.io.say(&format!(
                     "Kept the previous config file as {}",
@@ -1297,8 +1301,10 @@ impl Setup<'_> {
         // 間に、ほかで設定ファイルが変わっていれば（`[database]`が足された
         // 等）、書き足さない（重複した`[database]`で壊さない）
         let backup = {
-            let mut unwritten = self.unwritten_entries.lock();
+            // ファイルのロックは、Ctrl+Cが使う`unwritten_entries`より先に取る
+            // （待つ間も、Ctrl+Cで片付けられるように。PR #832のレビュー）
             let _lock = lock_config(&self.config_path)?;
+            let mut unwritten = self.unwritten_entries.lock();
             check_unchanged(&self.config_path, &content, "init")?;
             let backup = append_to_config_file(&self.config_path, &section)?;
             if let Some(entry) = &answers.keyring {
@@ -3422,6 +3428,9 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// `lock_config`が、ほかの実行のロックが外れるのを待つ長さ
+const CONFIG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// 設定ファイルを確かめてから置き換え終わるまで、ほかのmcp-rsのコマンドを
 /// 待たせるロック（PR #832のレビュー）。返したファイルを捨てると外れる。
 /// `check_unchanged`の後、置き換えの前に、ほかの実行が書くと、その変更が
@@ -3431,6 +3440,11 @@ fn is_loopback_host(host: &str) -> bool {
 /// ロック用のファイルは消さない（消すと、待っていた実行と次の実行が別の
 /// ファイルをロックする）
 pub(crate) fn lock_config(path: &Path) -> io::Result<std::fs::File> {
+    lock_config_within(path, CONFIG_LOCK_TIMEOUT)
+}
+
+/// `lock_config`。ほかの実行のロックを`timeout`まで待つ
+fn lock_config_within(path: &Path, timeout: std::time::Duration) -> io::Result<std::fs::File> {
     let resolved = symlink_target(path)?;
     let path = resolved.as_deref().unwrap_or(path);
     let name = path
@@ -3452,13 +3466,32 @@ pub(crate) fn lock_config(path: &Path) -> io::Result<std::fs::File> {
                 format!("cannot open the lock file {}: {e}", lock_path.display()),
             )
         })?;
-    file.lock().map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("cannot lock {}: {e}", lock_path.display()),
-        )
-    })?;
-    Ok(file)
+    // 止まった実行がロックを持ち続けても、待ち続けない（Ctrl+Cでの片付けを
+    // 止めない。PR #832のレビュー）
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "another mcp-rs command is changing the config file (it holds {}). Try again when it has finished",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot lock {}: {e}", lock_path.display()),
+                ));
+            }
+        }
+    }
 }
 
 /// 質問の間に、ほかで設定ファイルが変わっていないかを確かめる（#779）。
@@ -3500,13 +3533,13 @@ fn read_config_state(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// `before`（質問の前の`read_config_state`）から変わっていなければ、
 /// `write_config_file`で書く（#785）。質問の間に編集・作成・削除されて
-/// いれば、書かずにエラー（編集を黙って置き換えない）
+/// いれば、書かずにエラー（編集を黙って置き換えない）。呼ぶ側が
+/// `lock_config`のロックを持つ（PR #832のレビュー）
 fn write_config_file_if_unchanged(
     path: &Path,
     content: &str,
     before: &Option<Vec<u8>>,
 ) -> io::Result<Option<PathBuf>> {
-    let _lock = lock_config(path)?;
     if read_config_state(path)? != *before {
         return Err(io::Error::other(
             "the config file was changed while mcp-rs init was asking, so it was not replaced. Run mcp-rs init again",
@@ -4695,6 +4728,10 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
             other.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
+        // 外れなければ、待ち続けずにエラー
+        let err = lock_config_within(&path, std::time::Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("another mcp-rs command"));
         drop(lock);
         other.try_lock().unwrap();
         drop(other);

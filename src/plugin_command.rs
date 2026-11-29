@@ -344,11 +344,19 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
     } else if let Some(kubernetes) = nested("kubernetes") {
         ("kubernetes", with_network(kubernetes))
     } else {
-        let mut command = vec![string_of(table, "command").unwrap_or("").to_string()];
-        if let Some(args) = table.get("args").and_then(Item::as_array) {
-            command.extend(args.iter().filter_map(Value::as_str).map(str::to_string));
-        }
-        ("process", command.join(" ").trim().to_string())
+        // 引数は出さず、数だけ示す。トークン等を引数に書いていると、端末や
+        // その記録に移るため（PR #832のレビュー）
+        let command = string_of(table, "command").unwrap_or("(no command)");
+        let count = table
+            .get("args")
+            .and_then(Item::as_array)
+            .map_or(0, |args| args.len());
+        let what = match count {
+            0 => command.to_string(),
+            1 => format!("{command} (+1 argument)"),
+            n => format!("{command} (+{n} arguments)"),
+        };
+        ("process", what)
     };
     PluginSummary {
         name,
@@ -862,7 +870,7 @@ image = "registry.example.com/cluster:1"
             lines,
             [
                 "NAME     STATE     RUNS IN     IMAGE OR COMMAND",
-                "search   enabled   process     npx -y search-mcp",
+                "search   enabled   process     npx (+2 arguments)",
                 "web      disabled  container   ghcr.io/example/web@sha256:abc (network: allowlist)",
                 "cluster  enabled   kubernetes  registry.example.com/cluster:1 (network: none)",
             ]
