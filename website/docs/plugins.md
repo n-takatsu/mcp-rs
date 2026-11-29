@@ -178,6 +178,8 @@ The plugin's pod runs with:
 
 When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl delete` on the Job and the Secret (and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies) and waits up to 10 seconds for it to finish. A tool call still in progress when mcp-rs exits ends with an error. If mcp-rs is killed, the plugin's standard input closes, the plugin exits, and Kubernetes deletes the Job 60 seconds later.
 
+If mcp-rs is killed while it is starting a plugin with `env` or `network = "allowlist"` (before it resumes the suspended Job), the Job stays suspended and is not deleted, and neither are its Secret and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies. The proxy's pod keeps running and counts toward the namespace's quotas, but accepts connections only from the plugin's pod, which never starts. Look for such Jobs with `kubectl get jobs -l mcp-rs.plugin` (a suspended Job shows `Suspended` in its status), and delete them with `kubectl delete job <Job name>`: Kubernetes then deletes what it owns.
+
 > **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network, kindnet, from kind v0.24.0; v0.23.0 and earlier do not enforce it). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` and `network = "allowlist"` have no effect. Check with your cluster administrator.
 >
 > NetworkPolicies add up: a pod may receive or send whatever any policy that selects it allows. If another NetworkPolicy in the namespace selects the plugin's pod (for example, one with an empty `podSelector` that allows all outgoing traffic), the plugin can also send that traffic, and `network = "none"` and `network = "allowlist"` no longer limit it. Use a namespace for plugins in which no other policy allows their pods to send traffic.
@@ -213,6 +215,8 @@ rules:
 ```
 
 Until v0.29.0, mcp-rs needed `patch` on `secrets` instead of `get` and `patch` on `jobs`. `get` and `patch` on `jobs` are used only for plugins with `env` or `network = "allowlist"` (`kubectl patch` reads the Job before changing it). `create` and `delete` on `pods`, and `delete` on `networkpolicies`, are used only with `network = "allowlist"` (from v0.32.0).
+
+A Role cannot limit `create` and `delete` to the names mcp-rs uses, so these permissions apply to every Job, Secret, pod and NetworkPolicy in the namespace. Whoever can use them (or takes over mcp-rs's credentials) can delete other workloads there, and NetworkPolicies that protect them, including `mcp-rs-plugin-deny-all`. Give mcp-rs a namespace of its own for plugins, without other workloads, and do not grant these permissions in a shared namespace.
 
 Plugins with `env` or `network = "allowlist"` need Kubernetes 1.22 or later (the Job's `spec.suspend`, on by default since 1.22). Other plugins do not use it.
 
