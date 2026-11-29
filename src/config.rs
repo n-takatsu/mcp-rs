@@ -579,40 +579,37 @@ impl PluginConfig {
             args: &'a [String],
             working_dir: Option<&'a str>,
         }
-        fn trimmed(value: &Option<String>) -> Option<&str> {
-            value.as_deref().map(str::trim)
+        // 起動のときに使う値をそのまま結び付ける。前後の空白を除くと、
+        // `/tmp/plugin`と`/tmp/plugin `のように別のものが同じになる
+        // （PR #843のレビュー）。イメージだけは、起動でも前後の空白を除く
+        fn exact(value: &Option<String>) -> Option<&str> {
+            value.as_deref()
         }
         let json = match (&self.container, &self.kubernetes) {
             (Some(container), _) => serde_json::to_string(&Container {
                 image: image_repository(&container.image),
-                docker_command: container
-                    .docker_command
-                    .as_deref()
-                    .map_or("docker", str::trim),
-                command: self.command.trim(),
+                docker_command: container.docker_command.as_deref().unwrap_or("docker"),
+                command: &self.command,
                 args: &self.args,
-                network: container.network.as_deref().map_or("none", str::trim),
+                network: container.network.as_deref().unwrap_or("none"),
                 allowed_hosts: container.allowed_hosts.as_deref(),
             })
             .map(|json| format!("container {json}")),
             (None, Some(kubernetes)) => serde_json::to_string(&Kubernetes {
                 image: image_repository(&kubernetes.image),
-                kubectl_command: kubernetes
-                    .kubectl_command
-                    .as_deref()
-                    .map_or("kubectl", str::trim),
-                context: trimmed(&kubernetes.context),
-                namespace: trimmed(&kubernetes.namespace),
-                command: self.command.trim(),
+                kubectl_command: kubernetes.kubectl_command.as_deref().unwrap_or("kubectl"),
+                context: exact(&kubernetes.context),
+                namespace: exact(&kubernetes.namespace),
+                command: &self.command,
                 args: &self.args,
-                network: kubernetes.network.as_deref().map_or("none", str::trim),
+                network: kubernetes.network.as_deref().unwrap_or("none"),
                 allowed_hosts: kubernetes.allowed_hosts.as_deref(),
             })
             .map(|json| format!("kubernetes {json}")),
             (None, None) => serde_json::to_string(&Process {
-                command: self.command.trim(),
+                command: &self.command,
                 args: &self.args,
-                working_dir: trimmed(&self.working_dir),
+                working_dir: exact(&self.working_dir),
             })
             .map(|json| format!("process {json}")),
         };
@@ -5448,6 +5445,10 @@ args = [\"server.js\", \"a b\"]
             .into_owned();
         assert_eq!(with_keyring.working_dir.as_deref(), Some(folder.as_str()));
         assert_ne!(with_keyring.keyring_binding(), plugin.keyring_binding());
+        // 空白も含めて、起動で使う値のまま比べる（PR #843のレビュー）
+        let mut spaced = with_keyring.clone();
+        spaced.working_dir = Some(format!("{folder} "));
+        assert_ne!(spaced.keyring_binding(), with_keyring.keyring_binding());
         let mut without = plugin.clone();
         without.resolve_paths(Some(std::path::Path::new("/configs")));
         assert_eq!(without.working_dir, None);
