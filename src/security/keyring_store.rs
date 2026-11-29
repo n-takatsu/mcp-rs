@@ -619,13 +619,36 @@ pub fn describe_plugin_binding(runs: &str) -> String {
         return "(something mcp-rs cannot read)".to_string();
     };
     let image = field(&value, "image").unwrap_or_default();
+    let count = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let arguments = |n: usize| format!("{n} argument{}", if n == 1 { "" } else { "s" });
+    // コンテナの中で動かすコマンド・引数の数・通信
+    let inside = || {
+        let command = field(&value, "command").unwrap_or_default();
+        let command = if command.is_empty() {
+            "the image's command".to_string()
+        } else {
+            format!("the command {command}")
+        };
+        format!(
+            "{command} with {}, network {}",
+            arguments(count("args")),
+            field(&value, "network").unwrap_or_default()
+        )
+    };
     match kind {
         "container" => format!(
-            "the image {image} in a container (started with {})",
+            "the image {image} in a container ({}; started with {})",
+            inside(),
             field(&value, "docker_command").unwrap_or_default()
         ),
         "kubernetes" => format!(
-            "the image {image} on Kubernetes (context {}, namespace {}, started with {})",
+            "the image {image} on Kubernetes ({}; context {}, namespace {}, started with {})",
+            inside(),
             field(&value, "context").unwrap_or_else(|| "(current)".to_string()),
             field(&value, "namespace").unwrap_or_else(|| "(current)".to_string()),
             field(&value, "kubectl_command").unwrap_or_default()

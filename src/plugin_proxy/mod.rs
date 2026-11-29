@@ -161,6 +161,9 @@ fn plugin_env_with(
     let Some(name) = config.keyring.as_deref() else {
         return Ok(env);
     };
+    config
+        .keyring_requirements()
+        .map_err(|e| format!("keyring: {e}"))?;
     let credentials = crate::security::keyring_store::load_plugin_credentials(
         store,
         name,

@@ -65,11 +65,11 @@ env = { EXAMPLE_REGION = "eu" }   # variables in env and in the entry are both p
 ```
 
 - The entry is tied to what the plugin runs, and where the values go. mcp-rs passes the variables only to a plugin that matches, so a config file someone else wrote cannot hand them to another program:
-  - In a container: the image without the tag and digest (for example `ghcr.io/example/server`), and `docker_command`
-  - On Kubernetes: the image (the same way), `kubectl_command`, `context` and `namespace`
+  - In a container: the image without the tag and digest (for example `ghcr.io/example/server`), `docker_command`, the `command` and `args` run in the container, `network` and `allowed_hosts`
+  - On Kubernetes: the same as in a container (with `kubectl_command` instead of `docker_command`), and `context` and `namespace`. A plugin on Kubernetes with `keyring` must set both `context` and `namespace`, so that the values never go to whatever cluster the kubeconfig points to later
   - As a child process: the command, the arguments and `working_dir`. Without `working_dir`, a plugin with `keyring` runs in the folder of the config file (not the folder mcp-rs was started in, so a relative path in the arguments always means the same file)
 - Changing the image's tag or digest needs nothing. After changing anything else above, run `set` again. `show` and the error messages show the number of arguments, not the arguments themselves
-- A variable may be either in `env` or in the entry, not in both: if both have it, the plugin does not start. In a container or on Kubernetes, the names in the entry follow the same rules as `env` (for example, not `PATH` or `DOCKER_*`)
+- A variable may be either in `env` or in the entry, not in both: if both have it, the plugin does not start. In a container or on Kubernetes, the names in the entry follow the same rules as `env` (for example, not `PATH` or `DOCKER_*`); `set` refuses such a name before asking for its value
 - If the entry cannot be read, the plugin does not start, and the message says why. `mcp-rs check` checks the entry, also with `--offline`
 - `mcp-rs uninstall` offers to delete the entries named by `keyring` in `[[plugins]]` too
 

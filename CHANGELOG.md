@@ -31,8 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `[[plugins]]`に`keyring = "<名前>"`と書くと、その項目の環境変数を`env`に
     加えて渡す。`env`と同じ名前があれば起動しない
   - 項目は、入れたときのプラグインが動かすものと、値の渡る先に結び付く。
-    コンテナはイメージ（タグ・ダイジェストを除く）と`docker_command`、
-    Kubernetesはイメージ・`kubectl_command`・`context`・`namespace`、子プロセスは
+    コンテナはイメージ（タグ・ダイジェストを除く）・`docker_command`・
+    コンテナで動かす`command`と`args`・`network`・`allowed_hosts`、Kubernetesは
+    コンテナと同じもの（`docker_command`の代わりに`kubectl_command`）と
+    `context`・`namespace`（`keyring`を使うときは必須）、子プロセスは
     コマンド・引数・`working_dir`。別のものを動かす設定には渡さないので、
     他人が書いた設定ファイルが、値を別のプログラムに渡すことはできない
     （WordPressのURL・`[database]`のホストと同じ考え方）。`keyring`を使う

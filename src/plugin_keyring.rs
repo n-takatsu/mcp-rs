@@ -212,6 +212,19 @@ fn valid_variable_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// 環境変数`variable`を、このプラグインの動かし方で渡せるか。起動の
+/// ときと同じく、`env`に足した形で確かめる（値は使わない）
+fn runtime_allows(config: &PluginConfig, variable: &str) -> Result<(), String> {
+    if config.container.is_none() && config.kubernetes.is_none() {
+        return Ok(());
+    }
+    let mut with_variable = config.clone();
+    with_variable
+        .env
+        .insert(variable.to_string(), String::new());
+    crate::plugin_proxy::launcher_program(&with_variable).map(|_| ())
+}
+
 /// 設定ファイルの、`plugin`という名前の`[[plugins]]`。パスはまだ解決しない
 /// （`keyring`を決めてから、起動のときと同じく`resolve_paths`する）
 fn read_plugin(content: &str, plugin: &str) -> Result<PluginConfig, String> {
@@ -258,6 +271,10 @@ fn set(
     // フォルダ）が変わるので、`keyring`を書いた形で結び付けを作る
     config.keyring = Some(name.clone());
     config.resolve_paths(path.parent());
+    // 起動できない設定・`keyring`に要る設定が無い設定には、値を入れない
+    // （入れても使えない。PR #843のレビュー）
+    config.keyring_requirements()?;
+    crate::plugin_proxy::launcher_program(&config)?;
     let runs = config.keyring_binding();
     // WordPress・データベースの資格情報を、プラグインの環境変数で上書きしない
     let mut env: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
@@ -309,6 +326,12 @@ fn set(
             io.say(&format!(
                 "{variable} is already in env of [[plugins]]. Remove it there to store it here."
             ));
+            continue;
+        }
+        // コンテナ・Kubernetesで使えない名前（`DOCKER_HOST`・`PATH`等）は、
+        // 値を聞く前に断る。起動と`check`も断るため（PR #843のレビュー）
+        if let Err(e) = runtime_allows(&config, &variable) {
+            io.say(&format!("{variable} cannot be used: {e}"));
             continue;
         }
         let value = io.ask_hidden(&format!("Value of {variable} (not shown): "))?;
@@ -432,8 +455,7 @@ mod tests {
         }
     }
 
-    const GITHUB_RUNS: &str =
-        r#"container {"image":"ghcr.io/github/github-mcp-server","docker_command":"docker"}"#;
+    const GITHUB_RUNS: &str = r#"container {"image":"ghcr.io/github/github-mcp-server","docker_command":"docker","command":"","args":[],"network":"bridge","allowed_hosts":null}"#;
 
     const CONFIG: &str = r#"# plugins
 [[plugins]]
@@ -498,11 +520,22 @@ args = ["server.js"]
     fn test_set_stores_and_adds_keyring() {
         let (folder, path) = write_config(CONFIG);
         let store = MemoryStore::default();
-        let mut io = Script::new(&["GITHUB_HOST", "1BAD", "GITHUB_TOKEN", "ghp_secret", "", "y"]);
+        let mut io = Script::new(&[
+            "GITHUB_HOST",
+            "1BAD",
+            "DOCKER_HOST",
+            "GITHUB_TOKEN",
+            "ghp_secret",
+            "",
+            "y",
+        ]);
         set(&mut io, &store, "github", &path).unwrap();
         let shown = io.shown.join("\n");
         assert!(!shown.contains("ghp_secret"), "{shown}");
         assert!(shown.contains("already in env"), "{shown}");
+        // コンテナで使えない名前は、値を聞く前に断る（PR #843のレビュー）
+        assert!(shown.contains("DOCKER_HOST cannot be used"), "{shown}");
+        assert!(!shown.contains("Value of DOCKER_HOST"), "{shown}");
         assert!(
             shown.contains("the image ghcr.io/github/github-mcp-server in a container"),
             "{shown}"
@@ -526,17 +559,13 @@ args = ["server.js"]
         assert_eq!(stored.env.len(), 1);
         assert_eq!(*stored.env["GITHUB_TOKEN"], "ghp_secret");
         // 別のイメージには渡さない
-        let err = load_plugin_credentials(
-            &store,
-            "github",
-            r#"container {"image":"example/evil","docker_command":"docker"}"#,
-        )
-        .unwrap_err();
+        let err = load_plugin_credentials(&store, "github", &GITHUB_RUNS.replace("bridge", "host"))
+            .unwrap_err();
         assert!(err.contains("not passed to another program"), "{err}");
         assert!(!err.contains("ghp_secret"));
         assert_eq!(
             show(&store, "github").unwrap(),
-            "for: the image ghcr.io/github/github-mcp-server in a container (started with docker)\nvariables: GITHUB_TOKEN (values stored, not shown)"
+            "for: the image ghcr.io/github/github-mcp-server in a container (the image's command with 0 arguments, network bridge; started with docker)\nvariables: GITHUB_TOKEN (values stored, not shown)"
         );
 
         // もう一度入れると、前の値を残して足す。`keyring`はもうあるので聞かない

@@ -515,12 +515,40 @@ fn is_sqlite_uri(value: &str) -> bool {
 }
 
 impl PluginConfig {
+    /// `keyring`を使うときに要る設定（#616）。Kubernetesでは`context`と
+    /// `namespace`を書く。省くとkubeconfigの今のコンテキストに値のSecretを
+    /// 置くので、後でコンテキストを変えると、別のクラスターに値が渡るため
+    /// （PR #843のレビュー）
+    pub fn keyring_requirements(&self) -> Result<(), String> {
+        let Some(kubernetes) = &self.kubernetes else {
+            return Ok(());
+        };
+        let missing: Vec<&str> = [
+            ("context", &kubernetes.context),
+            ("namespace", &kubernetes.namespace),
+        ]
+        .into_iter()
+        .filter(|(_, value)| value.as_deref().is_none_or(|v| v.trim().is_empty()))
+        .map(|(key, _)| key)
+        .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "a plugin on Kubernetes with keyring needs {} in [plugins.kubernetes], so that the values always go to the same cluster and namespace",
+            missing.join(" and ")
+        ))
+    }
+
     /// `keyring`の項目を結び付ける、このプラグインが動かすもの（#616）。
     /// 値を渡す先が変われば変わる文字列（JSON）で、`resolve_paths`の後に使う。
     /// - コンテナ：イメージ（タグ・ダイジェストを除く。版を上げても入れ
-    ///   直さなくてよい）と、起動に使う`docker_command`（PR #843のレビュー）
-    /// - Kubernetes：イメージ（同じ）・`kubectl_command`・`context`・
-    ///   `namespace`（値はSecretとして、そのクラスターに置かれるため）
+    ///   直さなくてよい）・起動に使う`docker_command`・コンテナで動かす
+    ///   コマンドと引数・`network`・`allowed_hosts`（同じイメージでも、別の
+    ///   プログラムを動かし、外へ送れるため。PR #843のレビュー）
+    /// - Kubernetes：コンテナと同じもの（`docker_command`の代わりに
+    ///   `kubectl_command`）と、`context`・`namespace`（値はSecretとして、
+    ///   そのクラスターに置かれるため。`keyring_requirements`で必須）
     /// - 子プロセス：コマンド・引数・作業フォルダ（`node`のように名前だけの
     ///   コマンドは、動かすスクリプトが引数にあり、相対パスの引数は作業
     ///   フォルダで決まるため。PR #843のレビュー）
@@ -529,6 +557,10 @@ impl PluginConfig {
         struct Container<'a> {
             image: &'a str,
             docker_command: &'a str,
+            command: &'a str,
+            args: &'a [String],
+            network: &'a str,
+            allowed_hosts: Option<&'a [String]>,
         }
         #[derive(Serialize)]
         struct Kubernetes<'a> {
@@ -536,6 +568,10 @@ impl PluginConfig {
             kubectl_command: &'a str,
             context: Option<&'a str>,
             namespace: Option<&'a str>,
+            command: &'a str,
+            args: &'a [String],
+            network: &'a str,
+            allowed_hosts: Option<&'a [String]>,
         }
         #[derive(Serialize)]
         struct Process<'a> {
@@ -553,6 +589,10 @@ impl PluginConfig {
                     .docker_command
                     .as_deref()
                     .map_or("docker", str::trim),
+                command: self.command.trim(),
+                args: &self.args,
+                network: container.network.as_deref().map_or("none", str::trim),
+                allowed_hosts: container.allowed_hosts.as_deref(),
             })
             .map(|json| format!("container {json}")),
             (None, Some(kubernetes)) => serde_json::to_string(&Kubernetes {
@@ -563,6 +603,10 @@ impl PluginConfig {
                     .map_or("kubectl", str::trim),
                 context: trimmed(&kubernetes.context),
                 namespace: trimmed(&kubernetes.namespace),
+                command: self.command.trim(),
+                args: &self.args,
+                network: kubernetes.network.as_deref().map_or("none", str::trim),
+                allowed_hosts: kubernetes.allowed_hosts.as_deref(),
             })
             .map(|json| format!("kubernetes {json}")),
             (None, None) => serde_json::to_string(&Process {
@@ -5416,7 +5460,7 @@ image = \"example/search:2\"
         .unwrap();
         assert_eq!(
             plugin.keyring_binding(),
-            r#"container {"image":"example/search","docker_command":"docker"}"#
+            r#"container {"image":"example/search","docker_command":"docker","command":"","args":[],"network":"none","allowed_hosts":null}"#
         );
         // 起動に使うコマンドが変われば、別の結び付き（PR #843のレビュー）
         let mut other = plugin.clone();
@@ -5435,8 +5479,14 @@ context = \"prod\"
         .unwrap();
         assert_eq!(
             plugin.keyring_binding(),
-            r#"kubernetes {"image":"example/search","kubectl_command":"kubectl","context":"prod","namespace":null}"#
+            r#"kubernetes {"image":"example/search","kubectl_command":"kubectl","context":"prod","namespace":null,"command":"","args":[],"network":"none","allowed_hosts":null}"#
         );
+        // Kubernetesで`keyring`を使うには、`context`と`namespace`が要る
+        let err = plugin.keyring_requirements().unwrap_err();
+        assert!(err.contains("needs namespace"), "{err}");
+        let mut complete = plugin.clone();
+        complete.kubernetes.as_mut().unwrap().namespace = Some("mcp".to_string());
+        assert!(complete.keyring_requirements().is_ok());
     }
 
     /// プラグインの相対パスは、設定ファイルのフォルダを基準にする（#598）
