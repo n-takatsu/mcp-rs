@@ -133,6 +133,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut limit = None;
     let mut words = Vec::new();
     while let Some(arg) = rest.next() {
+        // `--`より後ろは、`-`で始まっても名前・語（`-demo`という名前の
+        // プラグインのため。PR #832のレビュー）
+        if arg == "--" {
+            words.extend(rest.by_ref().map(|word| word.trim().to_string()));
+            break;
+        }
         let (option, inline) = match arg.split_once('=') {
             Some((option, value)) if option.starts_with("--") => (option, Some(value.to_string())),
             _ => (arg.as_str(), None),
@@ -268,7 +274,26 @@ fn read_config(path: &Path) -> Result<String, String> {
 fn parse_document(content: &str) -> Result<DocumentMut, String> {
     content
         .parse::<DocumentMut>()
-        .map_err(|e| format!("the config file is not valid TOML: {e}"))
+        .map_err(|e| describe_toml_error(&e, content))
+}
+
+/// TOMLの誤り。誤りの行（パスワード等が入りうる）は出さず、行と列と、
+/// 値を伏せた理由だけにする（`config::describe_toml_error`と同じ。PR #832のレビュー）
+fn describe_toml_error(error: &toml_edit::TomlError, content: &str) -> String {
+    let reason = crate::config::redact_config_error(error.message().trim());
+    match error.span() {
+        Some(span) => {
+            let before = &content[..span.start.min(content.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |text| text.chars().count())
+                + 1;
+            format!("the config file is not valid TOML (line {line}, column {column}): {reason}")
+        }
+        None => format!("the config file is not valid TOML: {reason}"),
+    }
 }
 
 /// `[[plugins]]`の1つ（一覧に使う分）
@@ -549,8 +574,11 @@ fn registry_url(registry: &str) -> Result<reqwest::Url, String> {
 async fn search(registry: &str, query: &str, limit: u32) -> Result<serde_json::Value, String> {
     let url = registry_url(registry)?;
     let host = url.host_str().unwrap_or("the registry").to_string();
+    // リダイレクトには従わない。従うと、https://の確認を経ずにhttp://等へ
+    // 移りうる（PR #832のレビュー）
     let client = reqwest::Client::builder()
         .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
     let response = client
@@ -757,6 +785,22 @@ mod tests {
                 registry: DEFAULT_REGISTRY.into()
             }
         );
+        assert_eq!(
+            parse(&strings(&["disable", "--config", "a", "--", "-demo"]))
+                .unwrap()
+                .action,
+            Action::Change(Change::Disable, "-demo".into())
+        );
+        assert_eq!(
+            parse(&strings(&["search", "--", "--x", "y"]))
+                .unwrap()
+                .action,
+            Action::Search {
+                query: "--x y".into(),
+                limit: DEFAULT_LIMIT,
+                registry: DEFAULT_REGISTRY.into()
+            }
+        );
         assert_eq!(parse(&strings(&["--help"])).unwrap().action, Action::Help);
         assert_eq!(
             parse(&strings(&["list", "-h"])).unwrap().action,
@@ -901,7 +945,10 @@ image = "registry.example.com/cluster:1"
         assert!(edit(twice, Change::Remove, "a")
             .unwrap_err()
             .contains("more than one"));
-        assert!(edit("not = [toml", Change::Remove, "a").is_err());
+        // 誤りの行（秘密が入りうる）は出さない
+        let error = edit("[server]\npassword = \"hunter2\"x\n", Change::Remove, "a").unwrap_err();
+        assert!(error.contains("line 2, column"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]
@@ -1043,5 +1090,30 @@ image = "registry.example.com/cluster:1"
         );
         // 答えないサーバー・HTTPのエラーは、エラーにする
         assert!(search("http://127.0.0.1:1", "x", 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_search_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{address}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            // 2つ目の接続（リダイレクト先）は来ない
+            tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                .await
+                .is_err()
+        });
+        let error = search(&format!("http://{address}"), "x", 1)
+            .await
+            .unwrap_err();
+        assert!(error.contains("302"), "{error}");
+        assert!(server.await.unwrap(), "followed the redirect");
     }
 }
