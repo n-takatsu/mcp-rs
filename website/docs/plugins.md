@@ -178,7 +178,13 @@ The plugin's pod runs with:
 
 When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl delete` on the Job and the Secret (and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies) and waits up to 10 seconds for it to finish. A tool call still in progress when mcp-rs exits ends with an error. If mcp-rs is killed, the plugin's standard input closes, the plugin exits, and Kubernetes deletes the Job 60 seconds later.
 
-If mcp-rs is killed while it is starting a plugin with `env` or `network = "allowlist"` (before it resumes the suspended Job), the Job stays suspended and is not deleted, and neither are its Secret and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies. The proxy's pod keeps running and counts toward the namespace's quotas, but accepts connections only from the plugin's pod, which never starts. Look for such Jobs with `kubectl get jobs -l mcp-rs.plugin` (a suspended Job shows `Suspended` in its status), and delete them with `kubectl delete job <Job name>`: Kubernetes then deletes what it owns.
+If mcp-rs is killed while it is starting a plugin with `env` or `network = "allowlist"` (before it resumes the suspended Job), the Job stays suspended and is not deleted, and neither are its Secret and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies. The proxy's pod keeps running and counts toward the namespace's quotas, but accepts connections only from the plugin's pod, which never starts. Look for such Jobs (`SUSPENDED` is `true`), and delete them: Kubernetes then deletes what it owns. Add `-n` and `--context` with the `namespace` and `context` of `[plugins.kubernetes]` if you set them:
+
+```sh
+kubectl get jobs -l mcp-rs.plugin -n mcp-plugins --context my-cluster \
+  -o custom-columns=NAME:.metadata.name,SUSPENDED:.spec.suspend
+kubectl delete job <Job name> -n mcp-plugins --context my-cluster
+```
 
 > **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network, kindnet, from kind v0.24.0; v0.23.0 and earlier do not enforce it). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` and `network = "allowlist"` have no effect. Check with your cluster administrator.
 >
