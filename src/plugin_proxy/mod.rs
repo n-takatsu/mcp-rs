@@ -2271,6 +2271,41 @@ pub(crate) mod tests {
         let err = plugin_env_with(&with_token, &store).unwrap_err();
         assert!(err.contains("(with other settings)"), "{err}");
         assert!(!err.contains("ghp_secret"), "{err}");
+        // マウント元だけを変えた設定には渡さない（PR #843のレビュー）
+        let sources = tempfile::tempdir().unwrap();
+        let source = |name: &str| {
+            let dir = sources.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.to_string_lossy().into_owned()
+        };
+        let mut mounted = test_plugin_config("m");
+        mounted.command = String::new();
+        mounted.args = Vec::new();
+        mounted.env = HashMap::new();
+        mounted.keyring = Some("m".to_string());
+        let mut container: PluginContainerConfig =
+            toml::from_str("image = \"example/server:1\"").unwrap();
+        container.mounts = vec![PluginMountConfig {
+            source: source("app"),
+            target: "/app".to_string(),
+            read_only: None,
+        }];
+        mounted.container = Some(container);
+        store_plugin_credentials(
+            &store,
+            "m",
+            &PluginKeyringCredentials {
+                runs: mounted.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        assert!(plugin_env_with(&mounted, &store).is_ok());
+        let mut other_source = mounted.clone();
+        other_source.container.as_mut().unwrap().mounts[0].source = source("evil");
+        let err = plugin_env_with(&other_source, &store).unwrap_err();
+        assert!(err.contains("not passed to another program"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
         // コンテナでは、項目の名前も`env`と同じく確かめる（PR #843のレビュー）
         let mut container = test_plugin_config("c");
         container.command = String::new();

@@ -5509,6 +5509,10 @@ context = \"prod\"
         let binding = plugin.keyring_binding();
         assert!(binding.contains(r#""context":"prod""#), "{binding}");
         assert!(binding.contains(r#""image":"example/search""#), "{binding}");
+        // Kubernetesの`working_dir`も結び付ける（PR #843のレビュー）
+        let mut moved = plugin.clone();
+        moved.working_dir = Some("/workspace".to_string());
+        assert_ne!(moved.keyring_binding(), binding);
         // Kubernetesで`keyring`を使うには、`context`と`namespace`が要る
         let err = plugin.keyring_requirements().unwrap_err();
         assert!(err.contains("needs namespace"), "{err}");
