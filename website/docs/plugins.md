@@ -182,6 +182,8 @@ When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl
 >
 > NetworkPolicies add up: a pod may receive or send whatever any policy that selects it allows. If another NetworkPolicy in the namespace selects the plugin's pod (for example, one with an empty `podSelector` that allows all outgoing traffic), the plugin can also send that traffic, and `network = "none"` and `network = "allowlist"` no longer limit it. Use a namespace for plugins in which no other policy allows their pods to send traffic.
 >
+> A NetworkPolicy takes effect only after the network plugin has applied it, and the Kubernetes API does not tell when that has happened. Right after `mcp-rs-plugin-deny-all` (and, with `network = "allowlist"`, the plugin's own policy) is first created, a plugin pod that starts before the policy is in effect on its node may be able to send traffic for that short time. To avoid this, create `mcp-rs-plugin-deny-all` in the namespace in advance (for example, by starting a plugin with `network = "none"` once).
+>
 > Even where it is enforced, traffic between a pod and the node it runs on may still be allowed: Kubernetes leaves this to the network plugin. For example, on a single-node kind cluster, the plugin can still open a connection to the API server, which runs on the same node. The plugin has no service account token, so the API server treats it as an anonymous user.
 
 The user or ServiceAccount that `kubectl` runs as needs these permissions in the namespace:
