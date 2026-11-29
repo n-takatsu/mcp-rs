@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     （WordPressのURL・`[database]`のホストと同じ考え方）。`keyring`を使う
     子プロセスは、`working_dir`が無ければ設定ファイルのフォルダで動かす。
     表示とエラーでは、引数は数だけ示す
+  - `docker_command`・`kubectl_command`の、区切り文字を含む相対パス
+    （`./bin/docker`等）は、`command`と同じく設定ファイルのフォルダを基準に
+    する（今までは、mcp-rsを起動したフォルダ）。名前だけ（`podman`等）は、
+    今までどおり`PATH`から探す
   - `mcp-rs plugin keyring set <プラグイン名>`で、名前と値を聞いて入れる（値は
     画面に出さない）。`keyring`が無ければ、プラグイン名で書き足すかを聞く。
     `show <項目の名前>`は結び付く先と環境変数の名前だけを出し、`delete`は

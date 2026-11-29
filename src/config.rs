@@ -599,19 +599,34 @@ impl PluginConfig {
     /// では開いたフォルダ）を基準にしていた。`command`は、区切り文字を含む
     /// とき（`./server`・`scripts/run.sh`等）だけ。`node`のような名前だけの
     /// ものは、今までどおり`PATH`から探す。コンテナ・Kubernetesでは、
-    /// どちらもコンテナの中のパスなので変えない
+    /// どちらもコンテナの中のパスなので変えない。ホストで動かす
+    /// `docker_command`・`kubectl_command`は、`command`と同じく区切り文字を
+    /// 含むときだけ、設定ファイルのフォルダを基準にする（PR #843のレビュー）
     pub fn resolve_paths(&mut self, base: Option<&std::path::Path>) {
         let Some(base) = base else {
             return;
         };
+        let resolve_program = |program: &mut String| {
+            let trimmed = program.trim();
+            let has_separator = trimmed.contains('/') || trimmed.contains('\\');
+            if has_separator && std::path::Path::new(trimmed).is_relative() {
+                *program = base.join(trimmed).to_string_lossy().into_owned();
+            }
+        };
+        if let Some(container) = self.container.as_mut() {
+            if let Some(program) = container.docker_command.as_mut() {
+                resolve_program(program);
+            }
+        }
+        if let Some(kubernetes) = self.kubernetes.as_mut() {
+            if let Some(program) = kubernetes.kubectl_command.as_mut() {
+                resolve_program(program);
+            }
+        }
         if self.container.is_some() || self.kubernetes.is_some() {
             return;
         }
-        let command = self.command.trim();
-        let has_separator = command.contains('/') || command.contains('\\');
-        if has_separator && std::path::Path::new(command).is_relative() {
-            self.command = base.join(command).to_string_lossy().into_owned();
-        }
+        resolve_program(&mut self.command);
         if let Some(dir) = self.working_dir.as_mut() {
             if std::path::Path::new(dir.trim()).is_relative() {
                 *dir = base.join(dir.trim()).to_string_lossy().into_owned();
@@ -5495,6 +5510,36 @@ image = \"example/search:2\"
         let mut limited = plugin.clone();
         limited.container.as_mut().unwrap().memory = Some("1g".to_string());
         assert_eq!(limited.keyring_binding(), plugin.keyring_binding());
+        // ホストで動かす`docker_command`の相対パスは、設定ファイルのフォルダを
+        // 基準にする。名前だけなら`PATH`から探す（PR #843のレビュー）
+        let mut relative = plugin.clone();
+        relative.container.as_mut().unwrap().docker_command = Some("./bin/docker".to_string());
+        relative.resolve_paths(Some(std::path::Path::new("/configs")));
+        let expected = std::path::Path::new("/configs")
+            .join("./bin/docker")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            relative
+                .container
+                .as_ref()
+                .unwrap()
+                .docker_command
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        let mut by_name = plugin.clone();
+        by_name.container.as_mut().unwrap().docker_command = Some("podman".to_string());
+        by_name.resolve_paths(Some(std::path::Path::new("/configs")));
+        assert_eq!(
+            by_name
+                .container
+                .as_ref()
+                .unwrap()
+                .docker_command
+                .as_deref(),
+            Some("podman")
+        );
         let mut tagged = plugin.clone();
         tagged.container.as_mut().unwrap().image = "example/search:3@sha256:abc".to_string();
         assert_eq!(tagged.keyring_binding(), plugin.keyring_binding());
