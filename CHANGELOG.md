@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 設定ファイルのプラグインを管理する`mcp-rs plugin`を足した（#616の1つ目の段階）
+  - `list`: `[[plugins]]`の名前・有効か・動かし方（子プロセス・コンテナ・
+    Kubernetes）・イメージまたはコマンドを表で出す
+  - `enable`・`disable`・`remove`: `enabled`を書き換える・`[[plugins]]`を
+    （`[plugins.container]`等ごと）消す。コメントを残し、`mcp-rs init`と同じく
+    前のファイルを控えに残して、一時ファイルを経て置き換える。変えた後は
+    再起動が要ることを知らせる
+  - `search`: MCPの公式のレジストリ（MCP Registry）から探し、使えるパッケージ
+    （npm・PyPI・Dockerのイメージ等）と、要る環境変数を出す。HTTPでしか
+    使えない（リモートの）サーバーは、プラグインにできないと示す。
+    レジストリの中身は誰でも書けるので、制御文字は出さない
+  - 入れる（`add`）のは、プラグインの`env`を資格情報ストアから読む仕組みと
+    合わせて、次に作る
 - コンテナのプラグインの外への通信を、許可した行き先にだけ中継する`network = "allowlist"`
   と`allowed_hosts`（`["api.example.com:443"]`、`*.example.com:443`も可）を
   足した（#615）。今までは、ネットワークは無し（`none`）か全部（`bridge`）しか
