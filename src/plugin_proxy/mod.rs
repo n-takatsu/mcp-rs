@@ -137,7 +137,51 @@ fn is_docker_cli_env_var(key: &str) -> bool {
 /// プラグインに渡す環境変数（設定の`env`の`${VAR}`を展開したもの）。
 /// 参照先が見つからない値・`${`の書き方がおかしい値は渡さない（#454）。
 /// 名前順。
-fn plugin_env(config: &PluginConfig) -> Vec<(String, String)> {
+fn plugin_env(config: &PluginConfig) -> Result<Vec<(String, String)>, String> {
+    plugin_env_with(config, &crate::security::keyring_store::OsKeyring)
+}
+
+/// `keyring`の項目が読め、このプラグインに渡せるか（`mcp-rs check`。#616）。
+/// `keyring`が無ければ確かめない
+pub fn check_keyring(config: &PluginConfig) -> Result<(), String> {
+    if config.keyring.is_none() {
+        return Ok(());
+    }
+    plugin_env(config).map(|_| ())
+}
+
+/// `plugin_env`の本体。`keyring`があれば、`store`からその項目の環境変数を
+/// 読んで足す（#616）。項目が、このプラグインの動かすもの
+/// （`keyring_binding`）に結び付いていなければ、起動しない
+fn plugin_env_with(
+    config: &PluginConfig,
+    store: &dyn crate::security::keyring_store::SecretStore,
+) -> Result<Vec<(String, String)>, String> {
+    let mut env = plugin_env_from_config(config);
+    let Some(name) = config.keyring.as_deref() else {
+        return Ok(env);
+    };
+    let credentials = crate::security::keyring_store::load_plugin_credentials(
+        store,
+        name,
+        &config.keyring_binding(),
+    )
+    .map_err(|e| format!("keyring: {e}"))?;
+    for (key, value) in &credentials.env {
+        if config.env.contains_key(key) {
+            return Err(format!(
+                "keyring: the environment variable {key} is both in env and in the keyring entry '{}'. Remove it from one of them",
+                name.trim()
+            ));
+        }
+        env.push((key.clone(), value.to_string()));
+    }
+    env.sort();
+    Ok(env)
+}
+
+/// `env`に書いた環境変数（`${VAR}`を展開したもの）
+fn plugin_env_from_config(config: &PluginConfig) -> Vec<(String, String)> {
     let mut env = Vec::new();
     for (key, value) in &config.env {
         match McpConfig::expand_env_vars(value) {
@@ -1563,7 +1607,7 @@ impl PluginHandler {
             .max_response_bytes
             .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
 
-        let env = plugin_env(config);
+        let env = plugin_env(config)?;
         let mut cleanup = None;
         // `network = "allowlist"`の中継のプロキシ（#615）
         let mut egress_proxy = None;
@@ -2109,6 +2153,73 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::{PluginKubernetesConfig, PluginMountConfig};
 
+    /// `keyring`の環境変数は、同じものを動かすプラグインにだけ渡す。`env`と
+    /// 同じ名前は断る（#616）
+    #[test]
+    fn test_plugin_env_reads_the_keyring() {
+        use crate::security::keyring_store::{
+            store_plugin_credentials, MemoryStore, PluginKeyringCredentials,
+        };
+        let store = MemoryStore::default();
+        let mut config = test_plugin_config("p");
+        config.env = HashMap::from([("PLAIN".to_string(), "v".to_string())]);
+        // `keyring`が無ければ、`env`だけ
+        assert_eq!(
+            plugin_env_with(&config, &store).unwrap(),
+            vec![("PLAIN".to_string(), "v".to_string())]
+        );
+        config.keyring = Some("p".to_string());
+        let err = plugin_env_with(&config, &store).unwrap_err();
+        assert!(
+            err.starts_with("keyring: no plugin environment variables"),
+            "{err}"
+        );
+        let env = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), zeroize::Zeroizing::new(v.to_string())))
+                .collect()
+        };
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_env_with(&config, &store).unwrap(),
+            vec![
+                ("PLAIN".to_string(), "v".to_string()),
+                ("TOKEN".to_string(), "secret".to_string())
+            ]
+        );
+        // 別のコマンドを動かす設定には渡さない
+        let mut other = config.clone();
+        other.command = "evil".to_string();
+        let err = plugin_env_with(&other, &store).unwrap_err();
+        assert!(err.contains("not passed to another program"), "{err}");
+        assert!(!err.contains("secret"));
+        // `env`と同じ名前
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("PLAIN", "x")]),
+            },
+        )
+        .unwrap();
+        let err = plugin_env_with(&config, &store).unwrap_err();
+        assert!(
+            err.contains("both in env and in the keyring entry"),
+            "{err}"
+        );
+        assert!(!err.contains("\"x\""));
+    }
+
     /// 後片付けのコマンドを覚えておき、終了を待てる（PR #672のレビュー）。
     /// 起動できなかったコマンドは、失敗として返す（#684）
     #[test]
@@ -2551,6 +2662,7 @@ pub(crate) mod tests {
                 "--test-threads=1".to_string(),
             ],
             env,
+            keyring: None,
             working_dir: None,
             container: None,
             kubernetes: None,

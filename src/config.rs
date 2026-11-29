@@ -515,6 +515,30 @@ fn is_sqlite_uri(value: &str) -> bool {
 }
 
 impl PluginConfig {
+    /// `keyring`の項目を結び付ける、このプラグインが動かすもの（#616）。
+    /// コンテナ・Kubernetesは`image <イメージ>`（タグ・ダイジェストを除く。
+    /// 版を上げても入れ直さなくてよい）。子プロセスは`command <JSON>`
+    /// （コマンドと引数の配列。`node`のように名前だけのコマンドは、動かす
+    /// スクリプトが引数にあるため）。`resolve_paths`の後に使う
+    pub fn keyring_binding(&self) -> String {
+        let image = match (&self.container, &self.kubernetes) {
+            (Some(container), _) => Some(container.image.as_str()),
+            (None, Some(kubernetes)) => Some(kubernetes.image.as_str()),
+            (None, None) => None,
+        };
+        match image {
+            Some(image) => format!("image {}", image_repository(image)),
+            None => {
+                let mut command = vec![self.command.trim().to_string()];
+                command.extend(self.args.iter().cloned());
+                format!(
+                    "command {}",
+                    serde_json::to_string(&command).unwrap_or_default()
+                )
+            }
+        }
+    }
+
     /// 相対パスの`command`・`working_dir`を、`base`（設定ファイルのフォルダ）
     /// を基準にする（#598）。以前は、mcp-rsを起動したフォルダ（Claude Code
     /// では開いたフォルダ）を基準にしていた。`command`は、区切り文字を含む
@@ -541,6 +565,19 @@ impl PluginConfig {
     }
 }
 
+/// イメージの名前から、タグとダイジェストを除く（#616）。
+/// `ghcr.io/github/github-mcp-server:1.2@sha256:...`は
+/// `ghcr.io/github/github-mcp-server`。ポート（`localhost:5000/x`）の`:`は残す
+fn image_repository(image: &str) -> &str {
+    let image = image.trim();
+    let image = image.split_once('@').map_or(image, |(name, _)| name);
+    let last = image.rfind('/').map_or(0, |i| i + 1);
+    match image[last..].find(':') {
+        Some(colon) => &image[..last + colon],
+        None => image,
+    }
+}
+
 /// プラグイン1つ分の設定（#394）。プラグインは、別プロセスで動くMCP
 /// サーバー（標準入出力で通信する）として起動する。
 #[derive(Clone, Deserialize, Serialize)]
@@ -560,6 +597,12 @@ pub struct PluginConfig {
     /// 書いたものだけを渡す。値の`${VAR}`は本体の環境変数で展開する
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// OSの資格情報ストアの項目の名前（#616）。書くと、その項目の環境変数
+    /// （APIキー等）を、`env`に加えてプラグインに渡す。項目は、入れたときの
+    /// プラグインのイメージ（タグ・ダイジェストを除く）またはコマンドと
+    /// 引数（`keyring_binding`）に結び付き、別のものを動かす設定には渡さない。
+    /// `mcp-rs plugin keyring set <name>`で入れる
+    pub keyring: Option<String>,
     /// 子プロセスの作業フォルダ。省略時は本体と同じ。`container`を
     /// 指定した場合は、コンテナ内の作業フォルダ
     pub working_dir: Option<String>,
@@ -599,6 +642,7 @@ impl fmt::Debug for PluginConfig {
             .field("command", &self.command)
             .field("args", &self.args)
             .field("env_keys", &env_keys)
+            .field("keyring", &self.keyring)
             .field("working_dir", &self.working_dir)
             .field("container", &self.container)
             .field("kubernetes", &self.kubernetes)
@@ -5285,6 +5329,38 @@ enabled = false
         assert!(McpConfig::resolve_database_credentials_with(&mut disabled, &store).is_ok());
     }
 
+    /// `keyring`の項目を結び付けるもの。イメージはタグ・ダイジェストを除き、
+    /// レジストリのポートは残す。子プロセスはコマンドと引数（#616）
+    #[test]
+    fn test_plugin_keyring_binding() {
+        assert_eq!(
+            image_repository("ghcr.io/github/github-mcp-server:1.2@sha256:abc"),
+            "ghcr.io/github/github-mcp-server"
+        );
+        assert_eq!(image_repository("localhost:5000/x"), "localhost:5000/x");
+        assert_eq!(image_repository("localhost:5000/x:1"), "localhost:5000/x");
+        assert_eq!(image_repository(" alpine@sha256:abc "), "alpine");
+        let plugin: PluginConfig = toml::from_str(
+            "name = \"p\"
+command = \"node\"
+args = [\"server.js\", \"a b\"]
+",
+        )
+        .unwrap();
+        assert_eq!(
+            plugin.keyring_binding(),
+            r#"command ["node","server.js","a b"]"#
+        );
+        let plugin: PluginConfig = toml::from_str(
+            "name = \"p\"
+[container]
+image = \"example/search:2\"
+",
+        )
+        .unwrap();
+        assert_eq!(plugin.keyring_binding(), "image example/search");
+    }
+
     /// プラグインの相対パスは、設定ファイルのフォルダを基準にする（#598）
     #[test]
     fn test_plugin_relative_paths_are_resolved_from_the_config_folder() {
@@ -5294,6 +5370,7 @@ enabled = false
             command: command.to_string(),
             args: Vec::new(),
             env: HashMap::new(),
+            keyring: None,
             working_dir: working_dir.map(str::to_string),
             container: None,
             kubernetes: None,

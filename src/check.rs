@@ -719,6 +719,12 @@ async fn check_plugins(plugins: &[PluginConfig], offline: bool, report: &mut Rep
             report.push(Status::Error, &item, e);
             continue;
         }
+        // `keyring`の環境変数（#616）。起動せずに確かめられるので、
+        // `--offline`でも確かめる
+        if let Err(e) = crate::plugin_proxy::check_keyring(plugin) {
+            report.push(Status::Error, &item, e);
+            continue;
+        }
         if offline {
             report.push(
                 Status::Skip,

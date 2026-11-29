@@ -6,6 +6,8 @@
 //! - `enable <名前>`・`disable <名前>`: `enabled`を書き換える
 //! - `remove <名前>`: その`[[plugins]]`（`[plugins.container]`等も）を消す
 //! - `search <語>...`: レジストリから探す。設定ファイルには触れない
+//! - `keyring ...`: プラグインの環境変数を資格情報ストアに入れる
+//!   （`crate::plugin_keyring`）
 //!
 //! 書き換えは`mcp-rs init`と同じく、前のファイルを控えに残し、一時
 //! ファイルを経て置き換える。コメント等は残す（`toml_edit`）。プラグインは
@@ -39,6 +41,7 @@ const HELP: &str = "Usage: mcp-rs plugin list [--config <path>]
        mcp-rs plugin disable <name> [--config <path>]
        mcp-rs plugin remove <name> [--config <path>]
        mcp-rs plugin search <words>... [--limit <n>] [--registry <url>]
+       mcp-rs plugin keyring set|show|delete <name> (see mcp-rs plugin keyring --help)
 
 Manages the plugins ([[plugins]]) in the config file, and searches the MCP
 Registry for MCP servers to use as plugins.
@@ -51,6 +54,8 @@ Registry for MCP servers to use as plugins.
            other tables under it)
   search   Searches the MCP Registry, and shows how each server can be run.
            It does not change the config file
+  keyring  Keeps the plugin's environment variables (API keys, tokens) in
+           the OS credential store, for keyring = \"<name>\" in [[plugins]]
 
 enable, disable and remove keep a backup copy of the config file, and keep
 comments. mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI
@@ -111,7 +116,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let action = match rest.next().map(String::as_str) {
         None => {
             return Err(format!(
-                "{SUBCOMMAND} needs list, enable, disable, remove or search. {usage}"
+                "{SUBCOMMAND} needs list, enable, disable, remove, search or keyring. {usage}"
             ))
         }
         Some("-h" | "--help") => {
@@ -123,7 +128,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         Some(action @ ("list" | "enable" | "disable" | "remove" | "search")) => action,
         Some(other) => {
             return Err(format!(
-                "unknown action '{other}' (use list, enable, disable, remove or search). {usage}"
+                "unknown action '{other}' (use list, enable, disable, remove, search or keyring). {usage}"
             ))
         }
     };
@@ -222,6 +227,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// サブコマンドを実行する。`args`は、サブコマンドの名前より後ろの引数
 pub async fn run(args: &[String]) -> Result<(), String> {
+    // `keyring`は、プラグインの環境変数を資格情報ストアに入れる（#616）
+    if args.first().map(String::as_str) == Some("keyring") {
+        return crate::plugin_keyring::run(&args[1..]);
+    }
     let args = parse(args)?;
     match args.action {
         Action::Help => println!("{HELP}"),
@@ -248,7 +257,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
 }
 
 /// 使う設定ファイル。`--config`、無ければ`MCP_RS_CONFIG`、無ければ既定の場所
-fn config_path(config: Option<String>) -> Result<PathBuf, String> {
+pub(crate) fn config_path(config: Option<String>) -> Result<PathBuf, String> {
     let path = config
         .or_else(|| {
             crate::config::config_path_from_env(
@@ -261,7 +270,7 @@ fn config_path(config: Option<String>) -> Result<PathBuf, String> {
     std::path::absolute(&path).map_err(|e| format!("cannot use {path}: {e}"))
 }
 
-fn read_config(path: &Path) -> Result<String, String> {
+pub(crate) fn read_config(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!(
             "there is no config file at {} (create one with mcp-rs init, or pass another with --config <path>)",
@@ -271,7 +280,7 @@ fn read_config(path: &Path) -> Result<String, String> {
     })
 }
 
-fn parse_document(content: &str) -> Result<DocumentMut, String> {
+pub(crate) fn parse_document(content: &str) -> Result<DocumentMut, String> {
     content
         .parse::<DocumentMut>()
         .map_err(|e| describe_toml_error(&e, content))
@@ -307,7 +316,9 @@ struct PluginSummary {
 
 /// `[[plugins]]`の要素。`plugins = [{ ... }]`（インラインのテーブル）も扱う。
 /// テーブルでない要素は`None`（数を数えるため、飛ばさない）
-fn plugin_entries(document: &DocumentMut) -> Result<Vec<Option<&dyn TableLike>>, String> {
+pub(crate) fn plugin_entries(
+    document: &DocumentMut,
+) -> Result<Vec<Option<&dyn TableLike>>, String> {
     match document.get("plugins") {
         None => Ok(Vec::new()),
         Some(Item::ArrayOfTables(tables)) => Ok(tables
@@ -417,7 +428,7 @@ fn list_text(path: &Path, content: &str) -> Result<String, String> {
 }
 
 /// `name`の`[[plugins]]`の位置
-fn find_plugin(document: &DocumentMut, name: &str) -> Result<usize, String> {
+pub(crate) fn find_plugin(document: &DocumentMut, name: &str) -> Result<usize, String> {
     let entries = plugin_entries(document)?;
     let names: Vec<&str> = entries
         .iter()
@@ -552,7 +563,7 @@ fn apply_change(path: &Path, content: &str, change: Change, name: &str) -> Resul
 
 /// 端末に出せる形にする。制御文字（端末を操作するエスケープ等）は`?`に
 /// 換える。レジストリの中身は誰でも書けるため
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
