@@ -396,6 +396,9 @@ fn describe_toml_error(error: &toml_edit::TomlError, content: &str) -> String {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PluginSummary {
     name: String,
+    /// `name`が書いてあるか。無ければ`name`は`(no name)`と出すだけで、
+    /// 画面からは操作させない（PR #847のレビュー）
+    named: bool,
     enabled: bool,
     runs_in: &'static str,
     what: String,
@@ -429,6 +432,7 @@ fn string_of<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a str> {
 }
 
 fn summarize(table: &dyn TableLike) -> PluginSummary {
+    let named = string_of(table, "name").is_some();
     let name = string_of(table, "name").unwrap_or("(no name)").to_string();
     let enabled = table.get("enabled").and_then(Item::as_bool).unwrap_or(true);
     let nested = |key: &str| table.get(key).and_then(Item::as_table_like);
@@ -458,6 +462,7 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
     };
     PluginSummary {
         name,
+        named,
         enabled,
         runs_in,
         what,

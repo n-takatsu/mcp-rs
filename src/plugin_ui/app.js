@@ -107,12 +107,18 @@ function render(answer) {
     );
     const actions = document.createElement("td");
     actions.className = "actions";
-    actions.append(
-      plugin.enabled
-        ? button("Disable", "disable", plugin.name)
-        : button("Enable", "enable", plugin.name),
-      button("Remove", "remove", plugin.name, true),
-    );
+    // A row without a name cannot be changed here: "(no name)" is only shown,
+    // and could be the name of another entry. Fix it in the config file.
+    if (plugin.named) {
+      actions.append(
+        plugin.enabled
+          ? button("Disable", "disable", plugin.name)
+          : button("Enable", "enable", plugin.name),
+        button("Remove", "remove", plugin.name, true),
+      );
+    } else {
+      actions.textContent = "Add name = \"...\" in the config file";
+    }
     row.append(actions);
     body.append(row);
   }

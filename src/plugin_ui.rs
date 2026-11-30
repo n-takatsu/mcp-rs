@@ -508,6 +508,7 @@ image = "example/search"
         let shown = answer["revision"].as_str().unwrap().to_string();
         assert_eq!(shown, revision(CONFIG));
         assert_eq!(answer["plugins"][0]["name"], "fs");
+        assert_eq!(answer["plugins"][0]["named"], true);
         assert_eq!(answer["plugins"][1]["enabled"], false);
         assert_eq!(answer["plugins"][1]["runs_in"], "container");
         // 引数は数だけ（`list`と同じ）
@@ -583,6 +584,20 @@ image = "example/search"
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("there is no plugin '.'"), "{body}");
+    }
+
+    /// 名前の無い項目は`named: false`で、画面から操作させない（PR #847のレビュー）
+    #[test]
+    fn test_unnamed_entry() {
+        let plugins = plugin_summaries(
+            "[[plugins]]
+command = \"x\"
+",
+        )
+        .unwrap();
+        let value = serde_json::to_value(&plugins).unwrap();
+        assert_eq!(value[0]["name"], "(no name)");
+        assert_eq!(value[0]["named"], false);
     }
 
     #[test]
