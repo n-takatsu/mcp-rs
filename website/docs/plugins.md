@@ -84,6 +84,7 @@ mcp-rs plugin enable example       # enabled = true
 mcp-rs plugin remove example       # removes the [[plugins]] entry, with [plugins.container] and the other tables under it
 mcp-rs plugin search filesystem    # --limit <n> (default 10), --registry <url>
 mcp-rs plugin add io.github.github/github-mcp-server   # --name <name>, --registry <url>; see Adding a server from the registry
+mcp-rs plugin ui                   # a page in your browser to list, enable, disable and remove; see Managing plugins in your browser
 mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential store
 ```
 
@@ -93,6 +94,20 @@ mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential s
 - mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) after a change
 - `search` does not change the config file. For each server, it shows the packages it can be started from (for example `npm`, `pypi`, or a Docker image, which can run in [`[plugins.container]`](#running-a-plugin-in-a-container)) and the environment variables it requires. mcp-rs starts plugins over standard input/output only, so servers offered only over HTTP (remote) cannot be used as plugins. To use one, run `mcp-rs plugin add` with its name, or add `[[plugins]]` by hand as described above
 - Anyone can publish to the MCP Registry, and mcp-rs does not check the servers there. A plugin runs someone else's program: prefer running it in a container, with `network = "none"` or [`"allowlist"`](#reaching-only-some-hosts), and read [What mcp-rs enforces](#what-mcp-rs-enforces)
+
+### Managing plugins in your browser
+
+`mcp-rs plugin ui` opens a page in your browser that lists the plugins in the config file (as `list` does) and enables, disables or removes them (as `enable`, `disable` and `remove` do, with the same backup copy and lock). If the config file changes after the page shows the list (for example, edited by hand), the page changes nothing and asks you to check the list again. It runs until you press Ctrl+C in its terminal. `--config <path>` works as for the other commands; `--no-open` prints the page's address without opening the browser.
+
+The page can change the config file, so mcp-rs keeps other sites from using it:
+
+- It listens on `127.0.0.1` only, on a free port chosen each time
+- The address it prints and opens (`http://127.0.0.1:<port>/ui/<code>/`) works once: only that page gets a session token, which the page keeps for its tab (in `sessionStorage`, which belongs to `127.0.0.1:<port>` only) and the address changes to `/ui/`. Someone who sees the address later (in the terminal, or in the arguments of the program that opens the browser) cannot use it. The token is not kept in a cookie, which the browser would also send to other services on `127.0.0.1`. To open the page in another tab or browser, run `ui` again. The code and the token are made anew each time
+- The page sends the token in a header with each request; pages of other sites cannot read it, nor send that header without asking first (a CORS preflight), which mcp-rs does not answer
+- Requests with another `Host` than `127.0.0.1:<port>` are refused (against DNS rebinding), and so are changes from another origin
+- The page loads nothing from other sites, runs no inline scripts, cannot be shown in another page's frame, and does not send its address to other sites (`Referrer-Policy: no-referrer`)
+
+Searching for and adding servers from the page is planned for a later version: use `search` and `add` for now.
 
 ### Adding a server from the registry
 
