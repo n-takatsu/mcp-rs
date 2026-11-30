@@ -832,15 +832,16 @@ fn plugin_toml(
     text
 }
 
-/// 子プロセスの`npx`・`uvx`が動くのに要る環境変数。`PATH`は、その
-/// プログラムのフォルダと、OSのフォルダだけ。ホームのフォルダ等は、今の
-/// 環境の値をそのまま書く
-fn runner_env_for(program: &Path) -> BTreeMap<String, String> {
-    let mut folders: Vec<std::path::PathBuf> = program
-        .parent()
-        .into_iter()
-        .map(Path::to_path_buf)
-        .collect();
+/// 子プロセスの`npx`・`uvx`が動くのに要る環境変数。`PATH`は、`programs`
+/// （`npx`と`node`等）のフォルダと、OSのフォルダだけ。ホームのフォルダ等は、
+/// 今の環境の値をそのまま書く
+fn runner_env_for(programs: &[&Path]) -> BTreeMap<String, String> {
+    let mut folders: Vec<std::path::PathBuf> = Vec::new();
+    for folder in programs.iter().filter_map(|program| program.parent()) {
+        if !folders.iter().any(|known| known == folder) {
+            folders.push(folder.to_path_buf());
+        }
+    }
     let names: &[&str] = if cfg!(windows) {
         if let Some(root) = std::env::var_os("SystemRoot") {
             let root = std::path::PathBuf::from(root);
@@ -1030,7 +1031,19 @@ pub(crate) fn add(
                     if *command == "npx" { "Node.js" } else { "uv" }
                 )
             })?;
-            runner_env = Some(runner_env_for(&program));
+            // `npx`は`node`で動く。npmの`prefix`を変えると別のフォルダに
+            // なるので、`node`も探してそのフォルダを足す（PR #845のレビュー）
+            let node =
+                if *command == "npx" {
+                    Some(host.find_program("node").ok_or(
+                        "node was not found in PATH (npx needs it). Install Node.js first",
+                    )?)
+                } else {
+                    None
+                };
+            let mut programs = vec![program.as_path()];
+            programs.extend(node.as_deref());
+            runner_env = Some(runner_env_for(&programs));
             (None, Some(program.to_string_lossy().into_owned()))
         }
     };
@@ -1157,7 +1170,7 @@ mod tests {
     use crate::security::keyring_store::{load_plugin_credentials, MemoryStore};
 
     /// 決めたダイジェストを返す。`None`なら調べられない。`npx`・`uvx`は
-    /// `/opt/runner/`にあるとする
+    /// `runner_folder()`に、`node`は別のフォルダ（`node_folder()`）にあるとする
     struct FixedDigest(Option<&'static str>);
 
     impl Host for FixedDigest {
@@ -1167,8 +1180,16 @@ mod tests {
                 .ok_or_else(|| "docker was not found".to_string())
         }
         fn find_program(&self, program: &str) -> Option<std::path::PathBuf> {
-            Some(runner_folder().join(program))
+            match program {
+                "node" => Some(node_folder().join(program)),
+                _ => Some(runner_folder().join(program)),
+            }
         }
+    }
+
+    /// テストの`node`のフォルダ（`npx`とは別。npmの`prefix`を変えたとき）
+    fn node_folder() -> std::path::PathBuf {
+        std::env::temp_dir().join("mcp-rs-test-node")
     }
 
     /// テストの`npx`・`uvx`のフォルダ（絶対パス）
@@ -1449,6 +1470,11 @@ mod tests {
         assert_eq!(
             std::env::split_paths(path_value).next(),
             Some(runner_folder())
+        );
+        // `node`が`npx`と別のフォルダでも、`PATH`で見つかる（PR #845のレビュー）
+        assert!(
+            std::env::split_paths(path_value).any(|folder| folder == node_folder()),
+            "{path_value}"
         );
         assert!(
             written.contains(

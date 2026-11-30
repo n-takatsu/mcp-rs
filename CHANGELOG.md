@@ -70,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     npm・PyPIの名前の形でないもの（URL・gitの指定等）も断る。
     レジストリが`npx`・`uvx`に渡すよう示す引数は、配布元を変えられるので使わない。
     mcp-rsは子プロセスに本体の環境変数を渡さないので、`npx`・`uvx`は絶対パスで
-    書き、動くのに要る`PATH`（そのフォルダとOSのフォルダだけ）とホームの
+    書き、動くのに要る`PATH`（そのフォルダ、`npx`なら`node`のフォルダ、OSのフォルダだけ）とホームの
     フォルダ（`HOME`、Windowsでは`USERPROFILE`・`APPDATA`等）を、`add`を
     実行した環境から`env`に書く。レジストリからは、これらの名前を書かない
   - レジストリが示す環境変数・引数を聞く。秘密の値（`isSecret`）の環境変数は
