@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>mcp-rs plugins</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>Plugins</h1>
+  <p class="config">Config file: <code id="config">…</code></p>
+  <p id="message" role="status" aria-live="polite"></p>
+  <table id="plugins" hidden>
+    <thead>
+      <tr><th>Name</th><th>State</th><th>Runs in</th><th>Image or command</th><th><span class="visually-hidden">Actions</span></th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <p id="empty" hidden>There are no plugins in the config file. To add one, run <code>mcp-rs plugin search</code> and <code>mcp-rs plugin add</code>.</p>
+  <p class="note">mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) after a change. Each change keeps a backup copy of the config file next to it.</p>
+  <p class="note">This page works only while <code>mcp-rs plugin ui</code> runs. Stop it with Ctrl+C in its terminal.</p>
+</main>
+</body>
+</html>

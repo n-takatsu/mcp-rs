@@ -53,6 +53,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `mcp-rs uninstall`は、`[[plugins]]`の`keyring`の項目も消すかを聞く。
     `set`で`keyring`を書き足さなかったとき・書けなかったときは、
     `uninstall`が見つけられないので、項目の消し方を伝える
+- 設定ファイルのプラグインを、手元のブラウザの画面で一覧し、有効・無効・削除する
+  `mcp-rs plugin ui`を足した（#616の2つ目の段階の始め）
+  - `127.0.0.1`の空いているポートで画面を出し、ブラウザで開く（`--no-open`で
+    URLを出すだけ）。Ctrl+Cで止める。書き換えは`enable`・`disable`・`remove`と
+    同じ（控え・ロック）
+  - 設定ファイルを書き換えられる画面なので、ほかのサイトから操作されないように
+    守る。起動のたびに作る使い捨てのトークンを、画面のURLと、操作のAPIの
+    ヘッダーで求める。`Host`が`127.0.0.1:<ポート>`でない要求（DNS
+    リバインディング）と、ほかのオリジンからの書き換えは断る。画面は外の
+    スクリプトもインラインのスクリプトも使わず（CSP）、ほかのページの枠に
+    入れさせず、URLを`Referer`で外に出さない
+  - 探す・入れる（`search`・`add`）は、次に画面に足す
 - MCP Registryのサーバーを`[[plugins]]`に書き足す`mcp-rs plugin add <サーバーの名前>`
   を足した（#616の1つ目の段階の残り）
   - Dockerのイメージがあるサーバーは、コンテナ（`[plugins.container]`）で

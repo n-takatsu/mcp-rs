@@ -8,6 +8,8 @@
 //! - `search <語>...`: レジストリから探す。設定ファイルには触れない
 //! - `add <サーバーの名前>`: レジストリのサーバーを`[[plugins]]`に書き足す
 //!   （`crate::plugin_add`）
+//! - `ui`: 一覧・有効・無効・削除を、手元のブラウザの画面でする
+//!   （`crate::plugin_ui`）
 //! - `keyring ...`: プラグインの環境変数を資格情報ストアに入れる
 //!   （`crate::plugin_keyring`）
 //!
@@ -44,6 +46,7 @@ const HELP: &str = "Usage: mcp-rs plugin list [--config <path>]
        mcp-rs plugin remove <name> [--config <path>]
        mcp-rs plugin search <words>... [--limit <n>] [--registry <url>]
        mcp-rs plugin add <server name> [--name <name>] [--config <path>] [--registry <url>]
+       mcp-rs plugin ui [--config <path>] [--no-open]
        mcp-rs plugin keyring set|show|delete <name> (see mcp-rs plugin keyring --help)
 
 Manages the plugins ([[plugins]]) in the config file, and searches the MCP
@@ -65,6 +68,9 @@ Registry for MCP servers to use as plugins.
            isolation, only after you confirm it. Asks for the server's
            settings; secret values go to the OS credential store (keyring),
            not to the config file
+  ui       Opens a page in your browser (on 127.0.0.1 only) that lists the
+           plugins and enables, disables or removes them, until you press
+           Ctrl+C. The page's address holds a one-time token: do not share it
   keyring  Keeps the plugin's environment variables (API keys, tokens) in
            the OS credential store, for keyring = \"<name>\" in [[plugins]]
 
@@ -80,6 +86,8 @@ Options:
   --config <path>   Config file to read and change. Without it, the file in
                     MCP_RS_CONFIG, or ~/.config/mcp-rs/config.toml
   --limit <n>       Number of servers to show (search only; 1 to 100, default 10)
+  --no-open         Print the page's address without opening the browser (ui
+                    only)
   --name <name>     Plugin name (add only; default: the last part of the
                     server name, such as github-mcp-server)
   --registry <url>  Registry to use (search and add; default
@@ -102,11 +110,14 @@ enum Action {
         name: Option<String>,
         registry: String,
     },
+    Ui {
+        open: bool,
+    },
 }
 
 /// `[[plugins]]`に加える変更
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Change {
+pub(crate) enum Change {
     Enable,
     Disable,
     Remove,
@@ -134,7 +145,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let action = match rest.next().map(String::as_str) {
         None => {
             return Err(format!(
-                "{SUBCOMMAND} needs list, enable, disable, remove, search, add or keyring. {usage}"
+                "{SUBCOMMAND} needs list, enable, disable, remove, search, add, ui or keyring. {usage}"
             ))
         }
         Some("-h" | "--help") => {
@@ -143,10 +154,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 config: None,
             })
         }
-        Some(action @ ("list" | "enable" | "disable" | "remove" | "search" | "add")) => action,
+        Some(action @ ("list" | "enable" | "disable" | "remove" | "search" | "add" | "ui")) => {
+            action
+        }
         Some(other) => {
             return Err(format!(
-                "unknown action '{other}' (use list, enable, disable, remove, search, add or keyring). {usage}"
+                "unknown action '{other}' (use list, enable, disable, remove, search, add, ui or keyring). {usage}"
             ))
         }
     };
@@ -155,6 +168,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut config = None;
     let mut name = None;
     let mut registry = None;
+    let mut open = true;
     let mut limit = None;
     let mut words = Vec::new();
     while let Some(arg) = rest.next() {
@@ -182,6 +196,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--config" if !search => config = Some(value("--config")?),
             "--registry" if search || add => registry = Some(value("--registry")?),
             "--name" if add => name = Some(value("--name")?.trim().to_string()),
+            "--no-open" if action == "ui" && inline.is_none() => open = false,
             "--limit" if search => {
                 let text = value("--limit")?;
                 limit = Some(
@@ -204,6 +219,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
     }
     words.retain(|word| !word.is_empty());
     let action = match action {
+        "ui" => {
+            if !words.is_empty() {
+                return Err(format!("{SUBCOMMAND} ui takes no name. {usage}"));
+            }
+            Action::Ui { open }
+        }
         "list" => {
             if !words.is_empty() {
                 return Err(format!("{SUBCOMMAND} list takes no name. {usage}"));
@@ -285,6 +306,10 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         } => {
             let answer = search(&registry, &query, limit).await?;
             print!("{}", search_text(&answer, &query));
+        }
+        Action::Ui { open } => {
+            let path = config_path(args.config)?;
+            crate::plugin_ui::run(path, open).await?;
         }
         Action::Add {
             server,
@@ -368,8 +393,8 @@ fn describe_toml_error(error: &toml_edit::TomlError, content: &str) -> String {
 }
 
 /// `[[plugins]]`の1つ（一覧に使う分）
-#[derive(Debug, PartialEq, Eq)]
-struct PluginSummary {
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PluginSummary {
     name: String,
     enabled: bool,
     runs_in: &'static str,
@@ -439,14 +464,19 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
     }
 }
 
-/// `list`の表示
-fn list_text(path: &Path, content: &str) -> Result<String, String> {
+/// 設定ファイルの中身の、`[[plugins]]`ごとの要約（`list`と`ui`で使う）
+pub(crate) fn plugin_summaries(content: &str) -> Result<Vec<PluginSummary>, String> {
     let document = parse_document(content)?;
-    let plugins: Vec<PluginSummary> = plugin_entries(&document)?
+    Ok(plugin_entries(&document)?
         .into_iter()
         .flatten()
         .map(summarize)
-        .collect();
+        .collect())
+}
+
+/// `list`の表示
+fn list_text(path: &Path, content: &str) -> Result<String, String> {
+    let plugins = plugin_summaries(content)?;
     if plugins.is_empty() {
         return Ok(format!(
             "There are no plugins in {}. To add one, see `mcp-rs {SUBCOMMAND} search` and the docs (Plugins).\n",
@@ -586,7 +616,12 @@ fn edit(content: &str, change: Change, name: &str) -> Result<Option<String>, Str
 }
 
 /// 変更を設定ファイルに書き、何をしたかを返す
-fn apply_change(path: &Path, content: &str, change: Change, name: &str) -> Result<String, String> {
+pub(crate) fn apply_change(
+    path: &Path,
+    content: &str,
+    change: Change,
+    name: &str,
+) -> Result<String, String> {
     let shown = printable(name);
     let Some(updated) = edit(content, change, name)? else {
         let state = if change == Change::Enable {
@@ -907,6 +942,13 @@ mod tests {
     #[test]
     fn test_parse() {
         assert_eq!(parse(&strings(&["list"])).unwrap().action, Action::List);
+        assert_eq!(
+            parse(&strings(&["ui"])).unwrap().action,
+            Action::Ui { open: true }
+        );
+        let ui = parse(&strings(&["ui", "--no-open", "--config", "a.toml"])).unwrap();
+        assert_eq!(ui.action, Action::Ui { open: false });
+        assert_eq!(ui.config.as_deref(), Some("a.toml"));
         let args = parse(&strings(&["disable", "search", "--config", "a.toml"])).unwrap();
         assert_eq!(
             args.action,
@@ -955,6 +997,9 @@ mod tests {
             &[][..],
             &["add"][..],
             &["add", "a", "b"][..],
+            &["ui", "x"][..],
+            &["list", "--no-open"][..],
+            &["ui", "--no-open=1"][..],
             &["add", "x", "--limit", "5"][..],
             &["enable"][..],
             &["enable", "a", "b"][..],
