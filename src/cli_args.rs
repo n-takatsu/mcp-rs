@@ -119,11 +119,11 @@ Commands:
                    Keep the password of [database] in the OS credential
                    store, for `keyring = \"<name>\"` in [database] (run
                    with --help for details)
-  {plugin} list|enable|disable|remove|search|keyring
+  {plugin} list|enable|disable|remove|search|add|keyring
                    Manage the plugins ([[plugins]]) in the config file,
                    search the MCP Registry for servers to use as plugins,
-                   and keep their API keys in the OS credential store (run
-                   with --help for details)
+                   add them, and keep their API keys in the OS credential
+                   store (run with --help for details)
   {credentials}
                    Encrypt a WordPress Application Password for the config
                    file (run with --help for details)

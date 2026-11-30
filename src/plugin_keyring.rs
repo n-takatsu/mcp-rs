@@ -204,7 +204,7 @@ fn not_plugin(name: &str) -> String {
 }
 
 /// 環境変数の名前として使えるか（英字・数字・`_`。数字で始まらない）
-fn valid_variable_name(name: &str) -> bool {
+pub(crate) fn valid_variable_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -227,7 +227,7 @@ fn runtime_allows(config: &PluginConfig, variable: &str) -> Result<(), String> {
 
 /// 設定ファイルの、`plugin`という名前の`[[plugins]]`。パスはまだ解決しない
 /// （`keyring`を決めてから、起動のときと同じく`resolve_paths`する）
-fn read_plugin(content: &str, plugin: &str) -> Result<PluginConfig, String> {
+pub(crate) fn read_plugin(content: &str, plugin: &str) -> Result<PluginConfig, String> {
     let document = parse_document(content)?;
     let index = find_plugin(&document, plugin)?;
     let table: toml::Table = content
@@ -433,24 +433,23 @@ fn add_keyring(
     Ok(backup)
 }
 
+/// テストの手伝い（`plugin add`のテストでも使う）
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::security::keyring_store::MemoryStore;
+pub(crate) mod tests_support {
     use std::collections::VecDeque;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
+    use zeroize::Zeroizing;
+
+    use crate::init::Prompt;
 
     /// 決めた答えを順に返し、表示を覚える
-    struct Script {
+    pub(crate) struct Script {
         answers: VecDeque<String>,
-        shown: Vec<String>,
+        pub(crate) shown: Vec<String>,
     }
 
     impl Script {
-        fn new(answers: &[&str]) -> Self {
+        pub(crate) fn new(answers: &[&str]) -> Self {
             Self {
                 answers: answers.iter().map(|s| s.to_string()).collect(),
                 shown: Vec::new(),
@@ -471,6 +470,17 @@ mod tests {
         fn say(&mut self, text: &str) {
             self.shown.push(text.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::Script;
+    use super::*;
+    use crate::security::keyring_store::MemoryStore;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
     }
 
     /// `set`と同じく、`keyring`を書いた形で作った結び付け

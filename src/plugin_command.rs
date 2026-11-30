@@ -6,14 +6,16 @@
 //! - `enable <名前>`・`disable <名前>`: `enabled`を書き換える
 //! - `remove <名前>`: その`[[plugins]]`（`[plugins.container]`等も）を消す
 //! - `search <語>...`: レジストリから探す。設定ファイルには触れない
+//! - `add <サーバーの名前>`: レジストリのサーバーを`[[plugins]]`に書き足す
+//!   （`crate::plugin_add`）
 //! - `keyring ...`: プラグインの環境変数を資格情報ストアに入れる
 //!   （`crate::plugin_keyring`）
 //!
 //! 書き換えは`mcp-rs init`と同じく、前のファイルを控えに残し、一時
 //! ファイルを経て置き換える。コメント等は残す（`toml_edit`）。プラグインは
 //! mcp-rsの起動のときに読むので、変えた後は再起動が要る。
-//! 入れる（`add`）のは、別に作る（#616の次の段階）。
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,6 +43,7 @@ const HELP: &str = "Usage: mcp-rs plugin list [--config <path>]
        mcp-rs plugin disable <name> [--config <path>]
        mcp-rs plugin remove <name> [--config <path>]
        mcp-rs plugin search <words>... [--limit <n>] [--registry <url>]
+       mcp-rs plugin add <server name> [--name <name>] [--config <path>] [--registry <url>]
        mcp-rs plugin keyring set|show|delete <name> (see mcp-rs plugin keyring --help)
 
 Manages the plugins ([[plugins]]) in the config file, and searches the MCP
@@ -54,11 +57,19 @@ Registry for MCP servers to use as plugins.
            other tables under it)
   search   Searches the MCP Registry, and shows how each server can be run.
            It does not change the config file
+  add      Adds a server from the MCP Registry (its name as search shows it)
+           as [[plugins]]. A server with a Docker image runs in a container,
+           with the image pinned by its digest (found with docker buildx
+           imagetools inspect) and network access only to the hosts you
+           enter. An npm or PyPI server runs as a process, without
+           isolation, only after you confirm it. Asks for the server's
+           settings; secret values go to the OS credential store (keyring),
+           not to the config file
   keyring  Keeps the plugin's environment variables (API keys, tokens) in
            the OS credential store, for keyring = \"<name>\" in [[plugins]]
 
-enable, disable and remove keep a backup copy of the config file, and keep
-comments. mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI
+add, enable, disable and remove keep a backup copy of the config file, and
+keep comments. mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI
 client that starts it) to apply the change.
 
 Anyone can publish to the MCP Registry, and mcp-rs does not check what is
@@ -69,7 +80,9 @@ Options:
   --config <path>   Config file to read and change. Without it, the file in
                     MCP_RS_CONFIG, or ~/.config/mcp-rs/config.toml
   --limit <n>       Number of servers to show (search only; 1 to 100, default 10)
-  --registry <url>  Registry to search (search only; default
+  --name <name>     Plugin name (add only; default: the last part of the
+                    server name, such as github-mcp-server)
+  --registry <url>  Registry to use (search and add; default
                     https://registry.modelcontextprotocol.io)
   -h, --help        Print this help and exit";
 
@@ -82,6 +95,11 @@ enum Action {
     Search {
         query: String,
         limit: u32,
+        registry: String,
+    },
+    Add {
+        server: String,
+        name: Option<String>,
         registry: String,
     },
 }
@@ -116,7 +134,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let action = match rest.next().map(String::as_str) {
         None => {
             return Err(format!(
-                "{SUBCOMMAND} needs list, enable, disable, remove, search or keyring. {usage}"
+                "{SUBCOMMAND} needs list, enable, disable, remove, search, add or keyring. {usage}"
             ))
         }
         Some("-h" | "--help") => {
@@ -125,15 +143,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 config: None,
             })
         }
-        Some(action @ ("list" | "enable" | "disable" | "remove" | "search")) => action,
+        Some(action @ ("list" | "enable" | "disable" | "remove" | "search" | "add")) => action,
         Some(other) => {
             return Err(format!(
-                "unknown action '{other}' (use list, enable, disable, remove, search or keyring). {usage}"
+                "unknown action '{other}' (use list, enable, disable, remove, search, add or keyring). {usage}"
             ))
         }
     };
     let search = action == "search";
+    let add = action == "add";
     let mut config = None;
+    let mut name = None;
     let mut registry = None;
     let mut limit = None;
     let mut words = Vec::new();
@@ -160,7 +180,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 })
             }
             "--config" if !search => config = Some(value("--config")?),
-            "--registry" if search => registry = Some(value("--registry")?),
+            "--registry" if search || add => registry = Some(value("--registry")?),
+            "--name" if add => name = Some(value("--name")?.trim().to_string()),
             "--limit" if search => {
                 let text = value("--limit")?;
                 limit = Some(
@@ -201,6 +222,19 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 registry: registry.unwrap_or_else(|| DEFAULT_REGISTRY.to_string()),
             }
         }
+        "add" => match words.as_slice() {
+            [server] => Action::Add {
+                server: server.clone(),
+                name: name.filter(|name| !name.is_empty()),
+                registry: registry.unwrap_or_else(|| DEFAULT_REGISTRY.to_string()),
+            },
+            [] => {
+                return Err(format!(
+                    "{SUBCOMMAND} add needs the name of a server in the registry (see {SUBCOMMAND} search). {usage}"
+                ))
+            }
+            _ => return Err(format!("{SUBCOMMAND} add takes one server name. {usage}")),
+        },
         _ => {
             let change = match action {
                 "enable" => Change::Enable,
@@ -251,6 +285,34 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         } => {
             let answer = search(&registry, &query, limit).await?;
             print!("{}", search_text(&answer, &query));
+        }
+        Action::Add {
+            server,
+            name,
+            registry,
+        } => {
+            if !std::io::stdin().is_terminal() {
+                return Err(format!(
+                    "{SUBCOMMAND} add asks questions, so run it in a terminal"
+                ));
+            }
+            let path = config_path(args.config)?;
+            // 設定ファイルが無い等は、レジストリに問い合わせる前に知らせる
+            read_config(&path)?;
+            let found = fetch_server(&registry, &server).await?;
+            let plugin = match name {
+                Some(name) => name,
+                None => crate::plugin_add::default_plugin_name(&server),
+            };
+            crate::plugin_add::add(
+                &mut crate::init::Terminal,
+                &crate::security::keyring_store::OsKeyring,
+                &crate::plugin_add::DockerBuildx,
+                &found,
+                &plugin,
+                &path,
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -596,21 +658,71 @@ fn registry_url(registry: &str) -> Result<reqwest::Url, String> {
 /// レジストリに問い合わせ、応答のJSONを返す
 async fn search(registry: &str, query: &str, limit: u32) -> Result<serde_json::Value, String> {
     let url = registry_url(registry)?;
+    get_json(
+        url,
+        &[
+            ("search", query),
+            ("limit", &limit.to_string()),
+            ("version", "latest"),
+        ],
+    )
+    .await
+    .map_err(|e| e.1)
+}
+
+/// レジストリの、`name`という名前のサーバー（最新の版）
+async fn fetch_server(registry: &str, name: &str) -> Result<serde_json::Value, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
+        return Err("the server name is not usable".to_string());
+    }
+    let mut url = registry_url(registry)?;
+    url.path_segments_mut()
+        .map_err(|_| "--registry is not a usable URL".to_string())?
+        .push(name)
+        .push("versions")
+        .push("latest");
+    let answer = match get_json(url, &[]).await {
+        Ok(answer) => answer,
+        Err((Some(404), _)) => {
+            return Err(format!(
+                "the registry has no server named '{}'. Use the name as `mcp-rs {SUBCOMMAND} search` shows it",
+                printable(name)
+            ))
+        }
+        Err((_, e)) => return Err(e),
+    };
+    let server = answer.get("server").cloned().unwrap_or(answer);
+    // 名前の違うサーバーを入れない
+    if server.get("name").and_then(|n| n.as_str()) != Some(name) {
+        return Err(format!(
+            "the registry did not answer with the server '{}'",
+            printable(name)
+        ));
+    }
+    Ok(server)
+}
+
+/// レジストリにGETで問い合わせ、応答のJSONを返す。失敗は、HTTPの状態
+/// （あれば）と、知らせる文
+async fn get_json(
+    url: reqwest::Url,
+    query: &[(&str, &str)],
+) -> Result<serde_json::Value, (Option<u16>, String)> {
     let host = url.host_str().unwrap_or("the registry").to_string();
+    let fail = |e: String| (None, e);
     // リダイレクトには従わない。従うと、https://の確認を経ずにhttp://等へ
     // 移りうる（PR #832のレビュー）
     let client = reqwest::Client::builder()
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
-    let response = client
-        .get(url)
-        .query(&[
-            ("search", query),
-            ("limit", &limit.to_string()),
-            ("version", "latest"),
-        ])
+        .map_err(|e| fail(e.to_string()))?;
+    let mut request = client.get(url);
+    if !query.is_empty() {
+        request = request.query(query);
+    }
+    let response = request
         .header(
             reqwest::header::USER_AGENT,
             concat!("mcp-rs/", env!("CARGO_PKG_VERSION")),
@@ -620,16 +732,21 @@ async fn search(registry: &str, query: &str, limit: u32) -> Result<serde_json::V
         .await;
     let mut response = match response {
         Ok(response) if response.status().is_success() => response,
-        Ok(response) => return Err(format!("{host} answered {}", response.status())),
-        Err(e) if e.is_timeout() => {
-            return Err(format!(
-                "{host} did not answer within {} seconds",
-                TIMEOUT.as_secs()
+        Ok(response) => {
+            return Err((
+                Some(response.status().as_u16()),
+                format!("{host} answered {}", response.status()),
             ))
         }
-        Err(_) => return Err(format!("could not reach {host}")),
+        Err(e) if e.is_timeout() => {
+            return Err(fail(format!(
+                "{host} did not answer within {} seconds",
+                TIMEOUT.as_secs()
+            )))
+        }
+        Err(_) => return Err(fail(format!("could not reach {host}"))),
     };
-    let too_large = || format!("the answer from {host} is too large");
+    let too_large = || fail(format!("the answer from {host} is too large"));
     if response
         .content_length()
         .is_some_and(|length| length > MAX_BODY_BYTES as u64)
@@ -641,14 +758,14 @@ async fn search(registry: &str, query: &str, limit: u32) -> Result<serde_json::V
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| format!("could not read the answer from {host}"))?
+        .map_err(|_| fail(format!("could not read the answer from {host}")))?
     {
         if body.len() + chunk.len() > MAX_BODY_BYTES {
             return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| format!("the answer from {host} is not JSON"))
+    serde_json::from_slice(&body).map_err(|_| fail(format!("the answer from {host} is not JSON")))
 }
 
 /// 長い説明を切る
@@ -762,7 +879,7 @@ fn search_text(answer: &serde_json::Value, query: &str) -> String {
         text.push_str("There are more servers: use more words, or --limit.\n");
     }
     text.push_str(
-        "Anyone can publish to the registry, and mcp-rs does not check these servers. A plugin runs someone else's program: prefer running it in a container. To use one, add [[plugins]] to the config file (see the docs, Plugins).\n",
+        "Anyone can publish to the registry, and mcp-rs does not check these servers. A plugin runs someone else's program: prefer running it in a container. To use one, run mcp-rs plugin add <server name>, or add [[plugins]] to the config file by hand (see the docs, Plugins).\n",
     );
     text
 }
@@ -831,7 +948,9 @@ mod tests {
         );
         for bad in [
             &[][..],
-            &["add", "x"][..],
+            &["add"][..],
+            &["add", "a", "b"][..],
+            &["add", "x", "--limit", "5"][..],
             &["enable"][..],
             &["enable", "a", "b"][..],
             &["list", "x"][..],
@@ -1140,5 +1259,55 @@ image = "registry.example.com/cluster:1"
             .unwrap_err();
         assert!(error.contains("302"), "{error}");
         assert!(server.await.unwrap(), "followed the redirect");
+    }
+
+    /// 1回だけ`status`と`body`で答える、手元のレジストリ。受けた要求を返す
+    async fn serve_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (address, server)
+    }
+
+    /// `add`は、名前でサーバーを1つ引く。名前の違う答えは使わない
+    #[tokio::test]
+    async fn test_fetch_server() {
+        let (address, server) = serve_once(
+            "200 OK",
+            r#"{"server":{"name":"io.github.a/b","version":"1"}}"#,
+        )
+        .await;
+        let found = fetch_server(&address, "io.github.a/b").await.unwrap();
+        assert_eq!(found["version"], "1");
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /v0/servers/io.github.a%2Fb/versions/latest "),
+            "{request}"
+        );
+        let (address, _server) = serve_once("404 Not Found", "{}").await;
+        let error = fetch_server(&address, "x/y").await.unwrap_err();
+        assert!(error.contains("no server named 'x/y'"), "{error}");
+        let (address, _server) = serve_once("200 OK", r#"{"server":{"name":"other/z"}}"#).await;
+        let error = fetch_server(&address, "x/y").await.unwrap_err();
+        assert!(error.contains("did not answer with"), "{error}");
+        assert!(fetch_server(&address, "").await.is_err());
     }
 }

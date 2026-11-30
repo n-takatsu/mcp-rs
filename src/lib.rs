@@ -20,6 +20,7 @@ pub mod handlers;
 pub mod init;
 pub mod logging;
 pub mod mcp;
+pub mod plugin_add;
 pub mod plugin_command;
 pub mod plugin_keyring;
 pub mod plugin_proxy;

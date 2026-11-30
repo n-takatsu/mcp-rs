@@ -53,7 +53,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `mcp-rs uninstall`は、`[[plugins]]`の`keyring`の項目も消すかを聞く。
     `set`で`keyring`を書き足さなかったとき・書けなかったときは、
     `uninstall`が見つけられないので、項目の消し方を伝える
-  - 入れる（`add`）のは、次に作る
+- MCP Registryのサーバーを`[[plugins]]`に書き足す`mcp-rs plugin add <サーバーの名前>`
+  を足した（#616の1つ目の段階の残り）
+  - Dockerのイメージがあるサーバーは、コンテナ（`[plugins.container]`）で
+    動かす。イメージは`docker buildx imagetools inspect`で調べたダイジェストで
+    固定する（イメージ本体はダウンロードしない）。調べられなければ、タグだけで
+    書くかを聞く（既定は書かない）。外への通信は、要るかと行き先（`host:port`）
+    を聞いて`network = "allowlist"`と`allowed_hosts`にする。要らなければ`none`
+  - レジストリが`docker run`に渡すよう示す引数は、環境変数（`-e`）だけを使い、
+    ほかの引数（`-p`・`-v`等）は使わずに知らせる。隔離を外せるため
+  - Dockerのイメージが無いnpm・PyPIのサーバーは、`npx`・`uvx`で動く子プロセスに
+    なり、隔離されないことを示して、はっきり確かめてから書く（既定は書かない）。
+    版は固定する（`pkg@1.2.3`・`pkg==1.2.3`）。既定と違うレジストリのパッケージは
+    断る（`npx`・`uvx`が、既定のレジストリの同じ名前の別物を動かしてしまう）
+  - レジストリが示す環境変数・引数を聞く。秘密の値（`isSecret`）の環境変数は
+    設定ファイルに書かず、資格情報ストアに入れて`keyring`で渡す
+    （`mcp-rs plugin keyring`と同じ項目）。秘密の値の引数は書かずに知らせる
+  - 書く前に、書き足した設定を起動のときと同じく読んで確かめ、書く中身を
+    見せて確かめる。設定ファイルを先に書き、その後で資格情報ストアに入れる
+    （入れられなくても、`keyring`が項目を名指しするので`uninstall`が
+    見つけられる）。プラグインの名前は、サーバーの名前の最後の部分
+    （`--name`で変えられる）。同じ名前のプラグインがあれば書かない
+  - `search`の終わりの案内に、`add`を足した
 - コンテナのプラグインの外への通信を、許可した行き先にだけ中継する`network = "allowlist"`
   と`allowed_hosts`（`["api.example.com:443"]`、`*.example.com:443`も可）を
   足した（#615）。今までは、ネットワークは無し（`none`）か全部（`bridge`）しか

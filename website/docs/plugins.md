@@ -75,7 +75,7 @@ env = { EXAMPLE_REGION = "eu" }   # variables in env and in the entry are both p
 
 ## Managing plugins from the command line
 
-From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, and searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins:
+From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins, and adds them:
 
 ```sh
 mcp-rs plugin list                 # name, enabled or not, how it runs, image or command
@@ -83,15 +83,29 @@ mcp-rs plugin disable example      # enabled = false
 mcp-rs plugin enable example       # enabled = true
 mcp-rs plugin remove example       # removes the [[plugins]] entry, with [plugins.container] and the other tables under it
 mcp-rs plugin search filesystem    # --limit <n> (default 10), --registry <url>
+mcp-rs plugin add io.github.github/github-mcp-server   # --name <name>, --registry <url>; see Adding a server from the registry
 mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential store
 ```
 
-- `list`, `enable`, `disable` and `remove` use the config file given with `--config <path>`; without it, the file in `MCP_RS_CONFIG`, or `~/.config/mcp-rs/config.toml`. Use the file your MCP client uses (see [Before you add a plugin](#before-you-add-a-plugin))
-- `enable`, `disable` and `remove` keep the comments in the config file, and keep the previous file as a backup copy next to it (`config.toml.bak-<date>-<time>`), like `mcp-rs init`. They do not write anything when nothing changes. While replacing the file, they lock `.config.toml.mcp-rs-lock` next to it, so two commands run at the same time do not undo each other's change (`mcp-rs init` and `mcp-rs database-keyring set` use the same lock). If another command holds the lock for more than 10 seconds, they stop with an error instead of waiting. The lock file stays; it is empty and safe to leave
+- `list`, `add`, `enable`, `disable` and `remove` use the config file given with `--config <path>`; without it, the file in `MCP_RS_CONFIG`, or `~/.config/mcp-rs/config.toml`. Use the file your MCP client uses (see [Before you add a plugin](#before-you-add-a-plugin))
+- `add`, `enable`, `disable` and `remove` keep the comments in the config file, and keep the previous file as a backup copy next to it (`config.toml.bak-<date>-<time>`), like `mcp-rs init`. They do not write anything when nothing changes. While replacing the file, they lock `.config.toml.mcp-rs-lock` next to it, so two commands run at the same time do not undo each other's change (`mcp-rs init` and `mcp-rs database-keyring set` use the same lock). If another command holds the lock for more than 10 seconds, they stop with an error instead of waiting. The lock file stays; it is empty and safe to leave
 - `list` shows a process plugin's command and the number of its arguments, not the arguments themselves, so a token written in `args` does not end up in the terminal or its logs
 - mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) after a change
-- `search` does not change the config file. For each server, it shows the packages it can be started from (for example `npm`, `pypi`, or a Docker image, which can run in [`[plugins.container]`](#running-a-plugin-in-a-container)) and the environment variables it requires. mcp-rs starts plugins over standard input/output only, so servers offered only over HTTP (remote) cannot be used as plugins. To use one, add `[[plugins]]` by hand as described above
+- `search` does not change the config file. For each server, it shows the packages it can be started from (for example `npm`, `pypi`, or a Docker image, which can run in [`[plugins.container]`](#running-a-plugin-in-a-container)) and the environment variables it requires. mcp-rs starts plugins over standard input/output only, so servers offered only over HTTP (remote) cannot be used as plugins. To use one, run `mcp-rs plugin add` with its name, or add `[[plugins]]` by hand as described above
 - Anyone can publish to the MCP Registry, and mcp-rs does not check the servers there. A plugin runs someone else's program: prefer running it in a container, with `network = "none"` or [`"allowlist"`](#reaching-only-some-hosts), and read [What mcp-rs enforces](#what-mcp-rs-enforces)
+
+### Adding a server from the registry
+
+`mcp-rs plugin add <server name>` takes the name as `search` shows it (for example `io.github.github/github-mcp-server`), asks a few questions in the terminal, shows the `[[plugins]]` entry it will add, and adds it after you confirm:
+
+- A server with a Docker image runs in a container (`[plugins.container]`). The image is pinned by its digest (`ghcr.io/github/github-mcp-server:2.3.0@sha256:...`), found with `docker buildx imagetools inspect` without downloading the image. If the digest cannot be found (for example without Docker Buildx), `add` asks whether to write the image with its tag only; the default is not to add the plugin
+- For a container, `add` asks whether the server needs to reach the internet. If it does, enter the hosts it may reach (`api.github.com:443`, separated by commas): `add` writes `network = "allowlist"` and `allowed_hosts`. Otherwise it writes `network = "none"`
+- Of the arguments the registry gives for `docker run`, only environment variables (`-e NAME=value`) are used. The others (such as `-p` or `-v`) are not, and `add` tells you which: they could weaken the isolation. Add [`mounts`](#running-a-plugin-in-a-container) yourself if the server needs files
+- A server with only an npm or PyPI package runs as a process with `npx` or `uvx`, with your permissions and without isolation. `add` says so and adds it only if you answer `y`. The package's version is pinned (`pkg@1.2.3`, `pkg==1.2.3`). A package from another package registry than npmjs.org or pypi.org is refused (`npx` and `uvx` would run a package with the same name from the default one). Node.js (`npx`) or uv (`uvx`) must be installed
+- `add` asks for the environment variables and arguments the registry lists. Secret values (marked `isSecret` in the registry) are not written in the config file: they are stored in the OS credential store and passed with `keyring` (see [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)). An argument that needs a secret value is not added; `add` tells you which
+- The plugin is named after the last part of the server name (`github-mcp-server`); use `--name <name>` for another name. If the config file already has a plugin with the name, nothing is written
+- `add` checks the new entry as mcp-rs does when it starts before writing it. It writes the config file first, then the credential store, so `mcp-rs uninstall` finds the entry even if storing failed (run `mcp-rs plugin keyring set <name>` then)
+- To run the plugin on Kubernetes, or with other settings, edit the entry after adding it. After changing the settings of a plugin with `keyring`, run `mcp-rs plugin keyring set <name>` again
 
 ## Running a plugin in a container
 
