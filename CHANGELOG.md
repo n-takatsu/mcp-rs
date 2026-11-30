@@ -148,6 +148,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 文書: プラグインの文書（`plugins.md`）に、MCPのサーバーをmcp-rsのプラグインとして
+  足す意味（監査ログ・回数の制限・隔離・通信の許可リスト・HTTPモードの権限・
+  資格情報ストア）と、Claude Desktopの拡張機能（`.mcpb`）・Docker DesktopのMCP
+  Toolkit・MCP Registryとの関係を書いた。知らないプラグインを使うときの案内
+  （AIをだます指示・書き換える道具と分ける・コンテナと通信の制限・APIキーの
+  権限）を1か所にまとめた（#849）
 - 文書: `CONTRIBUTING.md`を今の進め方に書き直した。古い「Current Projects」
   （2025年11月のMySQL Phase 1と、その後の予定）を除き、空だった準備の
   コマンドを足した。PRは`develop`へ出すこと、CIと同じ確かめのコマンド

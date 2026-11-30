@@ -14,6 +14,38 @@ A plugin is a separate MCP server that mcp-rs starts as a child process, inside 
 
 Plugins work in both STDIO mode (for example, Claude Desktop and Claude Code) and HTTP mode (v0.18.4 and later; in v0.18.3, `[[plugins]]` was ignored in HTTP mode). In HTTP mode, everyone who can reach the HTTP listener can call the plugin's tools, so turn on API key authentication when the listener is not limited to your own machine.
 
+## Why add MCP servers through mcp-rs
+
+An MCP client can also start an MCP server on its own (for example, an entry in Claude Desktop's `claude_desktop_config.json`, or an extension). Added as a plugin of mcp-rs instead, the same server gets what mcp-rs does for every tool call (see [What mcp-rs enforces](#what-mcp-rs-enforces)):
+
+- Every call is in the [audit log](../security/#audit-log), with the WordPress and database calls
+- Calls are rate limited, time out, and have a size limit on answers
+- It can run in a container or on Kubernetes, with no network, or with only [the hosts you allow](#reaching-only-some-hosts)
+- In HTTP mode, the same API keys and tokens decide which tools each user may call
+- Its API keys can stay in the OS credential store, tied to what the plugin runs ([`keyring`](#keeping-api-keys-in-the-os-credential-store))
+
+It also means one entry in each MCP client (mcp-rs) instead of one per server.
+
+How it fits with other ways to add MCP servers:
+
+- **Claude Desktop extensions (`.mcpb`)**: mcp-rs itself can be installed as one (each release has an `.mcpb` file). Its plugins are then set in mcp-rs's config file, as on this page. Other extensions run as their own servers in Claude Desktop, outside mcp-rs, so what mcp-rs enforces does not apply to them
+- **Docker Desktop's MCP Toolkit**: its gateway (`docker mcp gateway run`) is itself an MCP server over standard input/output, so it can be added as a plugin (as a child process; it starts the Toolkit's servers in Docker). mcp-rs does not pass its own environment variables to plugins, so set `command` to the full path of `docker`, and put the variables it needs in `env` (such as `HOME`, or `USERPROFILE`, `APPDATA` and `LOCALAPPDATA` on Windows). The calls to the gateway's tools are then in mcp-rs's audit log and rate limited, but which servers run and how they are isolated is decided by the Toolkit, not by mcp-rs. To have mcp-rs isolate a server, add the server itself as a plugin with [`[plugins.container]`](#running-a-plugin-in-a-container)
+- **The MCP Registry**: [`mcp-rs plugin search` and `add`](#adding-a-server-from-the-registry) (or [the page](#managing-plugins-in-your-browser)) find servers there and add them as plugins
+
+## Plugins you do not know
+
+Anyone can publish an MCP server, and mcp-rs does not review plugins. What a plugin can do:
+
+- **Change what the AI does.** Its tool descriptions and results reach the AI, and can contain instructions (prompt injection, tool poisoning): for example, to call another tool, or to put your data into a request. Limiting the network narrows where the plugin itself can send data: in a container, `network = "none"` leaves it no network, and `"allowlist"` limits the traffic through its proxy to the allowed hosts (which still receive whatever it sends them). For the exceptions, such as services on the Docker host on Docker older than 28, see [Reaching only some hosts](#reaching-only-some-hosts). On Kubernetes, this depends on the cluster enforcing NetworkPolicy (see [Reaching only some hosts on Kubernetes](#reaching-only-some-hosts-on-kubernetes)). Either way, it does not stop the plugin from asking the AI to send your data with other tools
+- **Run with your permissions**, when it runs as a child process. Prefer a container (`mcp-rs plugin add` does this when the server has a Docker image)
+
+So:
+
+- Keep a plugin you do not trust out of the conversations where tools that change things are available (WordPress, `[database]` with `allow_write`, other plugins that write). Check what such a tool is about to do before you approve it
+- Run it in a container with `network = "none"`, or with only the hosts it needs
+- In HTTP mode, give each API key only the tools it needs; a key limited to `@read_only` does not get plugin tools unless you allow them ([`trust_annotations`](#what-mcp-rs-enforces))
+- Read its tool descriptions after adding it (the MCP client shows them, or ask it to list the tools)
+
 ## Before you add a plugin
 
 - **Edit the config file your MCP client actually uses.** That is the file passed with `--config` in your client's MCP settings (for Claude Desktop, the `args` of the mcp-rs entry in `claude_desktop_config.json`). If you keep more than one mcp-rs config file, changes to the others have no effect. When a plugin is configured and `[server] log_level` is `info` (the default) or more detailed, the mcp-rs log has one line for each `[[plugins]]` entry: `Plugin '<name>' started with N tools`, `Plugin '<name>' is not available: ...` (it failed to start), `Plugin '<name>' is disabled` (`enabled = false`), or `Plugin '<name>' is not started: another plugin has the same name`. With `warn`, only the second and the last appear, and with `error`, none do, so check `log_level` first. If none of them appears at `info`, mcp-rs did not read your `[[plugins]]`
