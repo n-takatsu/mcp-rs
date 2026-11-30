@@ -247,11 +247,18 @@ async fn load_config_from_file(path: &str) -> Result<McpConfig, Box<dyn std::err
 }
 
 /// 設定に従ってハンドラー（WordPress・プラグイン）を登録したMCPサーバーを作る
+/// サーバーと、設定ファイルの`[[plugins]]`の変更を反映するもの（#849。
+/// 設定ファイルを使っていない・`[server] reload_plugins = false`ならNone）
+type BuiltServer = (
+    mcp_rs::mcp::McpServer,
+    Option<mcp_rs::plugin_reload::PluginReloader>,
+);
+
 async fn build_server(
     config: &McpConfig,
     http_mode: bool,
     shutdown: &mut ShutdownSignal,
-) -> Result<mcp_rs::mcp::McpServer, Box<dyn std::error::Error>> {
+) -> Result<BuiltServer, Box<dyn std::error::Error>> {
     let mut server = mcp_rs::mcp::McpServer::new();
 
     // 監査ログ（#416）。WordPressとプラグインで同じものを使う。HTTPモードで
@@ -374,14 +381,31 @@ async fn build_server(
             shutdown.wait().await;
         })
         .await;
-    if http_mode {
-        warn_untrusted_read_only_plugins(config, &plugins).await;
+    let warn_read_only = http_mode && uses_read_only_preset(config);
+    if warn_read_only {
+        mcp_rs::plugin_reload::warn_untrusted_read_only_plugins(&plugins).await;
     }
     for (name, handler) in plugins {
         server.add_handler(format!("plugin:{}", name), handler);
     }
-    startup_failures.extend(plugin_failures);
     startup_failures.extend(config.startup_notes.iter().cloned());
+    // 設定ファイルの`[[plugins]]`の変更を、動いている間に反映する（#849）
+    let reloader = config
+        .config_file
+        .clone()
+        .filter(|_| config.server.reload_plugins != Some(false))
+        .map(|path| {
+            mcp_rs::plugin_reload::PluginReloader::new(
+                server.registry(),
+                path,
+                audit_logger.clone(),
+                &config.plugins,
+                plugin_failures.clone(),
+                startup_failures.clone(),
+                warn_read_only,
+            )
+        });
+    startup_failures.extend(plugin_failures);
 
     // mcp_rs_statusツール（#434）に出す情報
     server.set_status_info(mcp_rs::mcp::StatusInfo {
@@ -394,52 +418,40 @@ async fn build_server(
         check_updates: !http_mode && config.server.check_updates != Some(false),
     });
 
-    Ok(server)
+    Ok((server, reloader))
 }
 
-/// `@read_only`の制限を書いたのに、`trust_annotations`の無いプラグインが
-/// 「読み取りだけ」の印のツールを持つとき、ログに書く（PR #604のレビュー）。
-/// v0.27.0から、そのツールは`@read_only`に含めないので、気づかずに
-/// ツールが見えなくならないように
-async fn warn_untrusted_read_only_plugins(
-    config: &McpConfig,
-    plugins: &[(String, Arc<mcp_rs::plugin_proxy::PluginHandler>)],
+/// HTTPモードのAPIキー・OAuthのスコープが`@read_only`を使うか（PR #604の
+/// レビュー。使うなら、`trust_annotations`の無いプラグインをログに書く）
+fn uses_read_only_preset(config: &McpConfig) -> bool {
+    config
+        .transport
+        .http
+        .as_ref()
+        .is_some_and(|http| http.uses_tool_preset(mcp_rs::mcp::READ_ONLY_PRESET))
+}
+
+/// `[[plugins]]`の変更の反映を始める（#849）。止めるのは、プラグインを
+/// 止める前（`stop_reloading`）
+fn start_reloading(
+    reloader: Option<mcp_rs::plugin_reload::PluginReloader>,
+) -> Option<mcp_rs::plugin_reload::ReloadTask> {
+    reloader.map(|reloader| {
+        info!("Watching the config file: changes to [[plugins]] take effect without restarting");
+        reloader.spawn()
+    })
+}
+
+/// 反映をやめてから（止めた後にプラグインを起動しないように）、プラグインを
+/// 止める
+async fn stop_reloading_then_plugins(
+    reloading: Option<mcp_rs::plugin_reload::ReloadTask>,
+    server: mcp_rs::mcp::McpServer,
 ) {
-    use mcp_rs::mcp::McpHandler;
-    let Some(http) = &config.transport.http else {
-        return;
-    };
-    if !http.uses_tool_preset(mcp_rs::mcp::READ_ONLY_PRESET) {
-        return;
+    if let Some(reloading) = reloading {
+        reloading.stop().await;
     }
-    for (name, handler) in plugins {
-        if handler.trusts_read_only_hints() {
-            continue;
-        }
-        let marked = handler
-            .list_tools()
-            .await
-            .map(|tools| {
-                tools
-                    .iter()
-                    .filter(|tool| {
-                        tool.annotations
-                            .as_ref()
-                            .and_then(|a| a.read_only_hint)
-                            .unwrap_or(false)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if marked > 0 {
-            tracing::warn!(
-                "Plugin '{}' marks {} tool(s) as read-only, but API keys and OAuth scopes limited to {} do not get them, because trust_annotations is not set for this plugin (v0.27.0 and later). After checking its tools, set trust_annotations = true in its [[plugins]] section, or allow them by name",
-                name,
-                marked,
-                mcp_rs::mcp::READ_ONLY_PRESET
-            );
-        }
-    }
+    stop_plugins(server).await;
 }
 
 /// `[database]`のハンドラーを登録する（#453）。失敗の理由を返す
@@ -475,7 +487,8 @@ async fn run_stdio_server(
     config: &McpConfig,
     mut shutdown: ShutdownSignal,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let server = build_server(config, false, &mut shutdown).await?;
+    let (server, reloader) = build_server(config, false, &mut shutdown).await?;
+    let reloading = start_reloading(reloader);
     info!("🔌 STDIOモードで待機中");
     // 標準入出力の失敗（クライアントが去った等）で終わっても、プラグインを
     // 止める（#684）
@@ -498,7 +511,7 @@ async fn run_stdio_server(
             };
             Ok(interrupted)
         },
-        stop_plugins,
+        async |server| stop_reloading_then_plugins(reloading, server).await,
     )
     .await
 }
@@ -512,7 +525,8 @@ async fn run_http_server(
     http_config: mcp_rs::transport::HttpConfig,
     mut shutdown: ShutdownSignal,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = build_server(config, true, &mut shutdown).await?;
+    let (server, reloader) = build_server(config, true, &mut shutdown).await?;
+    let reloading = start_reloading(reloader);
 
     // TLSを有効にしたら、起動のログのURLもhttps://にする（#750）
     let scheme = if http_config.tls_enabled {
@@ -544,7 +558,7 @@ async fn run_http_server(
             serve_until_shutdown(&transport, &mut shutdown).await;
             Ok(())
         },
-        stop_plugins,
+        async |server| stop_reloading_then_plugins(reloading, server).await,
     )
     .await
 }

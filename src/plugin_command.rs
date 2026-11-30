@@ -76,8 +76,9 @@ Registry for MCP servers to use as plugins.
            the OS credential store, for keyring = \"<name>\" in [[plugins]]
 
 add, enable, disable and remove keep a backup copy of the config file, and
-keep comments. mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI
-client that starts it) to apply the change.
+keep comments. A running mcp-rs applies the change within a few seconds (with
+[server] reload_plugins = false, restart mcp-rs or the AI client that starts
+it).
 
 Anyone can publish to the MCP Registry, and mcp-rs does not check what is
 there. A plugin runs someone else's program: prefer running it in a container
@@ -663,7 +664,7 @@ pub(crate) fn apply_change(
         Change::Remove => "Removed",
     };
     Ok(format!(
-        "{done} the plugin '{shown}' {} {} (kept the previous file as {}). mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) to apply this.",
+        "{done} the plugin '{shown}' {} {} (kept the previous file as {}). A running mcp-rs applies this within a few seconds (with [server] reload_plugins = false, restart mcp-rs or the AI client that starts it).",
         if change == Change::Remove { "from" } else { "in" },
         path.display(),
         backup.display()
@@ -1218,7 +1219,7 @@ image = "registry.example.com/cluster:1"
             message.starts_with("Disabled the plugin 'search'"),
             "{message}"
         );
-        assert!(message.contains("restart mcp-rs"));
+        assert!(message.contains("applies this within a few seconds"));
         let written = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             written,

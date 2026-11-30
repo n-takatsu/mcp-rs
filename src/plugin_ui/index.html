@@ -56,7 +56,7 @@
       <button type="button" id="wizard-close" hidden>Close</button>
     </div>
   </section>
-  <p class="note">mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) after a change. Each change keeps a backup copy of the config file next to it.</p>
+  <p class="note">A running mcp-rs applies each change within a few seconds (with <code>[server] reload_plugins = false</code>, restart mcp-rs or the AI client that starts it). Each change keeps a backup copy of the config file next to it.</p>
   <p class="note">This page works only while <code>mcp-rs plugin ui</code> runs. Stop it with Ctrl+C in its terminal.</p>
 </main>
 </body>

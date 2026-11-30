@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 動いている間に、設定ファイルの`[[plugins]]`の変更を反映するようにした（#849）。
+  数秒ごとに設定ファイルを確かめ、足した・有効にしたプラグインを起動し、消した・
+  無効にしたプラグインを止め、設定の変わったプラグインを起動し直す（ほかの
+  プラグインはそのまま）。`mcp-rs plugin add`・`enable`・`disable`・`remove`・`ui`
+  の変更も、手で書いた変更も、再起動せずに使える
+  - STDIOモードでは、ツールの一覧が変わったら`notifications/tools/list_changed`で
+    クライアントに知らせる（`initialize`で`tools.listChanged`を`true`にした）。
+    知らせを送れないHTTPモードのために、一覧の`ttlMs`を5分から1分にした
+  - 読めない・TOMLの誤りのある設定ファイルは、読めるようになるまで使わず、今の
+    プラグインのまま続ける。起動できなかったプラグインは、起動のときと同じく
+    `mcp_rs_status`に出し、設定ファイルが変わるたびに起動し直す
+  - `[[plugins]]`のほかの変更は、今までどおり再起動で使われる。
+    `[server] reload_plugins = false`で止められる
+  - ハンドラーの一覧を、動いている間に入れ替えられるようにした
+    （`mcp::HandlerRegistry`。`McpServer::registry`で取る）。ライブラリとして
+    使う場合、`RequestDispatcher`は、作った後に足した・外したハンドラーも使う
 - 設定ファイルのプラグインを管理する`mcp-rs plugin`を足した（#616の1つ目の段階）
   - `list`: `[[plugins]]`の名前・有効か・動かし方（子プロセス・コンテナ・
     Kubernetes）・イメージまたはコマンドを表で出す。コマンドの引数は、数だけ

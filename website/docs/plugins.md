@@ -123,7 +123,7 @@ mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential s
 - `list`, `add`, `enable`, `disable` and `remove` use the config file given with `--config <path>`; without it, the file in `MCP_RS_CONFIG`, or `~/.config/mcp-rs/config.toml`. Use the file your MCP client uses (see [Before you add a plugin](#before-you-add-a-plugin))
 - `add`, `enable`, `disable` and `remove` keep the comments in the config file, and keep the previous file as a backup copy next to it (`config.toml.bak-<date>-<time>`), like `mcp-rs init`. They do not write anything when nothing changes. While replacing the file, they lock `.config.toml.mcp-rs-lock` next to it, so two commands run at the same time do not undo each other's change (`mcp-rs init` and `mcp-rs database-keyring set` use the same lock). If another command holds the lock for more than 10 seconds, they stop with an error instead of waiting. The lock file stays; it is empty and safe to leave
 - `list` shows a process plugin's command and the number of its arguments, not the arguments themselves, so a token written in `args` does not end up in the terminal or its logs
-- mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) after a change
+- A running mcp-rs applies the change within a few seconds (see [Changing plugins while mcp-rs runs](#changing-plugins-while-mcp-rs-runs))
 - `search` does not change the config file. For each server, it shows the packages it can be started from (for example `npm`, `pypi`, or a Docker image, which can run in [`[plugins.container]`](#running-a-plugin-in-a-container)) and the environment variables it requires. mcp-rs starts plugins over standard input/output only, so servers offered only over HTTP (remote) cannot be used as plugins. To use one, run `mcp-rs plugin add` with its name, or add `[[plugins]]` by hand as described above
 - Anyone can publish to the MCP Registry, and mcp-rs does not check the servers there. A plugin runs someone else's program: prefer running it in a container, with `network = "none"` or [`"allowlist"`](#reaching-only-some-hosts), and read [What mcp-rs enforces](#what-mcp-rs-enforces)
 
@@ -369,6 +369,19 @@ What it does not protect: the same as [in a container](#reaching-only-some-hosts
 
 If the plugin cannot start (for example, the image cannot be pulled, or the pod does not start within `start_timeout_seconds`), the warning says why, and `kubectl`'s own message is in the log lines that start with `[plugin <name>]`.
 
+## Changing plugins while mcp-rs runs
+
+From v0.32.0, mcp-rs checks the config file every few seconds while it runs. When `[[plugins]]` changes, it starts the plugins that were added or enabled, stops the ones that were removed or disabled, and restarts the ones whose settings changed. The other plugins keep running. This covers changes made with `mcp-rs plugin add`, `enable`, `disable`, `remove` and `ui`, and changes made by hand.
+
+- In STDIO mode, mcp-rs then tells the MCP client that the tools changed (`notifications/tools/list_changed`), and clients that support it (such as Claude Desktop and Claude Code) read the list again. In HTTP mode, mcp-rs cannot send this notification; clients read the list again when it expires (`ttlMs`, one minute for MCP 2026-07-28 clients), or when they reconnect
+- A plugin that cannot start is shown by `mcp_rs_status`, as at startup. It is tried again each time the config file is saved (even with the same content), so after fixing what it needs (for example, installing its command), save the config file again. Once it starts, it is no longer shown as failed. A config file that cannot be read (for example, with a TOML error while you edit it) is ignored until it can be read again, and the plugins keep running as they were; the log says so
+- A plugin that is restarted, or added again, gets a new connection: a call to it that was running is stopped
+- Only `[[plugins]]` is applied this way. Other changes (WordPress, `[database]`, `[server]`, HTTP mode) take effect when mcp-rs restarts
+- Storing new values with `mcp-rs plugin keyring set` does not change the config file when the plugin already has `keyring`: restart mcp-rs, or change the plugin's `[[plugins]]`, to use them
+- Changing the config file can start programs. mcp-rs reads the file only from where it was started with (`--config`, `MCP_RS_CONFIG` or the default place), but anyone who can write that file can now start a plugin without a restart. Keep it writable only by you
+- mcp-rs watches the config file it started with. When it started without one (STDIO mode, with no config file yet), a config file made later, and its `[[plugins]]`, are used only after mcp-rs restarts
+- To turn this off, set `reload_plugins = false` in `[server]`. Then mcp-rs reads the plugins once, when it starts
+
 ## How tools appear
 
 Each tool is offered as `<plugin name>__<tool name>`, and its description starts with `[plugin: <name>]`. For example, the plugin `example` with a tool `search` becomes `example__search`. If a plugin tool has the same name as a built-in tool or another plugin's tool, the one registered first is used and a warning is logged. Built-in handlers are registered before plugins.
@@ -377,7 +390,7 @@ A tool whose name is not a valid MCP tool name is left out with a warning (v0.29
 
 **Tool descriptions are written by the plugin.** The AI client reads them to decide when to use a tool, so a plugin can put instructions in them, for example to call another tool or to send data somewhere (tool poisoning). mcp-rs passes descriptions on as they are and does not check them. Add only plugins you trust, read their tool descriptions (the client shows them, or ask it to list the tools), and limit API keys to the tools they need.
 
-Only tools are relayed. A plugin's resources, prompts, and notifications (such as `notifications/tools/list_changed`) are not. mcp-rs reads the tool list once, when the plugin starts.
+Only tools are relayed. A plugin's resources, prompts, and notifications (such as `notifications/tools/list_changed`) are not. mcp-rs reads the tool list of a plugin once, when the plugin starts (or restarts, see [Changing plugins while mcp-rs runs](#changing-plugins-while-mcp-rs-runs)).
 
 mcp-rs asks plugins for MCP protocol version 2025-11-25, and also works with plugins that answer with an older version (2025-06-18, 2025-03-26, or 2024-11-05). A plugin that answers with any other version fails to start. Tool definitions are passed on with `title`, `outputSchema`, and `annotations`, and tool results with `content`, `structuredContent`, and `isError`. Other fields of a plugin's tool definitions (such as `icons` and `execution`, added in 2025-11-25) are not passed on. The newer fields are passed on only to clients that use version 2025-06-18 or later. For clients that use version 2024-11-05, mcp-rs removes them, and replaces content types that version does not have (resource links and audio) with text. The same information is in `content`. For those clients, if a result has an empty `content` and only `structuredContent`, mcp-rs puts `structuredContent` into `content` as JSON text. A plugin result without `content` is refused as invalid, as before (`content` is required by the protocol). Up to version 0.18.4, mcp-rs used version 2024-11-05 with every client, and did not pass on these fields.
 
