@@ -391,23 +391,35 @@ fn runs_of(package: &Value) -> Result<Runs, String> {
 /// 版がちょうど1つに決まる形か。npmは`1.2.3`（`-rc.1`・`+build`も可）、
 /// PyPIは数字で始まり、英数字・`.`・`!`・`+`・`-`・`_`だけ（`1.0rc1`等）
 fn exact_version(kind: &str, version: &str) -> bool {
-    let simple = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    // SemVer 2.0.0のとおりに確かめる。npmは、SemVerでない値（`1.2.3-rc..1`・
+    // `01.2.3`等）をタグとして扱う（PR #845のレビュー）
+    let number = |part: &str| {
+        !part.is_empty()
+            && part.chars().all(|c| c.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+    };
+    let identifiers = |text: &str, numbers_strict: bool| {
+        text.split('.').all(|part| {
+            !part.is_empty()
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && (!numbers_strict || !part.chars().all(|c| c.is_ascii_digit()) || number(part))
+        })
     };
     match kind {
         "npm" => {
-            let (core, build) = version.split_once('+').unwrap_or((version, "x"));
-            let (core, pre) = core.split_once('-').unwrap_or((core, "x"));
+            let (rest, build) = match version.split_once('+') {
+                Some((rest, build)) => (rest, Some(build)),
+                None => (version, None),
+            };
+            let (core, pre) = match rest.split_once('-') {
+                Some((core, pre)) => (core, Some(pre)),
+                None => (rest, None),
+            };
             let parts: Vec<&str> = core.split('.').collect();
             parts.len() == 3
-                && parts
-                    .iter()
-                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-                && simple(pre)
-                && simple(build)
+                && parts.iter().all(|part| number(part))
+                && pre.is_none_or(|pre| identifiers(pre, true))
+                && build.is_none_or(|build| identifiers(build, false))
         }
         _ => {
             version.starts_with(|c: char| c.is_ascii_digit())
@@ -800,7 +812,8 @@ fn plugin_toml(
 /// `plugins = [...]`（インラインの配列）で書いたファイルには、その配列に
 /// 足す。`[[plugins]]`を後ろに書くと、同じキーの書き直しになり読めない
 /// （PR #845のレビュー）
-fn with_plugin(content: &str, snippet: &str) -> Result<String, String> {
+/// 2つ目は、ファイルに書く形の新しい項目（手で書くときにも示す）
+fn with_plugin(content: &str, snippet: &str) -> Result<(String, String), String> {
     let mut document = parse_document(content)?;
     if let Some(Item::Value(toml_edit::Value::Array(array))) = document.get_mut("plugins") {
         let added: toml_edit::DocumentMut = snippet
@@ -814,8 +827,12 @@ fn with_plugin(content: &str, snippet: &str) -> Result<String, String> {
             .ok_or("cannot read the new [[plugins]]")?;
         let mut inline = table.into_inline_table();
         inline.fmt();
+        let shown = format!(
+            "# add to the list plugins = [...]\n{}\n",
+            inline.to_string().trim()
+        );
         array.push(inline);
-        return Ok(document.to_string());
+        return Ok((document.to_string(), shown));
     }
     let mut updated = content.to_string();
     if !updated.is_empty() && !updated.ends_with('\n') {
@@ -825,7 +842,7 @@ fn with_plugin(content: &str, snippet: &str) -> Result<String, String> {
         updated.push('\n');
     }
     updated.push_str(snippet);
-    Ok(updated)
+    Ok((updated, snippet.to_string()))
 }
 
 /// 設定ファイルに、`plugin`という名前の`[[plugins]]`があるか
@@ -962,7 +979,9 @@ pub(crate) fn add(
         command,
         &collected,
     );
-    let updated = with_plugin(&content, &snippet)?;
+    // `plugins = [...]`のファイルでは、見せる形・手で書く形も、その配列の
+    // 要素にする（PR #845のレビュー）
+    let (updated, snippet) = with_plugin(&content, &snippet)?;
     // 書く前に、起動のときと同じく読めて、起動できる設定かを確かめる
     let mut config = read_plugin(&updated, plugin).map_err(|e| {
         format!("cannot add the plugin to this config file ({e}). Add this by hand:\n{snippet}")
@@ -1397,6 +1416,13 @@ mod tests {
         )
         .unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
+        // 見せた形も、配列の要素
+        let shown = io.shown.join("\n");
+        assert!(
+            shown.contains("# add to the list plugins = [...]"),
+            "{shown}"
+        );
+        assert!(!shown.contains("[[plugins]]"), "{shown}");
         let mut config = read_plugin(&written, "github").unwrap();
         config.resolve_paths(path.parent());
         assert_eq!(config.container.unwrap().network.as_deref(), Some("none"));
@@ -1449,6 +1475,11 @@ mod tests {
             ("npm", "latest", false),
             ("npm", "^1.2.3", false),
             ("npm", "1.2", false),
+            ("npm", "1.2.3-rc..1", false),
+            ("npm", "01.2.3", false),
+            ("npm", "1.2.3-01", false),
+            ("npm", "1.2.3-0.rc-1+001", true),
+            ("npm", "1.2.3+", false),
             ("npm", "", false),
             ("pypi", "2.5.7", true),
             ("pypi", "1.0rc1", true),
