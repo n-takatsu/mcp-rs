@@ -45,13 +45,16 @@ Do not open a public issue for a vulnerability. Report it privately with [GitHub
 
 ## Checks before you open a pull request
 
-CI runs these, so run them first:
+CI runs these checks, so run them first:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test --all-features
 ```
+
+Clippy runs with all features and with the default features, because some warnings appear only in one of them. These commands also check the tests (`--all-targets`), which is stricter than CI (it checks the library only, and allows `clippy::double_must_use`); code that passes them passes CI.
 
 - New behavior needs tests, and a fixed bug needs a test that fails without the fix
 - The default features include the database backends and the OS credential store (`os-keyring`). If you change code behind a feature, also check that the crate builds without it, for example `cargo check --no-default-features`
