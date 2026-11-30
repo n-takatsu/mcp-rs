@@ -170,6 +170,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Toolkit・MCP Registryとの関係を書いた。知らないプラグインを使うときの案内
   （AIをだます指示・書き換える道具と分ける・コンテナと通信の制限・APIキーの
   権限）を1か所にまとめた（#849）
+- 開発: Claude CodeがPRを作るときの決まりを`.claude/CLAUDE.md`に書いた
+  （#833）。1つの機能（実装・テスト・文書）と、関連する小さなIssueは1つのPRに
+  まとめ、ドラフトで開いてからReadyにし、指摘はまとめて直して1回でpushする。
+  CodeRabbitのレビューの回数（リポジトリ全体で1時間に10回まで）を減らすため。
+  `.coderabbit.yaml`を足し、レビューを日本語にし、ドラフトはレビューせず、
+  `.claude/CLAUDE.md`をレビューの基準にした。`CONTRIBUTING.md`のPRの大きさの
+  基準も合わせた
 - 文書: `CONTRIBUTING.md`を今の進め方に書き直した。古い「Current Projects」
   （2025年11月のMySQL Phase 1と、その後の予定）を除き、空だった準備の
   コマンドを足した。PRは`develop`へ出すこと、CIと同じ確かめのコマンド

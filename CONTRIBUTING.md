@@ -72,7 +72,7 @@ The MSRV is `rust-version` in `Cargo.toml`. As a rule of thumb, it is two releas
    - [`CHANGELOG.md`](./CHANGELOG.md): add an entry under `## [Unreleased]` (entries are written in Japanese; write in English if you prefer, and it will be translated)
    - The documentation in [`website/docs`](./website/docs) when you change behavior, options, or the config file
    - The help text of the command when you change a command's options
-4. Keep a pull request to one topic. Smaller pull requests are reviewed sooner
+4. Keep a pull request to one topic: one feature, with its tests and documentation. Related small issues can go in one pull request (list a `Closes #123` for each). Split unrelated changes, and breaking from non-breaking changes, into separate pull requests
 
 Every pull request is reviewed automatically (CodeRabbit) and by the maintainer. Please answer each review comment: fix it, or say why not.
 
