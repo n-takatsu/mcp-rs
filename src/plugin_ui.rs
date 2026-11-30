@@ -307,12 +307,33 @@ fn step(
 }
 
 /// 入れ始める（レジストリの答えは、もう引いてある）
+/// 入れ始める番号を出す。レジストリに問い合わせる前に出すので、問い合わせを
+/// 待つ間に、後から入れ始めた・取り消したことも分かる（PR #848のレビュー）。
+/// 途中のものは、ここで捨てる
+pub(crate) fn begin_wizard(state: &UiState) -> u64 {
+    let mut slot = state.wizard.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+    state.generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// 入れ始める（`generation`は`begin_wizard`の番号。レジストリの答えは、
+/// もう引いてある）
 pub(crate) fn start_wizard(
     state: &UiState,
+    generation: u64,
     server: serde_json::Value,
     plugin: String,
 ) -> serde_json::Value {
-    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let cancelled = || {
+        serde_json::json!({
+            "state": "cancelled",
+            "messages": [],
+            "error": "Another server was chosen, or adding was cancelled.",
+        })
+    };
+    if state.generation.load(Ordering::SeqCst) != generation {
+        return cancelled();
+    }
     let mut wizard = Wizard {
         generation,
         server,
@@ -324,11 +345,7 @@ pub(crate) fn start_wizard(
     let mut slot = state.wizard.lock().unwrap_or_else(|e| e.into_inner());
     // 待つ間に別のものを入れ始めた・取り消したなら、残さない（PR #848のレビュー）
     if state.generation.load(Ordering::SeqCst) != generation {
-        return serde_json::json!({
-            "state": "cancelled",
-            "messages": [],
-            "error": "Another server was chosen, or adding was cancelled.",
-        });
+        return cancelled();
     }
     *slot = if finished { None } else { Some(wizard) };
     answer
@@ -592,6 +609,7 @@ async fn registry_or_add(
             let Some(server) = text("server") else {
                 return refuse(StatusCode::BAD_REQUEST);
             };
+            let generation = begin_wizard(&state);
             let found = match crate::plugin_command::fetch_server(&state.registry, &server).await {
                 Ok(found) => found,
                 Err(e) => {
@@ -607,8 +625,10 @@ async fn registry_or_add(
                 .unwrap_or_else(|| crate::plugin_add::default_plugin_name(&server));
             // `add`は待つこと（ダイジェストを調べる・ロック）があるので、別の
             // スレッドで動かす
-            let answer =
-                tokio::task::spawn_blocking(move || start_wizard(&state, found, plugin)).await;
+            let answer = tokio::task::spawn_blocking(move || {
+                start_wizard(&state, generation, found, plugin)
+            })
+            .await;
             match answer {
                 Ok(answer) => json(StatusCode::OK, answer),
                 Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1077,7 +1097,12 @@ command = \"x\"
     #[tokio::test]
     async fn test_add_from_the_page() {
         let (_folder, state) = state();
-        let first = start_wizard(&state, npm_server(), "files".to_string());
+        let first = start_wizard(
+            &state,
+            begin_wizard(&state),
+            npm_server(),
+            "files".to_string(),
+        );
         assert_eq!(first["state"], "question", "{first}");
         assert_eq!(first["question"]["yes_no"], false);
         assert!(first["question"]["text"]
@@ -1126,34 +1151,51 @@ command = \"x\"
 
     /// 入れ始めの処理が終わる前に、別のものを入れ始めた・取り消したなら、
     /// その結果を残さない（PR #848のレビュー）
-    #[test]
-    fn test_stale_start_is_dropped() {
+    #[tokio::test]
+    async fn test_stale_start_is_dropped() {
         let (_folder, state) = state();
-        let first = start_wizard(&state, npm_server(), "files".to_string());
+        let first = start_wizard(
+            &state,
+            begin_wizard(&state),
+            npm_server(),
+            "files".to_string(),
+        );
         let id = first["question"]["id"].as_str().unwrap().to_string();
         // 同じサーバーを別の名前で入れ始め直すと、前の質問の`id`は違う
-        let again = start_wizard(&state, npm_server(), "other".to_string());
+        let again = start_wizard(
+            &state,
+            begin_wizard(&state),
+            npm_server(),
+            "other".to_string(),
+        );
         assert_ne!(again["question"]["id"].as_str().unwrap(), id);
-        let generation = state.generation.load(Ordering::SeqCst);
-        state.generation.store(generation + 5, Ordering::SeqCst);
-        let mut wizard = Wizard {
-            generation,
-            server: npm_server(),
-            plugin: "files".to_string(),
-            answers: Vec::new(),
-            digests: HashMap::new(),
-        };
-        let (_, finished, _) = step(&state, &mut wizard, None);
-        assert!(!finished);
-        // `start_wizard`の残す前の確かめと同じ
-        assert_ne!(state.generation.load(Ordering::SeqCst), wizard.generation);
+        // 入れ始めた後、レジストリを待つ間に取り消されたら、残さない
+        let generation = begin_wizard(&state);
+        let (status, _, _) = send(&state, Method::POST, "/api/add/cancel", &[HOST, SESSION]).await;
+        assert_eq!(status, StatusCode::OK);
+        let stale = start_wizard(&state, generation, npm_server(), "files".to_string());
+        assert_eq!(stale["state"], "cancelled", "{stale}");
+        assert!(state.wizard.lock().unwrap().is_none());
+        // 後から別のものを入れ始めたときも、前の結果は残さない
+        let older = begin_wizard(&state);
+        let newer = begin_wizard(&state);
+        let current = start_wizard(&state, newer, npm_server(), "b".to_string());
+        assert_eq!(current["state"], "question");
+        let stale = start_wizard(&state, older, npm_server(), "a".to_string());
+        assert_eq!(stale["state"], "cancelled");
+        assert_eq!(state.wizard.lock().unwrap().as_ref().unwrap().plugin, "b");
     }
 
     /// 断れば書かずに終わる。入れるAPIもトークン・オリジンを求める
     #[tokio::test]
     async fn test_add_declined_and_guarded() {
         let (_folder, state) = state();
-        let first = start_wizard(&state, npm_server(), "files".to_string());
+        let first = start_wizard(
+            &state,
+            begin_wizard(&state),
+            npm_server(),
+            "files".to_string(),
+        );
         assert_eq!(first["state"], "question");
         // 違う質問への答えは使わない
         let other = answer_to(&state, "n", "0000").await;
