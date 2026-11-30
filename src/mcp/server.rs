@@ -3996,6 +3996,72 @@ mod tests {
             .unwrap();
     }
 
+    /// `initialize`の答えを待つ間に知らせが何度来ても、知らせを答えより先に
+    /// 書かない（PR #854のレビュー）。答えの後に来た知らせは書く
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_stdio_list_changed_never_precedes_initialize() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for _ in 0..20 {
+            let server = McpServer::new();
+            let registry = server.registry();
+            let (client, server_side) = tokio::io::duplex(64 * 1024);
+            let (server_read, server_write) = tokio::io::split(server_side);
+            let (client_read, mut client_write) = tokio::io::split(client);
+            let serve = tokio::spawn(async move {
+                server
+                    .serve_lines(BufReader::new(server_read), server_write)
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            // 知らせを送り続ける
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let notifier = tokio::spawn({
+                let stop = stop.clone();
+                let registry = registry.clone();
+                async move {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        registry.notify_tools_changed();
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            let initialize = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" }
+                }
+            });
+            client_write
+                .write_all(format!("{initialize}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(client_read).lines();
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("no line")
+                .unwrap()
+                .expect("the output ended");
+            let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(first["id"], 1, "{first}");
+            // 答えの後は、知らせが届く
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("no notification")
+                .unwrap()
+                .expect("the output ended");
+            assert!(next.contains("notifications/tools/list_changed"), "{next}");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            notifier.await.unwrap();
+            client_write.shutdown().await.unwrap();
+            drop(client_write);
+            drop(lines);
+            serve.abort();
+        }
+    }
+
     /// STDIOでは、ツールの処理中も次の行を読む（#759）。`ping`に答え、
     /// `notifications/cancelled`で処理中の要求を止める（応答は返さない）。
     /// 形の正しくない取り消しでは止めない
