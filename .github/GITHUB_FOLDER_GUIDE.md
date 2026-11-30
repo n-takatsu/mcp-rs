@@ -11,7 +11,6 @@
 ├── EPIC_ISSUE_TEMPLATE.md          # Epic Issueの本文のひな形
 ├── ROADMAP_UPDATE_TEMPLATE.md      # ROADMAP.md更新のチェックリスト
 ├── FILE_MANAGEMENT.md              # ファイル配置のガイドライン
-├── PR_MANAGEMENT.md                # PRの運用ルール
 ├── README.ja.md                    # 日本語キーワード・SEO用
 ├── topics.txt                      # リポジトリのトピック
 ├── ISSUE_TEMPLATE/

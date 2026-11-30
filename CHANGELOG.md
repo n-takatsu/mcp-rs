@@ -154,7 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （`cargo fmt`・`clippy -D warnings`・`cargo test --all-features`）、
   CHANGELOG・文書を同じPRで直すこと、脆弱性はGitHubの非公開の報告で
   知らせることを書いた。穴埋めの見本ばかりで、`CONTRIBUTING.md`と合わない
-  `.github/PULL_REQUEST_TEMPLATE.md`は消した（PRに書くことは`CONTRIBUTING.md`に書いた）
+  `.github/PULL_REQUEST_TEMPLATE.md`と、無い`PR_DESCRIPTION.md`を使う古い進め方の
+  `.github/PR_MANAGEMENT.md`は消した（PRに書くことは`CONTRIBUTING.md`に書いた）
 - プラグインの起動の途中で終了の合図（SIGTERM・Ctrl+C）を受けたら、起動を
   待たずにやめ、後片付け（子プロセス・コンテナ・KubernetesのJob・Secret）を
   して終わる（#775）。残りのプラグインは起動しない。今までは、起動し終えて
