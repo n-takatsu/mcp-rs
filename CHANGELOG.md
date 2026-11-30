@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     知らせを送れないHTTPモードのために、一覧の`ttlMs`を5分から1分にした
   - 読めない・TOMLの誤りのある設定ファイルは、読めるようになるまで使わず、今の
     プラグインのまま続ける。起動できなかったプラグインは、起動のときと同じく
-    `mcp_rs_status`に出す
+    `mcp_rs_status`に出し、設定ファイルが変わるたびに起動し直す
   - `[[plugins]]`のほかの変更は、今までどおり再起動で使われる。
     `[server] reload_plugins = false`で止められる
   - ハンドラーの一覧を、動いている間に入れ替えられるようにした

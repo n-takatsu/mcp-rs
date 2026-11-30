@@ -247,7 +247,33 @@ impl PluginReloader {
             }
         };
         self.last_content = Some(content);
-        let changes = changes(&self.applied, &plugins);
+        let mut changes = changes(&self.applied, &plugins);
+        // 起動できなかったプラグインは、設定ファイルが変わるたびに起動し直す
+        // （設定はそのままで、足りないコマンド等を直したとき、保存し直せば
+        // 起動する。PR #854のレビュー）。起動のすぐ後の1回目は、起動のときの
+        // 失敗をすぐ繰り返さないよう、しない
+        if !first {
+            let retry: Vec<PluginConfig> = wanted(&plugins)
+                .into_iter()
+                .filter(|config| {
+                    self.plugin_failures
+                        .iter()
+                        .any(|(failed, _)| *failed == config.name)
+                })
+                .filter(|config| changes.start.iter().all(|start| start.name != config.name))
+                .collect();
+            if !retry.is_empty() {
+                info!(
+                    "Trying again the plugins that could not start: {}",
+                    retry
+                        .iter()
+                        .map(|config| config.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            changes.start.extend(retry);
+        }
         if changes.is_empty() {
             if !first {
                 info!(
@@ -439,6 +465,16 @@ mod tests {
             .iter()
             .any(|(name, _)| name == "database"));
         assert!(registry.names().is_empty());
+
+        // 設定ファイルが変われば、起動できなかったものを起動し直す
+        // （PR #854のレビュー）
+        std::fs::write(
+            &path,
+            format!("{NO_PLUGINS}\n# saved again\n[[plugins]]\nname = \"missing\"\ncommand = \"mcp-rs-no-such-command-849\"\n"),
+        )
+        .unwrap();
+        reloader.check(std::future::pending()).await;
+        assert!(changed.try_recv().is_ok(), "the plugin was not tried again");
 
         // TOMLの誤りでは、今のまま
         std::fs::write(&path, "[[plugins]\n").unwrap();
