@@ -50,7 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `show <項目の名前>`は結び付く先と環境変数の名前だけを出し、`delete`は
     プラグインの項目だけを消す
   - `mcp-rs check`は、`--offline`でも項目を読めるかを確かめる。
-    `mcp-rs uninstall`は、`[[plugins]]`の`keyring`の項目も消すかを聞く
+    `mcp-rs uninstall`は、`[[plugins]]`の`keyring`の項目も消すかを聞く。
+    `set`で`keyring`を書き足さなかったとき・書けなかったときは、
+    `uninstall`が見つけられないので、項目の消し方を伝える
   - 入れる（`add`）のは、次に作る
 - コンテナのプラグインの外への通信を、許可した行き先にだけ中継する`network = "allowlist"`
   と`allowed_hosts`（`["api.example.com:443"]`、`*.example.com:443`も可）を

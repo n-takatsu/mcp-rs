@@ -364,8 +364,20 @@ fn set(
             printable(plugin),
             path.display()
         );
+        // 設定ファイルに書かないと`uninstall`が見つけられないので、消し方も
+        // 伝える（PR #843のレビュー）
+        let unreferenced = format!(
+            "Until the config file names it, `mcp-rs uninstall` does not find the entry: delete it with `mcp-rs {SUBCOMMAND} delete {}` if you do not use it.",
+            printable(&name)
+        );
         if confirm(io, &question, true)? {
-            let backup = add_keyring(path, &content, plugin, &name)?;
+            let backup = add_keyring(path, &content, plugin, &name).map_err(|e| {
+                format!(
+                    "stored the entry '{}', but {e}. Add keyring = \"{}\" to the plugin's [[plugins]] yourself. {unreferenced}",
+                    printable(&name),
+                    printable(&name)
+                )
+            })?;
             io.say(&format!(
                 "Added keyring = \"{}\" (kept the previous file as {}).",
                 printable(&name),
@@ -376,6 +388,7 @@ fn set(
                 "Add keyring = \"{}\" to the plugin's [[plugins]] to use them.",
                 printable(&name)
             ));
+            io.say(&unreferenced);
         }
     }
     io.say("mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) to apply this.");
@@ -603,6 +616,12 @@ args = ["server.js"]
         let mut io = Script::new(&["API_KEY", "k", "", "n"]);
         set(&mut io, &store, "local", &path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG);
+        // 設定ファイルに書かなければ、消し方を伝える（PR #843のレビュー）
+        let shown = io.shown.join("\n");
+        assert!(
+            shown.contains("mcp-rs plugin keyring delete local"),
+            "{shown}"
+        );
         // `keyring`を書けば設定ファイルのフォルダで動くので、作業フォルダも
         // 結び付く。引数は表示しない（PR #843のレビュー）
         let runs = runs_of(&path, "local");

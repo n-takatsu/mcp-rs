@@ -70,7 +70,8 @@ env = { EXAMPLE_REGION = "eu" }   # variables in env and in the entry are both p
 - `show` and the error messages show the image or the command and the number of arguments, not the arguments or the values of `env`
 - A variable may be either in `env` or in the entry, not in both: if both have it, the plugin does not start (on Windows, names that differ only in case are the same variable). In a container or on Kubernetes, the names in the entry follow the same rules as `env` there: in a container, not `PATH` or `DOCKER_*`; on Kubernetes, only letters, digits, `-`, `.` and `_`, and not the proxy variables with `network = "allowlist"`. `set` refuses such a name before asking for its value
 - If the entry cannot be read, the plugin does not start, and the message says why. `mcp-rs check` checks the entry, also with `--offline`
-- `mcp-rs uninstall` offers to delete the entries named by `keyring` in `[[plugins]]` too
+- `mcp-rs uninstall` offers to delete the entries named by `keyring` in `[[plugins]]` too. An entry that no `keyring` names (for example when you did not let `set` add `keyring`, or writing the config file failed) is not found this way: delete it with `mcp-rs plugin keyring delete <entry>`
+- The entry does not check which Docker daemon or Kubernetes cluster the variables go to. `docker` and `kubectl` choose it from the environment mcp-rs runs in (such as `DOCKER_HOST`, `DOCKER_CONTEXT` and `KUBECONFIG`), so keep that environment under your own control
 
 ## Managing plugins from the command line
 
