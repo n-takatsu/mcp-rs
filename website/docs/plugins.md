@@ -379,6 +379,7 @@ From v0.32.0, mcp-rs checks the config file every few seconds while it runs. Whe
 - Only `[[plugins]]` is applied this way. Other changes (WordPress, `[database]`, `[server]`, HTTP mode) take effect when mcp-rs restarts
 - Storing new values with `mcp-rs plugin keyring set` does not change the config file when the plugin already has `keyring`: restart mcp-rs, or change the plugin's `[[plugins]]`, to use them
 - Changing the config file can start programs. mcp-rs reads the file only from where it was started with (`--config`, `MCP_RS_CONFIG` or the default place), but anyone who can write that file can now start a plugin without a restart. Keep it writable only by you
+- mcp-rs watches the config file it started with. When it started without one (STDIO mode, with no config file yet), a config file made later, and its `[[plugins]]`, are used only after mcp-rs restarts
 - To turn this off, set `reload_plugins = false` in `[server]`. Then mcp-rs reads the plugins once, when it starts
 
 ## How tools appear

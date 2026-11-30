@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 
-use crate::config::{McpConfig, PluginConfig};
+use crate::config::PluginConfig;
 use crate::mcp::{HandlerRegistry, McpHandler};
 use crate::plugin_proxy::PluginHandler;
 use crate::security::AuditLogger;
@@ -47,6 +47,28 @@ fn wanted(configs: &[PluginConfig]) -> Vec<PluginConfig> {
         .filter(|config| seen.insert(config.name.clone()))
         .cloned()
         .collect()
+}
+
+/// 設定ファイルの中身の`[[plugins]]`。ほかの部分は読まない（起動のときに
+/// 省ける`[server]`・`[transport]`等が無い設定ファイルでも読める。PR #854の
+/// レビュー）。相対パスは、起動のときと同じく設定ファイルのフォルダを基準にする
+fn plugins_of(content: &str, path: &std::path::Path) -> Result<Vec<PluginConfig>, String> {
+    #[derive(serde::Deserialize)]
+    struct PluginsOnly {
+        #[serde(default)]
+        plugins: Vec<PluginConfig>,
+    }
+    let only: PluginsOnly = toml::from_str(content.trim_start_matches('\u{feff}'))
+        .map_err(|e| crate::config::redact_config_error(e.message()))?;
+    let base = path.parent();
+    Ok(only
+        .plugins
+        .into_iter()
+        .map(|mut plugin| {
+            plugin.resolve_paths(base);
+            plugin
+        })
+        .collect())
 }
 
 /// 設定を比べる形（設定が同じなら同じ）
@@ -172,24 +194,32 @@ impl PluginReloader {
 
     /// 別のタスクで動かし始める。止めるのは`ReloadTask::stop`
     pub fn spawn(self) -> ReloadTask {
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(self.run(async move {
-            let _ = stopped.wait_for(|stop| *stop).await;
-        }));
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(self.run(stopped));
         ReloadTask { stop, task }
     }
 
-    /// `stop`が終わるまで、設定ファイルを確かめ続ける
-    pub async fn run(mut self, stop: impl std::future::Future<Output = ()>) {
-        let mut stop = std::pin::pin!(stop);
+    /// `stop`が`true`になるまで、設定ファイルを確かめ続ける。待つたびに、
+    /// 新しく待ち始める（終わった待ちをもう一度待つと、パニックで止まり、
+    /// プラグインの後片付けを飛ばしてしまう。PR #854のレビュー）
+    pub async fn run(mut self, stop: tokio::sync::watch::Receiver<bool>) {
+        let stopped = |stop: &tokio::sync::watch::Receiver<bool>| {
+            let mut stop = stop.clone();
+            async move {
+                let _ = stop.wait_for(|stop| *stop).await;
+            }
+        };
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = &mut stop => return,
+                _ = stopped(&stop) => return,
                 _ = interval.tick() => {}
             }
-            self.check(&mut stop).await;
+            self.check(stopped(&stop)).await;
+            if *stop.borrow() {
+                return;
+            }
         }
     }
 
@@ -203,30 +233,32 @@ impl PluginReloader {
             return;
         }
         let first = self.last_content.is_none();
-        self.last_content = Some(content);
-        let path = self.path.to_string_lossy().into_owned();
-        let config = match McpConfig::read_file(&path) {
-            Ok(config) => config,
+        // 読んだ中身をそのまま使う（もう一度読むと、置き換えの途中で失敗した
+        // とき、同じ中身に戻っても反映しなくなる。PR #854のレビュー）
+        let plugins = match plugins_of(&content, &self.path) {
+            Ok(plugins) => plugins,
             Err(e) => {
                 warn!(
                     "The config file changed, but it cannot be read, so the plugins are kept as they are: {}",
                     e
                 );
+                self.last_content = Some(content);
                 return;
             }
         };
-        let changes = changes(&self.applied, &config.plugins);
+        self.last_content = Some(content);
+        let changes = changes(&self.applied, &plugins);
         if changes.is_empty() {
             if !first {
                 info!(
                     "The config file changed. [[plugins]] did not change; other changes take effect when mcp-rs restarts"
                 );
             }
-            self.applied = config.plugins;
+            self.applied = plugins;
             return;
         }
         self.apply(changes, stop).await;
-        self.applied = config.plugins;
+        self.applied = plugins;
     }
 
     /// 止める・起動する
@@ -333,7 +365,7 @@ mod tests {
         let path = folder.join("config.toml");
         std::fs::write(&path, content).unwrap();
         let registry = HandlerRegistry::default();
-        let plugins = McpConfig::read_file(path.to_str().unwrap())
+        let plugins = crate::config::McpConfig::read_file(path.to_str().unwrap())
             .unwrap()
             .plugins;
         let audit = Arc::new(AuditLogger::with_defaults());
@@ -401,6 +433,26 @@ mod tests {
             .plugin_failures
             .iter()
             .any(|(name, _)| name == "missing"));
+    }
+
+    /// `[server]`等の無い設定ファイルも、`[[plugins]]`だけを読む。相対パスは
+    /// 設定ファイルのフォルダから（PR #854のレビュー）
+    #[test]
+    fn test_plugins_of() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        let plugins = plugins_of(
+            "\u{feff}[[plugins]]\nname = \"a\"\ncommand = \"./bin/a\"\n",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(
+            std::path::PathBuf::from(&plugins[0].command),
+            folder.path().join("./bin/a")
+        );
+        assert!(plugins_of("", &path).unwrap().is_empty());
+        assert!(plugins_of("[[plugins]\n", &path).is_err());
     }
 
     /// 止めると、確かめるのをやめる

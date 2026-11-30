@@ -105,6 +105,19 @@ fn tool_for_access(tool: &Tool, trusted: bool) -> std::borrow::Cow<'_, Tool> {
 /// 使われるかを登録順で決めるため、HashMapではなく順序のある一覧で持つ。
 type Handlers = Vec<(String, Arc<dyn McpHandler>)>;
 
+/// `initialize`の要求か
+fn is_initialize(message: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(message)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("method")
+                .and_then(|m| m.as_str())
+                .map(|m| m == "initialize")
+        })
+        .unwrap_or(false)
+}
+
 /// `notifications/tools/list_changed`（#849）
 const TOOLS_LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
 
@@ -870,6 +883,11 @@ impl Session {
             .protocol_version
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = version;
+    }
+
+    /// `initialize`の応答を書き手に渡した後に呼ぶ（それより前に知らせを
+    /// 書かないように。PR #854のレビュー）
+    fn mark_initialized(&self) {
         self.initialized
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1896,7 +1914,10 @@ impl McpServer {
                 let mut output = output;
                 let mut changes_open = true;
                 loop {
+                    // 応答が待っていれば、知らせより先に書く（`initialize`の
+                    // 応答より先に知らせを書かない。PR #854のレビュー）
                     let line = tokio::select! {
+                        biased;
                         line = pending.recv() => match line {
                             Some(line) => line,
                             None => break,
@@ -1964,13 +1985,20 @@ impl McpServer {
                             ),
                         )
                         .await;
+                    let initialize = is_initialize(&message);
                     drop(message);
                     // 取り消しと同じロックの下で、応答を返すかを決める
                     let deliver = lock(&queue).finish_running();
                     if let (true, Ok(Some(text))) = (deliver, response) {
+                        let answered = initialize && !text.contains("\"error\"");
                         // 相手が出力を読まなければ、ここで待つ
                         if responses.send(text).await.is_err() {
                             return; // 書き手が止まった
+                        }
+                        // 応答を書き手に渡した後で、知らせを許す（書き手は
+                        // 応答を先に書く）
+                        if answered {
+                            session.mark_initialized();
                         }
                     }
                 }
@@ -3928,6 +3956,13 @@ mod tests {
             answer["result"]["capabilities"]["tools"]["listChanged"],
             true
         );
+        // 知らせを許すのは、`initialize`の応答を書き手に渡した後。次の要求の
+        // 答えを読めば、それが済んでいる（要求は順に処理する）
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(next(&mut lines).await["id"], 9);
 
         registry.add("s".to_string(), Arc::new(StructuredHandler));
         registry.notify_tools_changed();
