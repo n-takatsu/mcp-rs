@@ -85,29 +85,44 @@ function render(answer) {
   }
 }
 
+// Only the answer to the latest request for the list is shown, so an older
+// answer that arrives later does not overwrite it.
+let latestLoad = 0;
+
 function load() {
-  return api("/api/plugins").then(render);
+  const request = ++latestLoad;
+  return api("/api/plugins").then((answer) => {
+    if (request === latestLoad) {
+      render(answer);
+    }
+    return answer;
+  });
+}
+
+function setBusy(busy) {
+  for (const element of document.querySelectorAll("#plugins button")) {
+    element.disabled = busy;
+  }
 }
 
 function change(action, plugin) {
   if (action === "remove" && !confirm("Remove the plugin '" + plugin + "' from the config file?")) {
     return;
   }
-  const path = "/api/plugins/" + encodeURIComponent(plugin) + "/" + action;
-  api(path, "POST").then((answer) => {
-    if (answer.error) {
-      say(answer.error, true);
-    } else {
-      say(answer.message, false);
-    }
-    return load().then(() => {
-      if (answer.error) {
-        say(answer.error, true);
-      } else {
-        say(answer.message, false);
+  // The name goes in the query: in the path, the browser would turn "." and
+  // ".." into other paths.
+  const path = "/api/plugins/" + action + "?name=" + encodeURIComponent(plugin);
+  setBusy(true);
+  api(path, "POST").then((answer) =>
+    load().then((list) => {
+      setBusy(false);
+      // Keep the error about reading the list, if there is one.
+      if (list.error) {
+        return;
       }
-    });
-  });
+      say(answer.error || answer.message, Boolean(answer.error));
+    }),
+  );
 }
 
 document.addEventListener("DOMContentLoaded", load);

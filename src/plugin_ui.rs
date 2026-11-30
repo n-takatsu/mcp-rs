@@ -129,6 +129,7 @@ async fn handle(State(state): State<Arc<UiState>>, request: Request<Body>) -> Re
     }
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let query = request.uri().query().unwrap_or("").to_string();
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, segments.as_slice()) {
         // 画面。トークンはURLで受ける
@@ -158,7 +159,9 @@ async fn handle(State(state): State<Arc<UiState>>, request: Request<Body>) -> Re
             }
             match (method, rest) {
                 (Method::GET, []) => list(&state),
-                (Method::POST, [name, action]) => {
+                // 名前はクエリで受ける。パスに入れると、ブラウザが`.`・`..`を
+                // 正規化して送れない（PR #847のレビュー）
+                (Method::POST, [action]) => {
                     // 書き換えは、この画面のオリジンからだけ
                     let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok());
                     if origin.is_some_and(|origin| origin != state.origin()) {
@@ -170,9 +173,12 @@ async fn handle(State(state): State<Arc<UiState>>, request: Request<Body>) -> Re
                         "remove" => Change::Remove,
                         _ => return refuse(StatusCode::NOT_FOUND),
                     };
-                    let name = match percent_decode(name) {
-                        Some(name) => name,
-                        None => return refuse(StatusCode::BAD_REQUEST),
+                    let name = query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("name="))
+                        .and_then(percent_decode);
+                    let Some(name) = name else {
+                        return refuse(StatusCode::BAD_REQUEST);
                     };
                     change_plugin(&state, change, &name)
                 }
@@ -418,7 +424,7 @@ image = "example/search"
         let (status, _, _) = send(
             &state,
             Method::POST,
-            "/api/plugins/fs/disable",
+            "/api/plugins/disable?name=fs",
             &[HOST, auth, evil],
         )
         .await;
@@ -429,7 +435,7 @@ image = "example/search"
         let (status, _, _) = send(
             &state,
             Method::POST,
-            "/api/plugins/fs/disable",
+            "/api/plugins/disable?name=fs",
             &[HOST, ours],
         )
         .await;
@@ -438,7 +444,7 @@ image = "example/search"
         let (status, _, _) = send(
             &state,
             Method::GET,
-            "/api/plugins/fs/disable",
+            "/api/plugins/disable?name=fs",
             &[HOST, auth],
         )
         .await;
@@ -447,7 +453,7 @@ image = "example/search"
         let (status, _, body) = send(
             &state,
             Method::POST,
-            "/api/plugins/fs/disable",
+            "/api/plugins/disable?name=fs",
             &[HOST, auth, ours],
         )
         .await;
@@ -460,7 +466,7 @@ image = "example/search"
         let (status, _, _) = send(
             &state,
             Method::POST,
-            "/api/plugins/search/remove",
+            "/api/plugins/remove?name=search",
             &[HOST, auth, ours],
         )
         .await;
@@ -473,7 +479,7 @@ image = "example/search"
         let (status, _, body) = send(
             &state,
             Method::POST,
-            "/api/plugins/none/enable",
+            "/api/plugins/enable?name=none",
             &[HOST, auth, ours],
         )
         .await;
@@ -482,11 +488,29 @@ image = "example/search"
         let (status, _, _) = send(
             &state,
             Method::POST,
-            "/api/plugins/fs/start",
+            "/api/plugins/start?name=fs",
             &[HOST, auth, ours],
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        // 名前が無い要求。`.`という名前もクエリなら届く（PR #847のレビュー）
+        let (status, _, _) = send(
+            &state,
+            Method::POST,
+            "/api/plugins/enable",
+            &[HOST, auth, ours],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = send(
+            &state,
+            Method::POST,
+            "/api/plugins/enable?name=.",
+            &[HOST, auth, ours],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("there is no plugin '.'"), "{body}");
     }
 
     #[test]
