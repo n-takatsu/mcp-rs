@@ -102,8 +102,8 @@ mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential s
 The page can change the config file, so mcp-rs keeps other sites from using it:
 
 - It listens on `127.0.0.1` only, on a free port chosen each time
-- The address it prints and opens (`http://127.0.0.1:<port>/ui/<code>/`) works once: opening it gives your browser a session in a cookie that pages cannot read (`HttpOnly`, `SameSite=Strict`), and moves it to `/ui/`. Someone who sees the address later (in the terminal, or in the arguments of the program that opens the browser) cannot use it. To open the page in another browser, run `ui` again. The code and the session are made anew each time
-- Each request of the page also sends a header that pages of other sites cannot send without asking first (a CORS preflight), which mcp-rs does not answer
+- The address it prints and opens (`http://127.0.0.1:<port>/ui/<code>/`) works once: only that page gets a session token, which the page keeps for its tab (in `sessionStorage`, which belongs to `127.0.0.1:<port>` only) and the address changes to `/ui/`. Someone who sees the address later (in the terminal, or in the arguments of the program that opens the browser) cannot use it. The token is not kept in a cookie, which the browser would also send to other services on `127.0.0.1`. To open the page in another tab or browser, run `ui` again. The code and the token are made anew each time
+- The page sends the token in a header with each request; pages of other sites cannot read it, nor send that header without asking first (a CORS preflight), which mcp-rs does not answer
 - Requests with another `Host` than `127.0.0.1:<port>` are refused (against DNS rebinding), and so are changes from another origin
 - The page loads nothing from other sites, runs no inline scripts, cannot be shown in another page's frame, and does not send its address to other sites (`Referrer-Policy: no-referrer`)
 

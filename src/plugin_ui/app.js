@@ -1,16 +1,44 @@
 // mcp-rs plugin ui: lists the plugins and enables, disables or removes them.
-// The session is in an HttpOnly cookie, set when the one-time address that
-// mcp-rs printed was opened. The API also needs the X-MCP-RS-UI header, which
-// pages of other origins cannot send without a CORS preflight. Text from the
-// config file is shown with textContent only, never as HTML.
+// The one-time address that mcp-rs printed gives this page the session token
+// once, in a meta tag. The page keeps it in sessionStorage (per origin, port
+// included; not a cookie, which other ports of 127.0.0.1 would also get),
+// changes the address to /ui/, and sends the token in the X-MCP-RS-Token
+// header. Text from the config file is shown with textContent only, never as
+// HTML.
 "use strict";
+
+const SESSION_KEY = "mcp-rs-session";
+
+function sessionToken() {
+  const meta = document.querySelector('meta[name="mcp-rs-session"]');
+  let token = "";
+  if (meta) {
+    token = meta.getAttribute("content") || "";
+    meta.remove();
+    try {
+      sessionStorage.setItem(SESSION_KEY, token);
+    } catch (_) {
+      // Without sessionStorage, the page works until it is reloaded.
+    }
+    history.replaceState(null, "", "/ui/");
+    return token;
+  }
+  try {
+    token = sessionStorage.getItem(SESSION_KEY) || "";
+  } catch (_) {
+    token = "";
+  }
+  return token;
+}
+
+const token = sessionToken();
 
 function api(path, method) {
   return fetch(path, {
     method: method || "GET",
-    headers: { "X-MCP-RS-UI": "1" },
+    headers: { "X-MCP-RS-Token": token },
     cache: "no-store",
-    credentials: "same-origin",
+    credentials: "omit",
   }).then(async (response) => {
     let body = {};
     try {
@@ -89,6 +117,13 @@ function render(answer) {
 let latestLoad = 0;
 
 function load() {
+  if (!token) {
+    render({
+      config: "",
+      error: "Open the address that mcp-rs plugin ui printed in its terminal. Each address works once: run mcp-rs plugin ui again to open the page in another tab or browser.",
+    });
+    return Promise.resolve({ error: "no session" });
+  }
   const request = ++latestLoad;
   return api("/api/plugins").then((answer) => {
     if (request === latestLoad) {

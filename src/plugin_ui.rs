@@ -6,13 +6,15 @@
 //! ように守る。
 //!
 //! - 端末に出し、ブラウザに渡すURL（`/ui/<入口のコード>/`）は、1回だけ使える。
-//!   開くと、推測できないセッションのトークンをクッキー（`HttpOnly`・
-//!   `SameSite=Strict`）に入れ、`/ui/`へ移す。ブラウザを開くプログラムの引数や
-//!   端末の記録からURLを見た人は、もう入れない（PR #847のレビュー）。入口の
+//!   その画面にだけ、推測できないセッションのトークンを入れて渡す。画面の
+//!   スクリプトはそれを`sessionStorage`（ポートまで含むオリジンごと）に移し、
+//!   URLを`/ui/`に変える。ブラウザを開くプログラムの引数や端末の記録から
+//!   URLを見た人は、もう入れない。クッキーは使わない（ポートで分かれず、同じ
+//!   計算機のほかのポートのサービスに送られる。PR #847のレビュー）。入口の
 //!   コードとトークンは、起動のたびに作る32バイト
-//! - 画面とAPIは、このクッキーを求める。APIはさらに独自のヘッダー
-//!   （`X-MCP-RS-UI`）を求める。ほかのオリジンのページがこのヘッダーを付けるには
-//!   CORSの事前確認が要り、それには答えない
+//! - APIは、トークンをヘッダー（`X-MCP-RS-Token`）で求める。ほかのオリジンの
+//!   ページは、トークンを読めず、このヘッダーを付けるにはCORSの事前確認が
+//!   要り、それには答えない
 //! - `Host`ヘッダーが`127.0.0.1:<ポート>`でなければ断る（DNSリバインディング）
 //! - 書き換える要求は、`Origin`があれば、この画面のオリジンでなければ断る
 //! - 画面は外のスクリプトを読まず、インラインのスクリプトも使わない
@@ -34,9 +36,11 @@ use axum::Router;
 
 use crate::plugin_command::{apply_change, plugin_summaries, printable, read_config, Change};
 
-/// 操作のAPIで求めるヘッダー（値は`1`）。ほかのオリジンからは、CORSの
-/// 事前確認なしには付けられない
-const UI_HEADER: &str = "x-mcp-rs-ui";
+/// 操作のAPIでトークンを渡すヘッダー
+const TOKEN_HEADER: &str = "x-mcp-rs-token";
+
+/// 画面の中で、入口のときだけトークンを入れる場所
+const SESSION_PLACEHOLDER: &str = "<!-- session -->";
 
 /// 画面の中身（外のファイルを読まない）
 const PAGE_HTML: &str = include_str!("plugin_ui/index.html");
@@ -55,7 +59,7 @@ pub(crate) struct UiState {
     pub(crate) entry: String,
     /// 入口のコードを使ったか
     pub(crate) entry_used: AtomicBool,
-    /// セッションのトークン（16進数。クッキーで受ける）
+    /// セッションのトークン（16進数。APIのヘッダーで受ける）
     pub(crate) token: String,
     /// 受け付ける`Host`（`127.0.0.1:<ポート>`）
     pub(crate) host: String,
@@ -66,23 +70,12 @@ impl UiState {
         format!("http://{}", self.host)
     }
 
-    /// クッキーの名前。クッキーはポートで分かれないので、ポートを入れる
-    /// （2つの`ui`を同時に動かしても、互いを上書きしない）
-    fn cookie_name(&self) -> String {
-        let port = self.host.rsplit(':').next().unwrap_or("");
-        format!("mcp_rs_ui_{port}")
-    }
-
-    /// 要求のクッキーに、セッションのトークンがあるか
+    /// 要求のヘッダーに、セッションのトークンがあるか
     fn has_session(&self, headers: &HeaderMap) -> bool {
-        let name = self.cookie_name();
         headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .any(|(key, value)| key == name && same_secret(value, &self.token))
+            .get(TOKEN_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|token| same_secret(token, &self.token))
     }
 }
 
@@ -160,7 +153,7 @@ async fn handle(State(state): State<Arc<UiState>>, request: Request<Body>) -> Re
     let query = request.uri().query().unwrap_or("").to_string();
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, segments.as_slice()) {
-        // 入口。1回だけ、セッションのクッキーを渡して`/ui/`へ移す
+        // 入口。1回だけ、トークンを入れた画面を渡す
         (Method::GET, ["ui", entry, ""]) if same_secret(entry, &state.entry) => {
             if state.entry_used.swap(true, Ordering::SeqCst) {
                 return reply(
@@ -170,36 +163,20 @@ async fn handle(State(state): State<Arc<UiState>>, request: Request<Body>) -> Re
                         .to_string(),
                 );
             }
-            let cookie = format!(
-                "{}={}; Path=/; HttpOnly; SameSite=Strict",
-                state.cookie_name(),
-                state.token
-            );
-            let mut response = refuse(StatusCode::SEE_OTHER);
-            let headers = response.headers_mut();
-            headers.insert(header::LOCATION, HeaderValue::from_static("/ui/"));
-            match HeaderValue::from_str(&cookie) {
-                Ok(value) => {
-                    headers.insert(header::SET_COOKIE, value);
-                }
-                Err(_) => return refuse(StatusCode::INTERNAL_SERVER_ERROR),
-            }
-            response
+            let meta = format!(r#"<meta name="mcp-rs-session" content="{}">"#, state.token);
+            reply(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                PAGE_HTML.replace(SESSION_PLACEHOLDER, &meta),
+            )
         }
-        // 画面。セッションのクッキーで受ける
-        (Method::GET, ["ui", file]) if !state.has_session(headers) => match *file {
-            "" => reply(
-                StatusCode::FORBIDDEN,
-                "text/plain; charset=utf-8",
-                "Open the address that mcp-rs plugin ui printed in its terminal.\n".to_string(),
-            ),
-            _ => refuse(StatusCode::FORBIDDEN),
-        },
+        // 画面そのものには秘密が無いので、トークンを求めない（読み込み直し
+        // たときは、`sessionStorage`のトークンを使う）
         (Method::GET, ["ui", file]) => match *file {
             "" => reply(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
-                PAGE_HTML.to_string(),
+                PAGE_HTML.replace(SESSION_PLACEHOLDER, ""),
             ),
             "app.js" => reply(
                 StatusCode::OK,
@@ -214,9 +191,8 @@ async fn handle(State(state): State<Arc<UiState>>, request: Request<Body>) -> Re
             _ => refuse(StatusCode::NOT_FOUND),
         },
         (method, ["api", "plugins", rest @ ..]) => {
-            // 操作のAPIは、セッションのクッキーと、独自のヘッダーを求める
-            let marked = headers.get(UI_HEADER).and_then(|v| v.to_str().ok()) == Some("1");
-            if !marked || !state.has_session(headers) {
+            // 操作のAPIは、トークンをヘッダーで受ける
+            if !state.has_session(headers) {
                 return refuse(StatusCode::FORBIDDEN);
             }
             match (method, rest) {
@@ -388,11 +364,7 @@ image = "example/search"
     const ENTRY: &str = "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0";
     const TOKEN: &str = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
     const HOST: (&str, &str) = ("host", "127.0.0.1:4567");
-    const SESSION: (&str, &str) = (
-        "cookie",
-        "other=1; mcp_rs_ui_4567=a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
-    );
-    const MARK: (&str, &str) = (UI_HEADER, "1");
+    const SESSION: (&str, &str) = (TOKEN_HEADER, TOKEN);
     const OURS: (&str, &str) = ("origin", "http://127.0.0.1:4567");
 
     fn state() -> (tempfile::TempDir, Arc<UiState>) {
@@ -429,75 +401,52 @@ image = "example/search"
         (status, headers, String::from_utf8(body.to_vec()).unwrap())
     }
 
-    /// 入口のURLは1回だけ使え、セッションのクッキーを渡す（PR #847のレビュー）
+    /// 入口のURLは1回だけ使え、そのときだけ画面にトークンを入れる。
+    /// クッキーは使わない（PR #847のレビュー）
     #[tokio::test]
     async fn test_entry_works_once() {
         let (_folder, state) = state();
         let entry = format!("/ui/{ENTRY}/");
-        let (status, headers, _) = send(&state, Method::GET, &entry, &[HOST]).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/ui/");
-        let cookie = headers[header::SET_COOKIE].to_str().unwrap();
-        assert!(
-            cookie.starts_with(&format!("mcp_rs_ui_4567={TOKEN};")),
-            "{cookie}"
-        );
-        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
-        // 2回目は入れない
-        let (status, headers, _) = send(&state, Method::GET, &entry, &[HOST]).await;
-        assert_eq!(status, StatusCode::GONE);
-        assert!(!headers.contains_key(header::SET_COOKIE));
-        // 違うコード
-        let (status, _, _) = send(&state, Method::GET, &format!("/ui/{TOKEN}/"), &[HOST]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn test_page_needs_the_session_and_host() {
-        let (_folder, state) = state();
-        let (status, headers, body) = send(&state, Method::GET, "/ui/", &[HOST, SESSION]).await;
+        let (status, headers, body) = send(&state, Method::GET, &entry, &[HOST]).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("app.js"), "{body}");
+        assert!(
+            body.contains(&format!(
+                r#"<meta name="mcp-rs-session" content="{TOKEN}">"#
+            )),
+            "{body}"
+        );
+        assert!(!headers.contains_key(header::SET_COOKIE));
         assert!(headers[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap()
             .contains("frame-ancestors 'none'"));
         assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        // クッキーが無い・違う
-        assert_eq!(
-            send(&state, Method::GET, "/ui/", &[HOST]).await.0,
-            StatusCode::FORBIDDEN
-        );
-        let wrong = ("cookie", "mcp_rs_ui_4567=b5");
-        assert_eq!(
-            send(&state, Method::GET, "/ui/app.js", &[HOST, wrong])
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
-        // 別のポートの`ui`のクッキーは使わない
-        let other_port = (
-            "cookie",
-            "mcp_rs_ui_9999=a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
-        );
-        assert_eq!(
-            send(&state, Method::GET, "/ui/", &[HOST, other_port])
-                .await
-                .0,
-            StatusCode::FORBIDDEN
+        // 2回目は入れない
+        let (status, _, body) = send(&state, Method::GET, &entry, &[HOST]).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert!(!body.contains(TOKEN));
+        // 違うコード
+        let (status, _, _) = send(&state, Method::GET, &format!("/ui/{TOKEN}/"), &[HOST]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // 入口でない画面には、トークンを入れない
+        let (status, _, body) = send(&state, Method::GET, "/ui/", &[HOST]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body.contains(TOKEN) && !body.contains("mcp-rs-session"),
+            "{body}"
         );
         // ほかの名前で届いた要求（DNSリバインディング）
         let evil = ("host", "evil.example.com:4567");
         assert_eq!(
-            send(&state, Method::GET, "/ui/", &[evil, SESSION]).await.0,
+            send(&state, Method::GET, "/ui/", &[evil]).await.0,
             StatusCode::MISDIRECTED_REQUEST
         );
         assert_eq!(
-            send(&state, Method::GET, "/ui/", &[SESSION]).await.0,
+            send(&state, Method::GET, "/ui/", &[]).await.0,
             StatusCode::MISDIRECTED_REQUEST
         );
-        let (status, headers, _) = send(&state, Method::GET, "/ui/app.js", &[HOST, SESSION]).await;
+        let (status, headers, _) = send(&state, Method::GET, "/ui/app.js", &[HOST]).await;
         assert_eq!(status, StatusCode::OK);
         assert!(headers[header::CONTENT_TYPE]
             .to_str()
@@ -508,15 +457,19 @@ image = "example/search"
     #[tokio::test]
     async fn test_api_lists_and_changes() {
         let (_folder, state) = state();
-        // クッキー・ヘッダーのどちらかが無ければ断る
-        for headers in [&[HOST, SESSION][..], &[HOST, MARK][..]] {
+        // トークンが無い・違う・クッキーで渡すときは断る
+        let wrong = (TOKEN_HEADER, ENTRY);
+        let cookie = (
+            "cookie",
+            "mcp_rs_ui_4567=a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        );
+        for headers in [&[HOST][..], &[HOST, wrong][..], &[HOST, cookie][..]] {
             assert_eq!(
                 send(&state, Method::GET, "/api/plugins", headers).await.0,
                 StatusCode::FORBIDDEN
             );
         }
-        let (status, _, body) =
-            send(&state, Method::GET, "/api/plugins", &[HOST, SESSION, MARK]).await;
+        let (status, _, body) = send(&state, Method::GET, "/api/plugins", &[HOST, SESSION]).await;
         assert_eq!(status, StatusCode::OK);
         let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(answer["plugins"][0]["name"], "fs");
@@ -528,18 +481,17 @@ image = "example/search"
         let disable = "/api/plugins/disable?name=fs";
         // ほかのオリジンからの書き換えは断る
         let evil = ("origin", "http://evil.example.com");
-        let (status, _, _) =
-            send(&state, Method::POST, disable, &[HOST, SESSION, MARK, evil]).await;
+        let (status, _, _) = send(&state, Method::POST, disable, &[HOST, SESSION, evil]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(std::fs::read_to_string(&state.path).unwrap(), CONFIG);
-        // ヘッダーが無ければ断る
-        let (status, _, _) = send(&state, Method::POST, disable, &[HOST, SESSION, OURS]).await;
+        // トークンが無ければ断る
+        let (status, _, _) = send(&state, Method::POST, disable, &[HOST, OURS]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         // GETでは書き換えない
-        let (status, _, _) = send(&state, Method::GET, disable, &[HOST, SESSION, MARK]).await;
+        let (status, _, _) = send(&state, Method::GET, disable, &[HOST, SESSION]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        let all = [HOST, SESSION, MARK, OURS];
+        let all = [HOST, SESSION, OURS];
         let (status, _, body) = send(&state, Method::POST, disable, &all).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains("Disabled the plugin 'fs'"), "{body}");
