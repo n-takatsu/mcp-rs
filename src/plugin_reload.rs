@@ -165,6 +165,9 @@ pub struct PluginReloader {
     warn_read_only: bool,
     /// 前に読んだ設定ファイルの中身
     last_content: Option<String>,
+    /// 前に読んだ設定ファイルの更新日時（同じ中身で保存し直しても、起動
+    /// できなかったものを起動し直すため）
+    last_modified: Option<std::time::SystemTime>,
 }
 
 impl PluginReloader {
@@ -189,6 +192,7 @@ impl PluginReloader {
             other_failures,
             warn_read_only,
             last_content: None,
+            last_modified: None,
         }
     }
 
@@ -223,13 +227,21 @@ impl PluginReloader {
         }
     }
 
-    /// 設定ファイルを1回確かめ、変わっていれば反映する
-    pub(crate) async fn check(&mut self, stop: impl std::future::Future<Output = ()>) {
+    /// 設定ファイルを1回確かめ、変わっていれば反映する。同じ中身で保存し
+    /// 直した（更新日時だけが変わった）ときは、起動できなかったものだけを
+    /// 起動し直す
+    pub async fn check(&mut self, stop: impl std::future::Future<Output = ()>) {
         // 置き換えの途中等で読めなければ、次に確かめる
+        let modified = std::fs::metadata(&self.path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
         let Ok(content) = std::fs::read_to_string(&self.path) else {
             return;
         };
-        if self.last_content.as_deref() == Some(content.as_str()) {
+        let same_content = self.last_content.as_deref() == Some(content.as_str());
+        let saved_again = modified.is_some() && modified != self.last_modified;
+        self.last_modified = modified;
+        if same_content && !(saved_again && !self.plugin_failures.is_empty()) {
             return;
         }
         let first = self.last_content.is_none();
@@ -275,7 +287,7 @@ impl PluginReloader {
             changes.start.extend(retry);
         }
         if changes.is_empty() {
-            if !first {
+            if !first && !same_content {
                 info!(
                     "The config file changed. [[plugins]] did not change; other changes take effect when mcp-rs restarts"
                 );
@@ -325,6 +337,8 @@ impl PluginReloader {
         let started_names: std::collections::HashSet<String> =
             started.iter().map(|(name, _)| name.clone()).collect();
         for (name, handler) in started {
+            // 起動できたものは、前の失敗を消す（PR #854のレビュー）
+            self.plugin_failures.retain(|(failed, _)| *failed != name);
             // 同じ名前があれば、その位置で置き換える
             self.registry.add(handler_name(&name), handler);
         }
