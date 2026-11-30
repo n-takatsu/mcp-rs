@@ -46,7 +46,7 @@ const HELP: &str = "Usage: mcp-rs plugin list [--config <path>]
        mcp-rs plugin remove <name> [--config <path>]
        mcp-rs plugin search <words>... [--limit <n>] [--registry <url>]
        mcp-rs plugin add <server name> [--name <name>] [--config <path>] [--registry <url>]
-       mcp-rs plugin ui [--config <path>] [--no-open]
+       mcp-rs plugin ui [--config <path>] [--no-open] [--registry <url>]
        mcp-rs plugin keyring set|show|delete <name> (see mcp-rs plugin keyring --help)
 
 Manages the plugins ([[plugins]]) in the config file, and searches the MCP
@@ -69,8 +69,9 @@ Registry for MCP servers to use as plugins.
            settings; secret values go to the OS credential store (keyring),
            not to the config file
   ui       Opens a page in your browser (on 127.0.0.1 only) that lists the
-           plugins and enables, disables or removes them, until you press
-           Ctrl+C. The page's address holds a one-time token: do not share it
+           plugins, enables, disables or removes them, and searches the MCP
+           Registry and adds servers (asking the same questions as add),
+           until you press Ctrl+C. The address it prints works once
   keyring  Keeps the plugin's environment variables (API keys, tokens) in
            the OS credential store, for keyring = \"<name>\" in [[plugins]]
 
@@ -90,7 +91,7 @@ Options:
                     only)
   --name <name>     Plugin name (add only; default: the last part of the
                     server name, such as github-mcp-server)
-  --registry <url>  Registry to use (search and add; default
+  --registry <url>  Registry to use (search, add and ui; default
                     https://registry.modelcontextprotocol.io)
   -h, --help        Print this help and exit";
 
@@ -112,6 +113,7 @@ enum Action {
     },
     Ui {
         open: bool,
+        registry: String,
     },
 }
 
@@ -194,7 +196,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 })
             }
             "--config" if !search => config = Some(value("--config")?),
-            "--registry" if search || add => registry = Some(value("--registry")?),
+            "--registry" if search || add || action == "ui" => {
+                registry = Some(value("--registry")?)
+            }
             "--name" if add => name = Some(value("--name")?.trim().to_string()),
             "--no-open" if action == "ui" && inline.is_none() => open = false,
             "--limit" if search => {
@@ -223,7 +227,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             if !words.is_empty() {
                 return Err(format!("{SUBCOMMAND} ui takes no name. {usage}"));
             }
-            Action::Ui { open }
+            Action::Ui {
+                open,
+                registry: registry.unwrap_or_else(|| DEFAULT_REGISTRY.to_string()),
+            }
         }
         "list" => {
             if !words.is_empty() {
@@ -307,9 +314,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             let answer = search(&registry, &query, limit).await?;
             print!("{}", search_text(&answer, &query));
         }
-        Action::Ui { open } => {
+        Action::Ui { open, registry } => {
             let path = config_path(args.config)?;
-            crate::plugin_ui::run(path, open).await?;
+            crate::plugin_ui::run(path, open, registry).await?;
         }
         Action::Add {
             server,
@@ -701,7 +708,11 @@ fn registry_url(registry: &str) -> Result<reqwest::Url, String> {
 }
 
 /// レジストリに問い合わせ、応答のJSONを返す
-async fn search(registry: &str, query: &str, limit: u32) -> Result<serde_json::Value, String> {
+pub(crate) async fn search(
+    registry: &str,
+    query: &str,
+    limit: u32,
+) -> Result<serde_json::Value, String> {
     let url = registry_url(registry)?;
     get_json(
         url,
@@ -716,7 +727,7 @@ async fn search(registry: &str, query: &str, limit: u32) -> Result<serde_json::V
 }
 
 /// レジストリの、`name`という名前のサーバー（最新の版）
-async fn fetch_server(registry: &str, name: &str) -> Result<serde_json::Value, String> {
+pub(crate) async fn fetch_server(registry: &str, name: &str) -> Result<serde_json::Value, String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
         return Err("the server name is not usable".to_string());
@@ -864,6 +875,46 @@ fn package_line(package: &serde_json::Value) -> String {
     printable(&line)
 }
 
+/// `search`の答えの、画面（`plugin ui`）に出す形。文字は端末と同じく、
+/// 制御文字を除き、説明は短くする
+pub(crate) fn search_items(answer: &serde_json::Value) -> serde_json::Value {
+    let servers: Vec<serde_json::Value> = answer
+        .get("servers")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.get("server").unwrap_or(entry))
+        .map(|server| {
+            let field = |key: &str| server.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            let packages: Vec<String> = server
+                .get("packages")
+                .and_then(|p| p.as_array())
+                .into_iter()
+                .flatten()
+                .map(package_line)
+                .collect();
+            let remote_only = packages.is_empty()
+                && server
+                    .get("remotes")
+                    .and_then(|r| r.as_array())
+                    .is_some_and(|r| !r.is_empty());
+            serde_json::json!({
+                "name": printable(field("name")),
+                "version": printable(field("version")),
+                "description": printable(&shorten(field("description"), MAX_DESCRIPTION_CHARS)),
+                "packages": packages,
+                "remote_only": remote_only,
+            })
+        })
+        .collect();
+    let more = answer
+        .get("metadata")
+        .and_then(|m| m.get("nextCursor"))
+        .and_then(|c| c.as_str())
+        .is_some_and(|c| !c.is_empty());
+    serde_json::json!({ "servers": servers, "more": more })
+}
+
 /// `search`の表示
 fn search_text(answer: &serde_json::Value, query: &str) -> String {
     let servers: Vec<&serde_json::Value> = answer
@@ -949,10 +1000,19 @@ mod tests {
         assert_eq!(parse(&strings(&["list"])).unwrap().action, Action::List);
         assert_eq!(
             parse(&strings(&["ui"])).unwrap().action,
-            Action::Ui { open: true }
+            Action::Ui {
+                open: true,
+                registry: DEFAULT_REGISTRY.to_string()
+            }
         );
         let ui = parse(&strings(&["ui", "--no-open", "--config", "a.toml"])).unwrap();
-        assert_eq!(ui.action, Action::Ui { open: false });
+        assert_eq!(
+            ui.action,
+            Action::Ui {
+                open: false,
+                registry: DEFAULT_REGISTRY.to_string()
+            }
+        );
         assert_eq!(ui.config.as_deref(), Some("a.toml"));
         let args = parse(&strings(&["disable", "search", "--config", "a.toml"])).unwrap();
         assert_eq!(

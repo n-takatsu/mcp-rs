@@ -20,7 +20,42 @@
     </thead>
     <tbody></tbody>
   </table>
-  <p id="empty" hidden>There are no plugins in the config file. To add one, run <code>mcp-rs plugin search</code> and <code>mcp-rs plugin add</code>.</p>
+  <p id="empty" hidden>There are no plugins in the config file. Add one from the MCP Registry below.</p>
+
+  <section id="find" aria-labelledby="find-title">
+    <h2 id="find-title">Add a server from the MCP Registry</h2>
+    <p class="note">Anyone can publish to the MCP Registry, and mcp-rs does not check these servers. A plugin runs someone else's program: add only servers you trust.</p>
+    <div class="row">
+      <input id="search-words" type="search" placeholder="Search, for example github" aria-label="Words to search for" autocomplete="off">
+      <button type="button" id="search-button">Search</button>
+    </div>
+    <div class="row">
+      <label for="plugin-name">Plugin name (optional)</label>
+      <input id="plugin-name" type="text" placeholder="the last part of the server name" autocomplete="off" spellcheck="false">
+    </div>
+    <p id="search-message" role="status" aria-live="polite"></p>
+    <ul id="results"></ul>
+  </section>
+
+  <section id="wizard" hidden aria-labelledby="wizard-title">
+    <h2 id="wizard-title">Adding <span id="wizard-server"></span></h2>
+    <pre id="wizard-log"></pre>
+    <div id="wizard-question" hidden>
+      <p id="question-text"></p>
+      <div class="row" id="question-entry">
+        <input id="question-input" type="text" autocomplete="off" spellcheck="false" aria-labelledby="question-text">
+        <button type="button" id="question-send">Send</button>
+      </div>
+      <div class="row" id="question-choice">
+        <button type="button" id="question-yes">Yes</button>
+        <button type="button" id="question-no">No</button>
+      </div>
+    </div>
+    <div class="row">
+      <button type="button" id="wizard-cancel">Cancel</button>
+      <button type="button" id="wizard-close" hidden>Close</button>
+    </div>
+  </section>
   <p class="note">mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) after a change. Each change keeps a backup copy of the config file next to it.</p>
   <p class="note">This page works only while <code>mcp-rs plugin ui</code> runs. Stop it with Ctrl+C in its terminal.</p>
 </main>

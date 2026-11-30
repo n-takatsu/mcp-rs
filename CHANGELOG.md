@@ -67,7 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     リバインディング）と、ほかのオリジンからの書き換えは断る。画面は外の
     スクリプトもインラインのスクリプトも使わず（CSP）、ほかのページの枠に
     入れさせず、URLを`Referer`で外に出さない
-  - 探す・入れる（`search`・`add`）は、次に画面に足す
+  - 画面から、MCP Registryを探して入れる。入れるときは`mcp-rs plugin add`と
+    同じ処理を画面の答えで動かし、同じ質問を1つずつ出す（答えが足りなく
+    なったところで止め、答えが来たら初めから動かし直す）。答えはmcp-rsの
+    中だけに持ち、秘密の値は画面に返さない。`--registry`も使える
 - MCP Registryのサーバーを`[[plugins]]`に書き足す`mcp-rs plugin add <サーバーの名前>`
   を足した（#616の1つ目の段階の残り）
   - Dockerのイメージがあるサーバーは、コンテナ（`[plugins.container]`）で

@@ -84,7 +84,7 @@ mcp-rs plugin enable example       # enabled = true
 mcp-rs plugin remove example       # removes the [[plugins]] entry, with [plugins.container] and the other tables under it
 mcp-rs plugin search filesystem    # --limit <n> (default 10), --registry <url>
 mcp-rs plugin add io.github.github/github-mcp-server   # --name <name>, --registry <url>; see Adding a server from the registry
-mcp-rs plugin ui                   # a page in your browser to list, enable, disable and remove; see Managing plugins in your browser
+mcp-rs plugin ui                   # a page in your browser to list, enable, disable, remove, search and add; see Managing plugins in your browser
 mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential store
 ```
 
@@ -97,7 +97,7 @@ mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential s
 
 ### Managing plugins in your browser
 
-`mcp-rs plugin ui` opens a page in your browser that lists the plugins in the config file (as `list` does) and enables, disables or removes them (as `enable`, `disable` and `remove` do, with the same backup copy and lock). If the config file changes after the page shows the list (for example, edited by hand), the page changes nothing and asks you to check the list again. It runs until you press Ctrl+C in its terminal. `--config <path>` works as for the other commands; `--no-open` prints the page's address without opening the browser.
+`mcp-rs plugin ui` opens a page in your browser that lists the plugins in the config file (as `list` does) and enables, disables or removes them (as `enable`, `disable` and `remove` do, with the same backup copy and lock). It also searches the MCP Registry and adds servers: choose **Add** on a result, and the page asks the same questions as [`mcp-rs plugin add`](#adding-a-server-from-the-registry), one at a time, shows the `[[plugins]]` entry, and adds it after you confirm. Your answers stay in mcp-rs; secret values (API keys) are not shown again, and go to the OS credential store as with `add`. `--registry <url>` works as for `search` and `add`. If the config file changes after the page shows the list (for example, edited by hand), the page changes nothing and asks you to check the list again. It runs until you press Ctrl+C in its terminal. `--config <path>` works as for the other commands; `--no-open` prints the page's address without opening the browser.
 
 The page can change the config file, so mcp-rs keeps other sites from using it:
 
@@ -106,8 +106,6 @@ The page can change the config file, so mcp-rs keeps other sites from using it:
 - The page sends the token in a header with each request; pages of other sites cannot read it, nor send that header without asking first (a CORS preflight), which mcp-rs does not answer
 - Requests with another `Host` than `127.0.0.1:<port>` are refused (against DNS rebinding), and so are changes from another origin
 - The page loads nothing from other sites, runs no inline scripts, cannot be shown in another page's frame, and does not send its address to other sites (`Referrer-Policy: no-referrer`)
-
-Searching for and adding servers from the page is planned for a later version: use `search` and `add` for now.
 
 ### Adding a server from the registry
 
