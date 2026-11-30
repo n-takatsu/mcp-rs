@@ -33,10 +33,15 @@ function sessionToken() {
 
 const token = sessionToken();
 
-function api(path, method) {
+function api(path, method, body) {
+  const headers = { "X-MCP-RS-Token": token };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   return fetch(path, {
     method: method || "GET",
-    headers: { "X-MCP-RS-Token": token },
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
     credentials: "omit",
   }).then(async (response) => {
@@ -177,4 +182,169 @@ function change(action, plugin) {
   );
 }
 
-document.addEventListener("DOMContentLoaded", load);
+// Searching the MCP Registry and adding a server. The server asks the same
+// questions as `mcp-rs plugin add`, one at a time; the answers stay in
+// mcp-rs (secret ones are not shown again).
+
+function element(id) {
+  return document.getElementById(id);
+}
+
+function search() {
+  const words = element("search-words").value.trim();
+  const results = element("results");
+  if (!words) {
+    element("search-message").textContent = "Enter words to search for.";
+    return;
+  }
+  element("search-message").textContent = "Searching…";
+  results.replaceChildren();
+  api("/api/registry?q=" + encodeURIComponent(words)).then((answer) => {
+    if (answer.error) {
+      element("search-message").textContent = answer.error;
+      return;
+    }
+    const servers = answer.servers || [];
+    element("search-message").textContent =
+      servers.length === 0
+        ? "No servers were found."
+        : answer.more
+          ? "There are more servers: use more words."
+          : "";
+    for (const server of servers) {
+      results.append(result(server));
+    }
+  });
+}
+
+function result(server) {
+  const item = document.createElement("li");
+  const title = document.createElement("div");
+  title.className = "result-title";
+  const name = document.createElement("strong");
+  name.textContent = server.name;
+  title.append(name);
+  if (server.version) {
+    const version = document.createElement("span");
+    version.className = "version";
+    version.textContent = " " + server.version;
+    title.append(version);
+  }
+  item.append(title);
+  if (server.description) {
+    const description = document.createElement("p");
+    description.textContent = server.description;
+    item.append(description);
+  }
+  for (const line of server.packages || []) {
+    const pkg = document.createElement("p");
+    pkg.className = "note";
+    pkg.textContent = line;
+    item.append(pkg);
+  }
+  const add = document.createElement("button");
+  add.type = "button";
+  add.textContent = "Add";
+  if (server.remote_only) {
+    add.disabled = true;
+    add.title = "Remote only: mcp-rs runs only stdio servers as plugins";
+  }
+  add.addEventListener("click", () => startAdd(server.name));
+  item.append(add);
+  return item;
+}
+
+function showStep(answer) {
+  const wizard = element("wizard");
+  wizard.hidden = false;
+  const log = element("wizard-log");
+  const lines = (answer.messages || []).slice();
+  if (answer.error) {
+    lines.push("Error: " + answer.error);
+  }
+  if (answer.state === "done") {
+    lines.push("Done.");
+  }
+  log.textContent = lines.join("\n");
+  log.scrollTop = log.scrollHeight;
+  const question = element("wizard-question");
+  const finished = answer.state !== "question";
+  question.hidden = finished;
+  element("wizard-cancel").hidden = finished;
+  element("wizard-close").hidden = !finished;
+  if (finished) {
+    if (answer.state === "done") {
+      load();
+    }
+    return;
+  }
+  element("question-text").textContent = answer.question.text;
+  const choice = answer.question.yes_no !== null && answer.question.yes_no !== undefined;
+  element("question-choice").hidden = !choice;
+  element("question-entry").hidden = choice;
+  const input = element("question-input");
+  input.value = "";
+  input.type = answer.question.hidden ? "password" : "text";
+  if (choice) {
+    element(answer.question.yes_no ? "question-yes" : "question-no").focus();
+  } else {
+    input.focus();
+  }
+}
+
+function setWizardBusy(busy) {
+  for (const id of ["question-send", "question-yes", "question-no", "wizard-cancel"]) {
+    element(id).disabled = busy;
+  }
+}
+
+function startAdd(server) {
+  element("wizard-server").textContent = server;
+  element("wizard-log").textContent = "Reading the server from the registry…";
+  element("wizard-question").hidden = true;
+  element("wizard").hidden = false;
+  const name = element("plugin-name").value.trim();
+  setWizardBusy(true);
+  api("/api/add/start", "POST", name ? { server, name } : { server }).then((answer) => {
+    setWizardBusy(false);
+    showStep(answer);
+  });
+}
+
+function sendAnswer(value) {
+  setWizardBusy(true);
+  api("/api/add/answer", "POST", { answer: value }).then((answer) => {
+    setWizardBusy(false);
+    showStep(answer);
+  });
+}
+
+function cancelAdd() {
+  api("/api/add/cancel", "POST", {}).then(() => {
+    element("wizard").hidden = true;
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  load();
+  element("search-button").addEventListener("click", search);
+  element("search-words").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      search();
+    }
+  });
+  element("question-send").addEventListener("click", () =>
+    sendAnswer(element("question-input").value),
+  );
+  element("question-input").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      sendAnswer(element("question-input").value);
+    }
+  });
+  element("question-yes").addEventListener("click", () => sendAnswer("y"));
+  element("question-no").addEventListener("click", () => sendAnswer("n"));
+  element("wizard-cancel").addEventListener("click", cancelAdd);
+  element("wizard-close").addEventListener("click", () => {
+    element("wizard").hidden = true;
+  });
+});
