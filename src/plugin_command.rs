@@ -307,7 +307,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             crate::plugin_add::add(
                 &mut crate::init::Terminal,
                 &crate::security::keyring_store::OsKeyring,
-                &crate::plugin_add::DockerBuildx,
+                &crate::plugin_add::RealHost,
                 &found,
                 &plugin,
                 &path,

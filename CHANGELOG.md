@@ -68,7 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     パッケージ（無い・`latest`・`^1.2`等）と、既定と違うレジストリのパッケージは
     断る（`npx`・`uvx`が、既定のレジストリの同じ名前の別物を動かしてしまう）。
     npm・PyPIの名前の形でないもの（URL・gitの指定等）も断る。
-    レジストリが`npx`・`uvx`に渡すよう示す引数は、配布元を変えられるので使わない
+    レジストリが`npx`・`uvx`に渡すよう示す引数は、配布元を変えられるので使わない。
+    mcp-rsは子プロセスに本体の環境変数を渡さないので、`npx`・`uvx`は絶対パスで
+    書き、動くのに要る`PATH`（そのフォルダとOSのフォルダだけ）とホームの
+    フォルダ（`HOME`、Windowsでは`USERPROFILE`・`APPDATA`等）を、`add`を
+    実行した環境から`env`に書く。レジストリからは、これらの名前を書かない
   - レジストリが示す環境変数・引数を聞く。秘密の値（`isSecret`）の環境変数は
     設定ファイルに書かず、資格情報ストアに入れて`keyring`で渡す
     （`mcp-rs plugin keyring`と同じ項目）。秘密の値の引数と、`${...}`の

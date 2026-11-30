@@ -41,16 +41,35 @@ const MAX_IDENTIFIER_LEN: usize = 512;
 /// `docker buildx imagetools inspect`の出力を読む上限
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 
-/// イメージのダイジェストを調べる。テストでは、決めた答えを返すものに置き換える
-pub(crate) trait Digests {
+/// この計算機に問い合わせること。テストでは、決めた答えを返すものに置き換える
+pub(crate) trait Host {
     /// `image`（タグ付き）のダイジェスト（`sha256:...`）
     fn digest(&self, image: &str) -> Result<String, String>;
+    /// `PATH`から探した`program`（`npx`・`uvx`）の絶対パス
+    fn find_program(&self, program: &str) -> Option<std::path::PathBuf>;
 }
 
-/// `docker buildx imagetools inspect`で調べる。イメージ本体はダウンロードしない
-pub(crate) struct DockerBuildx;
+/// 本物の計算機。ダイジェストは`docker buildx imagetools inspect`で調べる
+/// （イメージ本体はダウンロードしない）
+pub(crate) struct RealHost;
 
-impl Digests for DockerBuildx {
+impl Host for RealHost {
+    fn find_program(&self, program: &str) -> Option<std::path::PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        let names: Vec<String> = if cfg!(windows) {
+            [".cmd", ".exe", ".bat"]
+                .iter()
+                .map(|extension| format!("{program}{extension}"))
+                .collect()
+        } else {
+            vec![program.to_string()]
+        };
+        std::env::split_paths(&path)
+            .filter(|folder| folder.is_absolute())
+            .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
+            .find(|candidate| candidate.is_file())
+    }
+
     fn digest(&self, image: &str) -> Result<String, String> {
         let mut child = std::process::Command::new("docker")
             .args([
@@ -252,6 +271,11 @@ fn controls_the_launcher(name: &str) -> bool {
         "SHELL",
         "COMSPEC",
         "PATHEXT",
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
         "PROMPT_COMMAND",
     ];
     const PREFIXES: &[&str] = &[
@@ -808,6 +832,41 @@ fn plugin_toml(
     text
 }
 
+/// 子プロセスの`npx`・`uvx`が動くのに要る環境変数。`PATH`は、その
+/// プログラムのフォルダと、OSのフォルダだけ。ホームのフォルダ等は、今の
+/// 環境の値をそのまま書く
+fn runner_env_for(program: &Path) -> BTreeMap<String, String> {
+    let mut folders: Vec<std::path::PathBuf> = program
+        .parent()
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect();
+    let names: &[&str] = if cfg!(windows) {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let root = std::path::PathBuf::from(root);
+            folders.push(root.join("System32"));
+            folders.push(root);
+        }
+        &["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]
+    } else {
+        folders.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(std::path::PathBuf::from));
+        &["HOME"]
+    };
+    let mut env = BTreeMap::new();
+    if let Ok(path) = std::env::join_paths(&folders) {
+        env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+    }
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            // `${`は起動のときに展開されるので、そのような値は書かない
+            if !value.is_empty() && !value.contains("${") {
+                env.insert((*name).to_string(), value);
+            }
+        }
+    }
+    env
+}
+
 /// 設定ファイルの中身に、`snippet`（`[[plugins]]`1つ）を足した中身。
 /// `plugins = [...]`（インラインの配列）で書いたファイルには、その配列に
 /// 足す。`[[plugins]]`を後ろに書くと、同じキーの書き直しになり読めない
@@ -858,7 +917,7 @@ fn has_plugin(content: &str, plugin: &str) -> Result<bool, String> {
 pub(crate) fn add(
     io: &mut dyn Prompt,
     store: &dyn SecretStore,
-    digests: &dyn Digests,
+    host: &dyn Host,
     server: &Value,
     plugin: &str,
     path: &Path,
@@ -889,6 +948,7 @@ pub(crate) fn add(
     ));
     io.say("Anyone can publish to the MCP Registry, and mcp-rs does not check this server. A plugin runs someone else's program, and what it returns reaches the AI: add only servers you trust.");
     let mut collected = Collected::default();
+    let mut runner_env = None;
     let (image, command) = match &runs {
         Runs::Container { image } => {
             // 既にダイジェストがあれば、その形を確かめて使う（PR #845のレビュー）
@@ -902,7 +962,7 @@ pub(crate) fn add(
                 }
                 image.clone()
             } else {
-                match digests.digest(image) {
+                match host.digest(image) {
                     Ok(digest) => format!("{image}@{digest}"),
                     Err(e) => {
                         io.say(&format!(
@@ -960,11 +1020,26 @@ pub(crate) fn add(
                 collected.args.push("-y".to_string());
             }
             collected.args.push(name.clone());
-            (None, Some(*command))
+            // mcp-rsは子プロセスに本体の環境変数を渡さないので、`npx`・`uvx`は
+            // 絶対パスで動かし、動くのに要る変数（`PATH`・ホームのフォルダ等）を、
+            // 今の環境から決めて書く。`npx`の`#!/usr/bin/env node`も、この
+            // `PATH`で`node`を探す（PR #845のレビュー）
+            let program = host.find_program(command).ok_or_else(|| {
+                format!(
+                    "{command} was not found in PATH. Install {} first",
+                    if *command == "npx" { "Node.js" } else { "uv" }
+                )
+            })?;
+            runner_env = Some(runner_env_for(&program));
+            (None, Some(program.to_string_lossy().into_owned()))
         }
     };
     ask_arguments(io, &list(package, "packageArguments"), &mut collected.args)?;
     ask_environment(io, &list(package, "environmentVariables"), &mut collected)?;
+    // レジストリの値より後で入れる（レジストリからは、これらの名前を書かない）
+    if let Some(runner_env) = runner_env {
+        collected.env.extend(runner_env);
+    }
     let (network, hosts) = match image {
         Some(_) => ask_network(io)?,
         None => (String::new(), Vec::new()),
@@ -976,7 +1051,7 @@ pub(crate) fn add(
         image
             .as_deref()
             .map(|image| (image, network.as_str(), hosts.as_slice())),
-        command,
+        command.as_deref(),
         &collected,
     );
     // `plugins = [...]`のファイルでは、見せる形・手で書く形も、その配列の
@@ -1048,7 +1123,13 @@ pub(crate) fn add(
             "mcp-rs plugin keyring set {plugin} --config <path>, with this config file as <path> (one argument, quoted as your shell needs): {}",
             path.display()
         );
-        if let Ok(Some(PluginEntry::Other)) = plugin_entry(store, plugin) {
+        // 読めなかったときも、上書きしないよう止める（PR #845のレビュー）
+        let entry = plugin_entry(store, plugin).map_err(|e| {
+            format!(
+                "added the plugin, but cannot check the OS credential store before storing its environment variables ({e}), so they were not stored. Run {keyring_set}"
+            )
+        })?;
+        if let Some(PluginEntry::Other) = entry {
             return Err(format!(
                 "added the plugin, but the OS credential store now has an entry named '{}' that is not for a plugin, so its environment variables were not stored. Change keyring in its [[plugins]] to another name, and run {keyring_set}",
                 printable(plugin)
@@ -1075,14 +1156,35 @@ mod tests {
     use crate::plugin_keyring::tests_support::Script;
     use crate::security::keyring_store::{load_plugin_credentials, MemoryStore};
 
-    /// 決めたダイジェストを返す。`None`なら調べられない
+    /// 決めたダイジェストを返す。`None`なら調べられない。`npx`・`uvx`は
+    /// `/opt/runner/`にあるとする
     struct FixedDigest(Option<&'static str>);
 
-    impl Digests for FixedDigest {
+    impl Host for FixedDigest {
         fn digest(&self, _image: &str) -> Result<String, String> {
             self.0
                 .map(str::to_string)
                 .ok_or_else(|| "docker was not found".to_string())
+        }
+        fn find_program(&self, program: &str) -> Option<std::path::PathBuf> {
+            Some(runner_folder().join(program))
+        }
+    }
+
+    /// テストの`npx`・`uvx`のフォルダ（絶対パス）
+    fn runner_folder() -> std::path::PathBuf {
+        std::env::temp_dir().join("mcp-rs-test-runner")
+    }
+
+    /// `npx`・`uvx`が見つからなければ書かない
+    struct NoPrograms;
+
+    impl Host for NoPrograms {
+        fn digest(&self, _image: &str) -> Result<String, String> {
+            Err("docker was not found".to_string())
+        }
+        fn find_program(&self, _program: &str) -> Option<std::path::PathBuf> {
+            None
         }
     }
 
@@ -1337,19 +1439,51 @@ mod tests {
         let shown = io.shown.join("\n");
         assert!(shown.contains("API_KEY is required"), "{shown}");
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.contains("command = \"npx\""), "{written}");
+        // `npx`は絶対パスで、`PATH`はそのフォルダから始まる（PR #845のレビュー）
+        let config = read_plugin(&written, "files").unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(&config.command),
+            runner_folder().join("npx")
+        );
+        let path_value = config.env.get("PATH").expect("PATH");
+        assert_eq!(
+            std::env::split_paths(path_value).next(),
+            Some(runner_folder())
+        );
         assert!(
             written.contains(
                 "args = [\"-y\", \"@example/files@1.0.0\", \"/a\", \"/b\", \"--read-only\"]"
             ),
             "{written}"
         );
-        assert!(written.contains("env = { REGION = \"eu\" }"), "{written}");
+        assert_eq!(config.env.get("REGION").map(String::as_str), Some("eu"));
         assert!(!written.contains("[plugins.container]"), "{written}");
         let mut config = read_plugin(&written, "files").unwrap();
         config.resolve_paths(path.parent());
         let stored = load_plugin_credentials(&store, "files", &config.keyring_binding()).unwrap();
         assert_eq!(*stored.env["API_KEY"], "k");
+    }
+
+    /// `npx`・`uvx`が見つからなければ書かない
+    #[test]
+    fn test_runner_not_found() {
+        let server = serde_json::json!({
+            "name": "x/y",
+            "packages": [{"registryType": "pypi", "identifier": "y", "version": "1"}]
+        });
+        let (_folder, path) = write_config("");
+        let mut io = Script::new(&["y"]);
+        let err = add(
+            &mut io,
+            &MemoryStore::default(),
+            &NoPrograms,
+            &server,
+            "y",
+            &path,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("uvx was not found"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     /// 秘密の値の引数は、設定ファイルに書かない
