@@ -1159,7 +1159,7 @@ pub(crate) fn add(
             )
         })?;
     }
-    io.say("mcp-rs reads the plugins when it starts: restart mcp-rs (or the AI client that starts it) to use it. `mcp-rs check` checks the plugin without starting it.");
+    io.say("A running mcp-rs starts it within a few seconds (with [server] reload_plugins = false, restart mcp-rs or the AI client that starts it). `mcp-rs check` checks the plugin without starting it.");
     Ok(())
 }
 

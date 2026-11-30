@@ -105,6 +105,100 @@ fn tool_for_access(tool: &Tool, trusted: bool) -> std::borrow::Cow<'_, Tool> {
 /// 使われるかを登録順で決めるため、HashMapではなく順序のある一覧で持つ。
 type Handlers = Vec<(String, Arc<dyn McpHandler>)>;
 
+/// `notifications/tools/list_changed`（#849）
+const TOOLS_LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+
+/// 動いている間に入れ替えられる、ハンドラーの一覧と`mcp_rs_status`の情報
+/// （#849。設定ファイルの`[[plugins]]`が変わったら、プラグインを足す・止める）。
+/// 要求ごとに、その時の一覧を使う。`McpServer`・`RequestDispatcher`・STDIOの
+/// 処理が、同じものを共有する
+#[derive(Clone)]
+pub struct HandlerRegistry {
+    handlers: Arc<std::sync::RwLock<Arc<Handlers>>>,
+    status: Arc<std::sync::RwLock<Arc<crate::mcp::StatusInfo>>>,
+    /// ツールの一覧が変わったことの知らせ（STDIOで`list_changed`を送る）
+    tools_changed: tokio::sync::broadcast::Sender<()>,
+}
+
+impl Default for HandlerRegistry {
+    fn default() -> Self {
+        Self {
+            handlers: Arc::default(),
+            status: Arc::default(),
+            tools_changed: tokio::sync::broadcast::channel(16).0,
+        }
+    }
+}
+
+impl HandlerRegistry {
+    /// 今のハンドラーの一覧（登録順）
+    pub fn snapshot(&self) -> Arc<Handlers> {
+        self.handlers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 今の`mcp_rs_status`の情報
+    pub fn status(&self) -> Arc<crate::mcp::StatusInfo> {
+        self.status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `mcp_rs_status`の情報を置き換える
+    pub fn set_status(&self, status: crate::mcp::StatusInfo) {
+        *self.status.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(status);
+    }
+
+    /// 一覧を書き換える
+    fn update(&self, change: impl FnOnce(&mut Handlers)) {
+        let mut handlers = self.handlers.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = handlers.as_ref().clone();
+        change(&mut next);
+        *handlers = Arc::new(next);
+    }
+
+    /// ハンドラーを登録する。同じ名前が既にあれば置き換える（登録順の
+    /// 位置は保つ）
+    pub fn add(&self, name: String, handler: Arc<dyn McpHandler>) {
+        self.update(|handlers| {
+            if let Some(entry) = handlers.iter_mut().find(|(n, _)| *n == name) {
+                entry.1 = handler;
+            } else {
+                handlers.push((name, handler));
+            }
+        });
+    }
+
+    /// ハンドラーを一覧から外し、外したものを返す（止めるのは呼ぶ側）
+    pub fn remove(&self, name: &str) -> Option<Arc<dyn McpHandler>> {
+        let mut removed = None;
+        self.update(|handlers| {
+            if let Some(index) = handlers.iter().position(|(n, _)| n == name) {
+                removed = Some(handlers.remove(index).1);
+            }
+        });
+        removed
+    }
+
+    /// 登録されている名前（登録順）
+    pub fn names(&self) -> Vec<String> {
+        self.snapshot().iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// ツールの一覧が変わったことを、つながっているクライアントに知らせる
+    /// （STDIOでは`notifications/tools/list_changed`を送る）
+    pub fn notify_tools_changed(&self) {
+        let _ = self.tools_changed.send(());
+    }
+
+    pub(crate) fn subscribe_tools_changed(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.tools_changed.subscribe()
+    }
+}
+
 /// 呼び出し元の制限で拒否したもの（監査ログの書き分けに使う）
 #[derive(Clone, Copy)]
 enum Denied {
@@ -575,7 +669,9 @@ fn is_ping(line: &str) -> bool {
 /// サーバーの能力。`initialize`と`server/discover`で同じものを返す
 fn server_capabilities() -> serde_json::Value {
     serde_json::json!({
-        "tools": { "listChanged": false },
+        // ツールの一覧は、設定ファイルの`[[plugins]]`が変わると変わる（#849）。
+        // STDIOでは`notifications/tools/list_changed`で知らせる
+        "tools": { "listChanged": true },
         "resources": { "subscribe": false, "listChanged": false },
         "prompts": { "listChanged": false }
     })
@@ -695,9 +791,10 @@ fn discover_result() -> serde_json::Value {
 /// mcp-rsを入れ替えるまで変わらない
 const DISCOVER_TTL_MS: u64 = 3_600_000;
 
-/// ツール・リソースの一覧を、クライアントが使い回してよい時間。一覧は、
-/// 起動中は変わらない（`listChanged`は`false`）
-const LIST_TTL_MS: u64 = 300_000;
+/// ツール・リソースの一覧を、クライアントが使い回してよい時間。ツールの
+/// 一覧は、設定ファイルの`[[plugins]]`が変わると変わる（#849）。知らせを
+/// 送れないHTTPモードのクライアントも、1分のうちに読み直すように
+const LIST_TTL_MS: u64 = 60_000;
 
 /// 2026-07-28のリクエストへの結果に、その版の項目を付ける（#570）。
 ///
@@ -734,11 +831,11 @@ fn modern_result(method: &str, version: &str, mut result: serde_json::Value) -> 
 }
 
 pub struct McpServer {
-    handlers: Handlers,
+    /// ハンドラーと`mcp_rs_status`に出す情報（#434）。動いている間に
+    /// 入れ替えられる（#849）
+    registry: HandlerRegistry,
     /// 呼び出しを拒否したツールを記録する（#52）
     audit_logger: Option<Arc<crate::security::AuditLogger>>,
-    /// `mcp_rs_status`に出す情報（#434）
-    status: Arc<crate::mcp::StatusInfo>,
 }
 
 /// クライアントとの接続1つ分の状態。`initialize`で決まったプロトコルの版を
@@ -746,12 +843,15 @@ pub struct McpServer {
 #[derive(Debug)]
 pub struct Session {
     protocol_version: std::sync::Mutex<&'static str>,
+    /// `initialize`に答えたか。答える前は、知らせ（`list_changed`等）を送らない
+    initialized: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Self {
             protocol_version: std::sync::Mutex::new(DEFAULT_PROTOCOL_VERSION),
+            initialized: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -770,6 +870,12 @@ impl Session {
             .protocol_version
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = version;
+        self.initialized
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn initialized(&self) -> bool {
+        self.initialized.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -781,10 +887,9 @@ impl Session {
 /// プロトコルの版は複製元も含めて1つを共有する（最後の`initialize`で決まる）。
 #[derive(Clone)]
 pub struct RequestDispatcher {
-    handlers: Arc<Handlers>,
+    registry: HandlerRegistry,
     session: Arc<Session>,
     audit_logger: Option<Arc<crate::security::AuditLogger>>,
-    status: Arc<crate::mcp::StatusInfo>,
 }
 
 impl RequestDispatcher {
@@ -835,13 +940,16 @@ impl RequestDispatcher {
         protocol_version: Option<&'static str>,
         session: &Session,
     ) -> Result<Option<JsonRpcResponse>, McpError> {
+        // 要求ごとに、その時のハンドラーの一覧を使う（#849）
+        let handlers = self.registry.snapshot();
+        let status = self.registry.status();
         McpServer::process_request_as(
             message,
-            &self.handlers,
+            &handlers,
             session,
             caller,
             self.audit_logger.as_deref(),
-            &self.status,
+            &status,
             protocol_version,
         )
         .await
@@ -906,9 +1014,8 @@ impl Default for McpServer {
 impl McpServer {
     pub fn new() -> Self {
         Self {
-            handlers: Vec::new(),
+            registry: HandlerRegistry::default(),
             audit_logger: None,
-            status: Arc::new(crate::mcp::StatusInfo::default()),
         }
     }
 
@@ -921,7 +1028,13 @@ impl McpServer {
     /// `mcp_rs_status`（#434）に出す情報（動作モード・設定ファイル・起動
     /// できなかったプラグイン等）。`dispatcher`より前に設定する。
     pub fn set_status_info(&mut self, status: crate::mcp::StatusInfo) {
-        self.status = Arc::new(status);
+        self.registry.set_status(status);
+    }
+
+    /// ハンドラーの一覧。動いている間にプラグインを足す・止めるのに使う
+    /// （#849）。`dispatcher`の後に変えても、次の要求から使われる
+    pub fn registry(&self) -> HandlerRegistry {
+        self.registry.clone()
     }
 
     /// `set_audit_logger`で設定した監査ログ
@@ -929,14 +1042,14 @@ impl McpServer {
         self.audit_logger.clone()
     }
 
-    /// 登録済みのハンドラーで処理する`RequestDispatcher`を作る。以後に
-    /// `add_handler`したハンドラーは含まれない。
+    /// 登録済みのハンドラーで処理する`RequestDispatcher`を作る。ハンドラーの
+    /// 一覧は共有するので、以後に足した・外したハンドラーも、次の要求から
+    /// 使われる（#849）
     pub fn dispatcher(&self) -> RequestDispatcher {
         RequestDispatcher {
-            handlers: Arc::new(self.handlers.clone()),
+            registry: self.registry.clone(),
             session: Arc::new(Session::default()),
             audit_logger: self.audit_logger.clone(),
-            status: self.status.clone(),
         }
     }
 
@@ -944,7 +1057,7 @@ impl McpServer {
     /// `dispatcher`で作った`RequestDispatcher`も同じハンドラーを共有するので、
     /// HTTPモードでも、プラグインの子プロセス・コンテナがここで止まる
     pub async fn shutdown(&self) {
-        for (_, handler) in &self.handlers {
+        for (_, handler) in self.registry.snapshot().iter() {
             handler.shutdown().await;
         }
     }
@@ -952,11 +1065,7 @@ impl McpServer {
     /// ハンドラーを登録する。同じ名前が既にあれば置き換える（登録順の
     /// 位置は保つ）。
     pub fn add_handler(&mut self, name: String, handler: Arc<dyn McpHandler>) {
-        if let Some(entry) = self.handlers.iter_mut().find(|(n, _)| *n == name) {
-            entry.1 = handler;
-        } else {
-            self.handlers.push((name, handler));
-        }
+        self.registry.add(name, handler);
     }
 
     /// 1行分のJSON-RPCメッセージを処理する。通知（`id`なし）の場合は
@@ -1769,7 +1878,7 @@ impl McpServer {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
-        let handlers = Arc::new(self.handlers.clone());
+        let registry = self.registry.clone();
         let session = Arc::new(Session::default());
         let queue: Arc<std::sync::Mutex<StdioQueue>> = Arc::default();
         let queued = Arc::new(tokio::sync::Notify::new());
@@ -1778,22 +1887,47 @@ impl McpServer {
         // 渡すだけなので、書く途中で止められて行が壊れることもない
         let (responses, mut pending) =
             tokio::sync::mpsc::channel::<String>(STDIO_MAX_PENDING_RESPONSES);
-        let mut writer = AbortOnDrop(tokio::spawn(async move {
-            let mut output = output;
-            while let Some(line) = pending.recv().await {
-                output.write_all(line.as_bytes()).await?;
-                output.write_all(b"\n").await?;
-                output.flush().await?;
+        // ツールの一覧が変わったら、`initialize`に答えた後なら、書き手が
+        // `list_changed`を送る（#849）。応答と同じ書き手が書くので、行が混ざらない
+        let mut tools_changed = self.registry.subscribe_tools_changed();
+        let mut writer = AbortOnDrop(tokio::spawn({
+            let session = session.clone();
+            async move {
+                let mut output = output;
+                let mut changes_open = true;
+                loop {
+                    let line = tokio::select! {
+                        line = pending.recv() => match line {
+                            Some(line) => line,
+                            None => break,
+                        },
+                        changed = tools_changed.recv(), if changes_open => {
+                            match changed {
+                                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    changes_open = false;
+                                    continue;
+                                }
+                            }
+                            if !session.initialized() {
+                                continue;
+                            }
+                            TOOLS_LIST_CHANGED.to_string()
+                        }
+                    };
+                    output.write_all(line.as_bytes()).await?;
+                    output.write_all(b"\n").await?;
+                    output.flush().await?;
+                }
+                Ok::<(), std::io::Error>(())
             }
-            Ok::<(), std::io::Error>(())
         }));
 
         // 要求・通知を順に実行するタスク
         let mut worker = AbortOnDrop({
-            let handlers = handlers.clone();
+            let registry = registry.clone();
             let session = session.clone();
             let audit_logger = self.audit_logger.clone();
-            let status = self.status.clone();
             let responses = responses.clone();
             let queue = queue.clone();
             let queued = queued.clone();
@@ -1812,6 +1946,9 @@ impl McpServer {
                         queued.notified().await;
                         continue;
                     };
+                    // 要求ごとに、その時のハンドラーの一覧を使う（#849）
+                    let handlers = registry.snapshot();
+                    let status = registry.status();
                     let response = CALL_ABORT_STATE
                         .scope(
                             abort_state,
@@ -1895,10 +2032,10 @@ impl McpServer {
             let immediate = if is_ping(&line) {
                 Self::respond_to_line(
                     &line,
-                    &handlers,
+                    &registry.snapshot(),
                     &session,
                     self.audit_logger.as_deref(),
-                    &self.status,
+                    &registry.status(),
                 )
                 .await
             } else if lock(&queue).try_push(&line) {
@@ -1916,10 +2053,10 @@ impl McpServer {
                     OverCapacity::Process => {
                         Self::respond_to_line(
                             &line,
-                            &handlers,
+                            &registry.snapshot(),
                             &session,
                             self.audit_logger.as_deref(),
-                            &self.status,
+                            &registry.status(),
                         )
                         .await
                     }
@@ -3486,7 +3623,7 @@ mod tests {
                 resources: vec![],
             }),
         );
-        let names: Vec<&str> = server.handlers.iter().map(|(n, _)| n.as_str()).collect();
+        let names = server.registry().names();
         assert_eq!(names, vec!["a", "b"]);
     }
 
@@ -3734,6 +3871,90 @@ mod tests {
         ) -> Result<serde_json::Value, McpError> {
             Err(McpError::InvalidRequest("no resources".to_string()))
         }
+    }
+
+    /// ツールの一覧が変わったら、STDIOで`notifications/tools/list_changed`を
+    /// 送る。`initialize`に答える前は送らない。ハンドラーを足すと、次の
+    /// `tools/list`から出る（#849）
+    #[tokio::test]
+    async fn test_stdio_sends_tools_list_changed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let server = McpServer::new();
+        let registry = server.registry();
+        let (client, server_side) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let serve = tokio::spawn(async move {
+            server
+                .serve_lines(BufReader::new(server_read), server_write)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        let mut lines = BufReader::new(client_read).lines();
+        async fn next<R: tokio::io::AsyncBufRead + Unpin>(
+            lines: &mut tokio::io::Lines<R>,
+        ) -> serde_json::Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("no line")
+                .unwrap()
+                .expect("the output ended");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        // `initialize`の前の知らせは送らない（次に読む行は`ping`の答え）
+        registry.notify_tools_changed();
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(next(&mut lines).await["id"], 1);
+
+        let initialize = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            }
+        });
+        client_write
+            .write_all(format!("{initialize}\n").as_bytes())
+            .await
+            .unwrap();
+        let answer = next(&mut lines).await;
+        assert_eq!(
+            answer["result"]["capabilities"]["tools"]["listChanged"],
+            true
+        );
+
+        registry.add("s".to_string(), Arc::new(StructuredHandler));
+        registry.notify_tools_changed();
+        let notification = next(&mut lines).await;
+        assert_eq!(notification["method"], "notifications/tools/list_changed");
+        assert!(notification.get("id").is_none());
+
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
+            .await
+            .unwrap();
+        let tools = next(&mut lines).await;
+        assert!(
+            tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "structured"),
+            "{tools}"
+        );
+        client_write.shutdown().await.unwrap();
+        drop(client_write);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serve)
+            .await
+            .expect("serve_lines did not end")
+            .unwrap()
+            .unwrap();
     }
 
     /// STDIOでは、ツールの処理中も次の行を読む（#759）。`ping`に答え、

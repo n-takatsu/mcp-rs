@@ -1114,6 +1114,10 @@ pub struct ServerConfig {
     /// `mcp-rs check`と、STDIOモードの`mcp_rs_status`が使う。省略時は`true`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_updates: Option<bool>,
+    /// 動いている間に、設定ファイルの`[[plugins]]`の変更を反映するか（#849）。
+    /// 省略時は`true`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_plugins: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1782,6 +1786,7 @@ impl Default for McpConfig {
         Self {
             server: ServerConfig {
                 check_updates: None,
+                reload_plugins: None,
                 bind_addr: Some("127.0.0.1:8080".to_string()),
                 stdio: Some(false),
                 log_level: Some("info".to_string()),
@@ -2629,6 +2634,7 @@ impl McpConfig {
         let sample_config = McpConfig {
             server: ServerConfig {
                 check_updates: None,
+                reload_plugins: None,
                 bind_addr: Some("127.0.0.1:8080".to_string()),
                 stdio: Some(false),
                 log_level: Some("info".to_string()),

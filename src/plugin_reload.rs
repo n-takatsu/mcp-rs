@@ -1,0 +1,416 @@
+//! 動いている間に、設定ファイルの`[[plugins]]`の変更を反映する（#849）
+//!
+//! 設定ファイルを数秒ごとに読み、`[[plugins]]`が変わっていれば、変わった
+//! プラグインだけを止める・起動する（設定が変わったものは、止めてから
+//! 起動し直す）。`mcp-rs plugin add`・`enable`・`disable`・`remove`・`ui`で
+//! 書いた変更も、手で書いた変更も、mcp-rsを再起動せずに使える。
+//!
+//! - 読めない・TOMLの誤りのある設定ファイルなら、今のプラグインのまま続け、
+//!   ログに書く
+//! - 起動できなかったプラグインは、起動のときと同じく`mcp_rs_status`に出す
+//! - ツールの一覧が変わったら、STDIOでは`notifications/tools/list_changed`で
+//!   クライアントに知らせる（`HandlerRegistry::notify_tools_changed`）
+//! - `[[plugins]]`のほかの変更（WordPress・データベース等）は、今までどおり
+//!   再起動で使われる
+//! - `keyring`の項目の値だけを入れ直した（設定ファイルが変わらない）ときは、
+//!   反映しない（再起動するか、設定ファイルを書き換える）
+//!
+//! `[server] reload_plugins = false`で止められる。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tracing::{info, warn};
+
+use crate::config::{McpConfig, PluginConfig};
+use crate::mcp::{HandlerRegistry, McpHandler};
+use crate::plugin_proxy::PluginHandler;
+use crate::security::AuditLogger;
+
+/// 設定ファイルを確かめる間隔
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// ハンドラーの一覧での、プラグインの名前
+fn handler_name(plugin: &str) -> String {
+    format!("plugin:{plugin}")
+}
+
+/// 起動するプラグイン（`enabled = false`でなく、同じ名前の2つ目以降でない
+/// もの）。起動のとき（`start_plugins_until`）と同じ選び方
+fn wanted(configs: &[PluginConfig]) -> Vec<PluginConfig> {
+    let mut seen = std::collections::HashSet::new();
+    configs
+        .iter()
+        .filter(|config| config.enabled.unwrap_or(true))
+        .filter(|config| seen.insert(config.name.clone()))
+        .cloned()
+        .collect()
+}
+
+/// 設定を比べる形（設定が同じなら同じ）
+fn fingerprint(config: &PluginConfig) -> serde_json::Value {
+    serde_json::to_value(config).unwrap_or(serde_json::Value::Null)
+}
+
+/// 止めるプラグインと、起動するプラグイン
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) stop: Vec<String>,
+    pub(crate) start: Vec<PluginConfig>,
+}
+
+impl Changes {
+    fn is_empty(&self) -> bool {
+        self.stop.is_empty() && self.start.is_empty()
+    }
+}
+
+/// `before`から`after`にするのに、止める・起動するプラグイン。設定の
+/// 変わったプラグインは、止めてから起動し直す
+pub(crate) fn changes(before: &[PluginConfig], after: &[PluginConfig]) -> Changes {
+    let before = wanted(before);
+    let after = wanted(after);
+    let old: HashMap<&str, serde_json::Value> = before
+        .iter()
+        .map(|config| (config.name.as_str(), fingerprint(config)))
+        .collect();
+    let new: HashMap<&str, serde_json::Value> = after
+        .iter()
+        .map(|config| (config.name.as_str(), fingerprint(config)))
+        .collect();
+    let stop = before
+        .iter()
+        .filter(|config| new.get(config.name.as_str()) != old.get(config.name.as_str()))
+        .map(|config| config.name.clone())
+        .collect();
+    let start = after
+        .iter()
+        .filter(|config| old.get(config.name.as_str()) != new.get(config.name.as_str()))
+        .cloned()
+        .collect();
+    Changes { stop, start }
+}
+
+/// `@read_only`の制限を書いたのに、`trust_annotations`の無いプラグインが
+/// 「読み取りだけ」の印のツールを持つとき、ログに書く（PR #604のレビュー）。
+/// v0.27.0から、そのツールは`@read_only`に含めないので、気づかずに
+/// ツールが見えなくならないように
+pub async fn warn_untrusted_read_only_plugins(plugins: &[(String, Arc<PluginHandler>)]) {
+    for (name, handler) in plugins {
+        if handler.trusts_read_only_hints() {
+            continue;
+        }
+        let marked = handler
+            .list_tools()
+            .await
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter(|tool| {
+                        tool.annotations
+                            .as_ref()
+                            .and_then(|a| a.read_only_hint)
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if marked > 0 {
+            warn!(
+                "Plugin '{}' marks {} tool(s) as read-only, but API keys and OAuth scopes limited to {} do not get them, because trust_annotations is not set for this plugin (v0.27.0 and later). After checking its tools, set trust_annotations = true in its [[plugins]] section, or allow them by name",
+                name,
+                marked,
+                crate::mcp::READ_ONLY_PRESET
+            );
+        }
+    }
+}
+
+/// 設定ファイルの`[[plugins]]`の変更を反映するもの
+pub struct PluginReloader {
+    registry: HandlerRegistry,
+    path: PathBuf,
+    audit_logger: Arc<AuditLogger>,
+    /// 今反映している`[[plugins]]`
+    applied: Vec<PluginConfig>,
+    /// 起動できなかったプラグイン（名前、理由）
+    plugin_failures: Vec<(String, String)>,
+    /// プラグイン以外の`mcp_rs_status`の知らせ（データベース等）
+    other_failures: Vec<(String, String)>,
+    /// `@read_only`の制限を使うHTTPモードか（起動したプラグインを確かめる）
+    warn_read_only: bool,
+    /// 前に読んだ設定ファイルの中身
+    last_content: Option<String>,
+}
+
+impl PluginReloader {
+    /// 起動のときに反映した`plugins`から始める。`plugin_failures`は、起動
+    /// できなかったプラグイン、`other_failures`はそのほかの`mcp_rs_status`の
+    /// 知らせ
+    pub fn new(
+        registry: HandlerRegistry,
+        path: PathBuf,
+        audit_logger: Arc<AuditLogger>,
+        plugins: &[PluginConfig],
+        plugin_failures: Vec<(String, String)>,
+        other_failures: Vec<(String, String)>,
+        warn_read_only: bool,
+    ) -> Self {
+        Self {
+            registry,
+            path,
+            audit_logger,
+            applied: plugins.to_vec(),
+            plugin_failures,
+            other_failures,
+            warn_read_only,
+            last_content: None,
+        }
+    }
+
+    /// 別のタスクで動かし始める。止めるのは`ReloadTask::stop`
+    pub fn spawn(self) -> ReloadTask {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(self.run(async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+        }));
+        ReloadTask { stop, task }
+    }
+
+    /// `stop`が終わるまで、設定ファイルを確かめ続ける
+    pub async fn run(mut self, stop: impl std::future::Future<Output = ()>) {
+        let mut stop = std::pin::pin!(stop);
+        let mut interval = tokio::time::interval(POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = &mut stop => return,
+                _ = interval.tick() => {}
+            }
+            self.check(&mut stop).await;
+        }
+    }
+
+    /// 設定ファイルを1回確かめ、変わっていれば反映する
+    pub(crate) async fn check(&mut self, stop: impl std::future::Future<Output = ()>) {
+        // 置き換えの途中等で読めなければ、次に確かめる
+        let Ok(content) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        if self.last_content.as_deref() == Some(content.as_str()) {
+            return;
+        }
+        let first = self.last_content.is_none();
+        self.last_content = Some(content);
+        let path = self.path.to_string_lossy().into_owned();
+        let config = match McpConfig::read_file(&path) {
+            Ok(config) => config,
+            Err(e) => {
+                warn!(
+                    "The config file changed, but it cannot be read, so the plugins are kept as they are: {}",
+                    e
+                );
+                return;
+            }
+        };
+        let changes = changes(&self.applied, &config.plugins);
+        if changes.is_empty() {
+            if !first {
+                info!(
+                    "The config file changed. [[plugins]] did not change; other changes take effect when mcp-rs restarts"
+                );
+            }
+            self.applied = config.plugins;
+            return;
+        }
+        self.apply(changes, stop).await;
+        self.applied = config.plugins;
+    }
+
+    /// 止める・起動する
+    async fn apply(&mut self, changes: Changes, stop: impl std::future::Future<Output = ()>) {
+        for name in &changes.stop {
+            self.plugin_failures.retain(|(failed, _)| failed != name);
+            if let Some(handler) = self.registry.remove(&handler_name(name)) {
+                handler.shutdown().await;
+                info!("Plugin '{}' was stopped: its [[plugins]] changed", name);
+            }
+        }
+        let (started, failures) = crate::plugin_proxy::start_plugins_until(
+            &changes.start,
+            self.audit_logger.clone(),
+            stop,
+        )
+        .await;
+        if self.warn_read_only {
+            warn_untrusted_read_only_plugins(&started).await;
+        }
+        for (name, handler) in started {
+            self.registry.add(handler_name(&name), handler);
+        }
+        for failure in failures {
+            self.plugin_failures
+                .retain(|(failed, _)| *failed != failure.0);
+            self.plugin_failures.push(failure);
+        }
+        let mut status = self.registry.status().as_ref().clone();
+        status.plugin_failures = self
+            .other_failures
+            .iter()
+            .chain(&self.plugin_failures)
+            .cloned()
+            .collect();
+        self.registry.set_status(status);
+        self.registry.notify_tools_changed();
+    }
+}
+
+/// 動いている`PluginReloader`
+pub struct ReloadTask {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ReloadTask {
+    /// 止めて、止まるのを待つ。起動の途中のプラグインは、起動をやめて後片付け
+    /// する。mcp-rsが終わるときに、プラグインを止める前に呼ぶ（止めた後に
+    /// 起動しないように）
+    pub async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plugin(name: &str, command: &str) -> PluginConfig {
+        toml::from_str(&format!("name = \"{name}\"\ncommand = \"{command}\"\n")).unwrap()
+    }
+
+    /// 起動する名前と、その`command`
+    fn started(changes: &Changes) -> Vec<(String, String)> {
+        changes
+            .start
+            .iter()
+            .map(|config| (config.name.clone(), config.command.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn test_changes() {
+        let a = plugin("a", "x");
+        let b = plugin("b", "y");
+        let pair = |name: &str, command: &str| (name.to_string(), command.to_string());
+        // 変わらなければ何もしない
+        assert!(changes(&[a.clone(), b.clone()], &[a.clone(), b.clone()]).is_empty());
+        // 足す・消す
+        let added = changes(std::slice::from_ref(&a), &[a.clone(), b.clone()]);
+        assert!(added.stop.is_empty());
+        assert_eq!(started(&added), vec![pair("b", "y")]);
+        let removed = changes(&[a.clone(), b.clone()], std::slice::from_ref(&a));
+        assert_eq!(removed.stop, vec!["b".to_string()]);
+        assert!(removed.start.is_empty());
+        // 設定が変われば、止めて起動し直す
+        let restarted = changes(std::slice::from_ref(&a), &[plugin("a", "z")]);
+        assert_eq!(restarted.stop, vec!["a".to_string()]);
+        assert_eq!(started(&restarted), vec![pair("a", "z")]);
+        // 無効にした・同じ名前の2つ目は、起動しないものとして扱う
+        let mut disabled = a.clone();
+        disabled.enabled = Some(false);
+        let off = changes(std::slice::from_ref(&a), &[disabled.clone()]);
+        assert_eq!(off.stop, vec!["a".to_string()]);
+        assert!(off.start.is_empty());
+        let on = changes(&[disabled], std::slice::from_ref(&a));
+        assert_eq!(started(&on), vec![pair("a", "x")]);
+        assert!(changes(std::slice::from_ref(&a), &[a.clone(), plugin("a", "other")]).is_empty());
+    }
+
+    fn reloader(folder: &std::path::Path, content: &str) -> (PluginReloader, HandlerRegistry) {
+        let path = folder.join("config.toml");
+        std::fs::write(&path, content).unwrap();
+        let registry = HandlerRegistry::default();
+        let plugins = McpConfig::read_file(path.to_str().unwrap())
+            .unwrap()
+            .plugins;
+        let audit = Arc::new(AuditLogger::with_defaults());
+        let reloader = PluginReloader::new(
+            registry.clone(),
+            path,
+            audit,
+            &plugins,
+            Vec::new(),
+            vec![("database".to_string(), "not configured".to_string())],
+            false,
+        );
+        (reloader, registry)
+    }
+
+    /// 起動できないプラグインを足すと、`mcp_rs_status`に出し、消すと消える。
+    /// 読めない設定ファイルでは何もしない
+    /// プラグインの無い設定ファイル
+    const NO_PLUGINS: &str = "[server]\n\n[transport]\ntype = \"stdio\"\n\n[handlers]\n";
+
+    #[tokio::test]
+    async fn test_reload_from_the_config_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut reloader, registry) = reloader(folder.path(), NO_PLUGINS);
+        let mut changed = registry.subscribe_tools_changed();
+        // 起動のときと同じなら、何もしない
+        reloader.check(std::future::pending()).await;
+        assert!(changed.try_recv().is_err());
+
+        let path = folder.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!("{NO_PLUGINS}\n[[plugins]]\nname = \"missing\"\ncommand = \"mcp-rs-no-such-command-849\"\n"),
+        )
+        .unwrap();
+        reloader.check(std::future::pending()).await;
+        assert!(changed.try_recv().is_ok());
+        let status = registry.status();
+        assert!(status
+            .plugin_failures
+            .iter()
+            .any(|(name, _)| name == "missing"));
+        assert!(status
+            .plugin_failures
+            .iter()
+            .any(|(name, _)| name == "database"));
+        assert!(registry.names().is_empty());
+
+        // TOMLの誤りでは、今のまま
+        std::fs::write(&path, "[[plugins]\n").unwrap();
+        reloader.check(std::future::pending()).await;
+        assert!(changed.try_recv().is_err());
+        assert!(registry
+            .status()
+            .plugin_failures
+            .iter()
+            .any(|(name, _)| name == "missing"));
+
+        // 消すと、知らせも消える
+        std::fs::write(&path, NO_PLUGINS).unwrap();
+        reloader.check(std::future::pending()).await;
+        assert!(changed.try_recv().is_ok());
+        assert!(!registry
+            .status()
+            .plugin_failures
+            .iter()
+            .any(|(name, _)| name == "missing"));
+    }
+
+    /// 止めると、確かめるのをやめる
+    #[tokio::test]
+    async fn test_reload_task_stops() {
+        let folder = tempfile::tempdir().unwrap();
+        let (reloader, _registry) = reloader(folder.path(), NO_PLUGINS);
+        let task = reloader.spawn();
+        tokio::time::timeout(Duration::from_secs(5), task.stop())
+            .await
+            .expect("the reload task did not stop");
+    }
+}
