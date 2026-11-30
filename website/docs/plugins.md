@@ -40,8 +40,38 @@ env = { EXAMPLE_API_KEY = "${EXAMPLE_API_KEY}" }
 ```
 
 - `name`: 1 to 64 characters: lowercase letters, digits, `_` and `-` (not `__`, and not starting or ending with `_`, v0.24.0 and later). Each name must be unique
-- `command`: The executable to start. For a script, give the interpreter as `command` and the script in `args` (for example, `command = "node"`, `args = ["server.js"]`). A name without a folder (such as `node`) is looked up in `PATH`. A relative path with a folder (such as `./server` or `bin/server.exe`) is relative to the folder of the config file (v0.29.0 and later; up to v0.28.0, to the folder mcp-rs was started in, which in Claude Code is the folder you opened). `working_dir` works the same way. In a container or on Kubernetes, both are paths inside the container and are not changed
+- `command`: The executable to start. For a script, give the interpreter as `command` and the script in `args` (for example, `command = "node"`, `args = ["server.js"]`). A name without a folder (such as `node`) is looked up in `PATH`. A relative path with a folder (such as `./server` or `bin/server.exe`) is relative to the folder of the config file (v0.29.0 and later; up to v0.28.0, to the folder mcp-rs was started in, which in Claude Code is the folder you opened). `working_dir` works the same way. In a container or on Kubernetes, both are paths inside the container and are not changed; `docker_command` and `kubectl_command`, which run on your computer, are relative to the folder of the config file in the same way (v0.32.0 and later)
 - `env`: The only environment variables the plugin receives. `${VAR}` is replaced with mcp-rs's own environment variable. If `VAR` is not set, that entry is not passed at all
+
+- `keyring`: The name of an entry in the OS credential store that holds more environment variables for the plugin, such as API keys (v0.32.0 and later). See [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)
+
+## Keeping API keys in the OS credential store
+
+From v0.32.0, a plugin's API keys and tokens can be kept in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux) instead of the config file or environment variables. This also works when the MCP client (such as Claude Desktop) does not pass your environment variables to mcp-rs.
+
+```sh
+mcp-rs plugin keyring set example   # asks for the names and values of the variables (values are not shown)
+mcp-rs plugin keyring show example  # what the entry is for and the variable names (not the values)
+mcp-rs plugin keyring delete example
+```
+
+`set` takes the plugin name. It stores the variables in the entry named by `keyring` in the plugin's `[[plugins]]`; without `keyring`, the entry is named after the plugin, and `set` offers to add `keyring = "example"` (keeping a backup copy and the comments). Running `set` again keeps the stored variables and adds or replaces the ones you enter. `show` and `delete` take the entry name. `--config <path>` works as for the other `mcp-rs plugin` commands.
+
+```toml
+[[plugins]]
+name = "example"
+keyring = "example"
+env = { EXAMPLE_REGION = "eu" }   # variables in env and in the entry are both passed
+```
+
+- The entry is tied to the plugin's settings as they were when you ran `set`: everything in its `[[plugins]]` that decides what runs, where, and with what (`command`, `args`, `env`, `working_dir`, and all of `[plugins.container]` or `[plugins.kubernetes]`, such as `mounts`, `network`, `docker_command`, `context` and `namespace`), compared exactly as written. mcp-rs passes the variables only to a plugin whose settings still match, so a config file someone else wrote cannot hand them to another program
+- Not tied: `name`, `enabled`, `keyring`, `call_timeout_seconds`, `max_response_bytes`, `rate_limit`, `trust_annotations`, the resource limits (`memory`, `cpus`, `cpu`, `pids_limit`), `start_timeout_seconds`, `image_pull_policy`, and the image's tag and digest (so updating the image needs nothing). After changing anything else, run `set` again
+- Without `working_dir`, a child-process plugin with `keyring` runs in the folder of the config file (not the folder mcp-rs was started in, so a relative path in the arguments always means the same file). A plugin on Kubernetes with `keyring` must set both `context` and `namespace`
+- `show` and the error messages show the image or the command and the number of arguments, not the arguments or the values of `env`
+- A variable may be either in `env` or in the entry, not in both: if both have it, the plugin does not start (on Windows, names that differ only in case are the same variable). In a container or on Kubernetes, the names in the entry follow the same rules as `env` there: in a container, not `PATH` or `DOCKER_*`; on Kubernetes, only letters, digits, `-`, `.` and `_`, and not the proxy variables with `network = "allowlist"`. `set` refuses such a name before asking for its value
+- If the entry cannot be read, the plugin does not start, and the message says why. `mcp-rs check` checks the entry, also with `--offline`
+- `mcp-rs uninstall` offers to delete the entries named by `keyring` in `[[plugins]]` too. An entry that no `keyring` names (for example when you did not let `set` add `keyring`, or writing the config file failed) is not found this way: delete it with `mcp-rs plugin keyring delete <entry>`
+- The entry does not check which Docker daemon or Kubernetes cluster the variables go to. `docker` and `kubectl` choose it from the environment mcp-rs runs in (such as `DOCKER_HOST`, `DOCKER_CONTEXT` and `KUBECONFIG`), so keep that environment under your own control
 
 ## Managing plugins from the command line
 
@@ -53,6 +83,7 @@ mcp-rs plugin disable example      # enabled = false
 mcp-rs plugin enable example       # enabled = true
 mcp-rs plugin remove example       # removes the [[plugins]] entry, with [plugins.container] and the other tables under it
 mcp-rs plugin search filesystem    # --limit <n> (default 10), --registry <url>
+mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential store
 ```
 
 - `list`, `enable`, `disable` and `remove` use the config file given with `--config <path>`; without it, the file in `MCP_RS_CONFIG`, or `~/.config/mcp-rs/config.toml`. Use the file your MCP client uses (see [Before you add a plugin](#before-you-add-a-plugin))
@@ -293,7 +324,7 @@ mcp-rs asks plugins for MCP protocol version 2025-11-25, and also works with plu
 ## What mcp-rs enforces
 
 - **Isolation (container and Kubernetes only)**: See [Running a plugin in a container](#running-a-plugin-in-a-container) and [Running a plugin on Kubernetes](#running-a-plugin-on-kubernetes)
-- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs. Only the variables in `env` are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
+- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs. Only the variables in `env` and in its `keyring` entry are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
 - **Rate limiting**: Tool calls to each plugin are rate limited, with the same defaults as WordPress
 - **Read-only marks**: A plugin marks its own tools as read-only (`readOnlyHint`). In HTTP mode, an API key or token limited to `@read_only` does not get the plugin's tools, because mcp-rs cannot check the marks (v0.27.0 and later). Set `trust_annotations = true` after checking the plugin's tools, or allow them by name. MCP clients still see the marks as the plugin sent them
 - **Audit log**: Every plugin tool call is recorded, whether it succeeds or fails, in the same audit log file as WordPress tool calls (see [Audit Log](../security/#audit-log))

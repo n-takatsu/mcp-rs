@@ -917,6 +917,7 @@ mod tests {
             command: String::new(),
             args: Vec::new(),
             env: HashMap::new(),
+            keyring: None,
             working_dir: None,
             container: None,
             kubernetes: Some(kubernetes),

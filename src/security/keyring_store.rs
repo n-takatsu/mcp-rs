@@ -480,6 +480,8 @@ pub enum EntryKind {
     WordPress,
     /// mcp-rs database credentials
     Database,
+    /// The environment variables of a plugin (#616)
+    Plugin,
     /// Not mcp-rs credentials (another program's secret, or an unknown kind)
     Other,
 }
@@ -497,6 +499,7 @@ pub fn entry_kind(store: &dyn SecretStore, name: &str) -> Result<Option<EntryKin
     Ok(Some(match serde_json::from_str::<Kind>(&secret) {
         Ok(stored) if stored.kind == STORED_KIND => EntryKind::WordPress,
         Ok(stored) if stored.kind == STORED_DATABASE_KIND => EntryKind::Database,
+        Ok(stored) if stored.kind == STORED_PLUGIN_KIND => EntryKind::Plugin,
         _ => EntryKind::Other,
     }))
 }
@@ -532,6 +535,220 @@ pub fn store_database_credentials(
     )?;
     if *read_back.password != *credentials.password {
         return Err("the stored credentials did not read back unchanged".to_string());
+    }
+    Ok(())
+}
+
+/// The environment variables of one plugin, as kept in one keyring entry
+/// (#616).
+///
+/// Like the site URL of WordPress credentials (#541), the entry records
+/// what it is for: `runs`, the plugin's image (without tag and digest) or
+/// its command and arguments (`PluginConfig::keyring_binding`). mcp-rs
+/// passes the values only to a plugin that runs the same, so a config file
+/// someone else wrote cannot hand them to another program.
+pub struct PluginKeyringCredentials {
+    pub runs: String,
+    pub env: std::collections::BTreeMap<String, Zeroizing<String>>,
+}
+
+impl fmt::Debug for PluginKeyringCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginKeyringCredentials")
+            .field("runs", &self.runs)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPluginCredentials {
+    kind: String,
+    runs: String,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+impl zeroize::Zeroize for StoredPluginCredentials {
+    fn zeroize(&mut self) {
+        self.runs.zeroize();
+        for value in self.env.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+
+const STORED_PLUGIN_KIND: &str = "plugin";
+
+/// The plugin entry named `name` as stored, or why it is not one. `None`
+/// if there is no entry with this name.
+fn read_plugin_entry(
+    store: &dyn SecretStore,
+    name: &str,
+) -> Result<Option<Zeroizing<StoredPluginCredentials>>, String> {
+    let Some(secret) = store.get(name).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<StoredPluginCredentials>(&secret) {
+        Ok(stored) if stored.kind == STORED_PLUGIN_KIND => Ok(Some(Zeroizing::new(stored))),
+        Ok(stored) => {
+            drop(Zeroizing::new(stored));
+            Err(not_plugin(name))
+        }
+        Err(_) => Err(not_plugin(name)),
+    }
+}
+
+fn not_plugin(name: &str) -> String {
+    format!(
+        "the keyring entry '{name}' does not hold the environment variables of an mcp-rs plugin"
+    )
+}
+
+/// What a plugin binding (`PluginConfig::keyring_binding`) says, for people
+/// to read: the image or the command, the number of arguments and where it
+/// runs. The arguments and the values of `env` are not shown: they may hold
+/// a token (PR #843 review). The binding itself is compared in full.
+pub fn describe_plugin_binding(runs: &str) -> String {
+    let unreadable = || "(something mcp-rs cannot read)".to_string();
+    let Some(json) = runs.strip_prefix("plugin ") else {
+        return unreadable();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return unreadable();
+    };
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let arguments = value
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let command = match text(&value, "command").filter(|c| !c.is_empty()) {
+        Some(command) => format!("the command {command}"),
+        None => "the image's command".to_string(),
+    };
+    let what = format!(
+        "{command} with {arguments} argument{}",
+        if arguments == 1 { "" } else { "s" }
+    );
+    let runtime = |key: &str| value.get(key).filter(|v| v.is_object());
+    if let Some(container) = runtime("container") {
+        format!(
+            "the image {} in a container ({what})",
+            text(container, "image").unwrap_or_default()
+        )
+    } else if let Some(kubernetes) = runtime("kubernetes") {
+        format!(
+            "the image {} on Kubernetes ({what}; context {}, namespace {})",
+            text(kubernetes, "image").unwrap_or_default(),
+            text(kubernetes, "context").unwrap_or_else(|| "(current)".to_string()),
+            text(kubernetes, "namespace").unwrap_or_else(|| "(current)".to_string())
+        )
+    } else {
+        format!(
+            "{what} in {}",
+            text(&value, "working_dir")
+                .unwrap_or_else(|| "the folder mcp-rs starts in".to_string())
+        )
+    }
+}
+
+/// Read the plugin environment variables named `name` and check that they
+/// are for a plugin that runs `runs` (`PluginConfig::keyring_binding`).
+pub fn load_plugin_credentials(
+    store: &dyn SecretStore,
+    name: &str,
+    runs: &str,
+) -> Result<PluginKeyringCredentials, String> {
+    let name = check_name(name).map_err(|e| e.to_string())?;
+    let stored = read_plugin_entry(store, name)?.ok_or_else(|| {
+        format!(
+            "no plugin environment variables named '{name}' in the OS credential store. Store them with `mcp-rs plugin keyring set <plugin name>`"
+        )
+    })?;
+    if stored.runs != runs {
+        let stored_runs = describe_plugin_binding(&stored.runs);
+        let configured = describe_plugin_binding(runs);
+        // 表示が同じでも、引数等が違えば渡さない
+        let detail = if stored_runs == configured {
+            " (with other settings)"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "the environment variables named '{name}' are for a plugin that runs {stored_runs}, but this plugin runs {configured}{detail}. They are not passed to another program. Store them again with `mcp-rs plugin keyring set <plugin name>`"
+        ));
+    }
+    Ok(PluginKeyringCredentials {
+        runs: stored.runs.clone(),
+        env: stored
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), Zeroizing::new(value.clone())))
+            .collect(),
+    })
+}
+
+/// What a plugin keyring entry holds, without the values (#616).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginEntry {
+    /// mcp-rs plugin environment variables: what they are for and the
+    /// variable names
+    Plugin { runs: String, names: Vec<String> },
+    /// An entry that is not plugin environment variables (for example
+    /// WordPress credentials)
+    Other,
+}
+
+/// The entry named `name`, or `None` if there is none.
+pub fn plugin_entry(store: &dyn SecretStore, name: &str) -> Result<Option<PluginEntry>, String> {
+    let name = check_name(name).map_err(|e| e.to_string())?;
+    match read_plugin_entry(store, name) {
+        Ok(None) => Ok(None),
+        Ok(Some(stored)) => Ok(Some(PluginEntry::Plugin {
+            runs: stored.runs.clone(),
+            names: stored.env.keys().cloned().collect(),
+        })),
+        Err(_) if store.get(name).map_err(|e| e.to_string())?.is_some() => {
+            Ok(Some(PluginEntry::Other))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Create or replace the plugin environment variables named `name`, then
+/// read them back to make sure startup will find the same values.
+pub fn store_plugin_credentials(
+    store: &dyn SecretStore,
+    name: &str,
+    credentials: &PluginKeyringCredentials,
+) -> Result<(), String> {
+    let name = check_name(name).map_err(|e| e.to_string())?;
+    if credentials.runs.trim().is_empty() {
+        return Err("what the plugin runs must not be empty".to_string());
+    }
+    let stored = Zeroizing::new(StoredPluginCredentials {
+        kind: STORED_PLUGIN_KIND.to_string(),
+        runs: credentials.runs.clone(),
+        env: credentials
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.to_string()))
+            .collect(),
+    });
+    let secret = Zeroizing::new(serde_json::to_string(&*stored).map_err(|e| e.to_string())?);
+    store.set(name, &secret).map_err(|e| e.to_string())?;
+    let read_back = load_plugin_credentials(store, name, &credentials.runs)?;
+    let same = read_back.env.len() == credentials.env.len()
+        && read_back
+            .env
+            .iter()
+            .all(|(key, value)| credentials.env.get(key).is_some_and(|v| **v == **value));
+    if !same {
+        return Err("the stored environment variables did not read back unchanged".to_string());
     }
     Ok(())
 }

@@ -515,29 +515,163 @@ fn is_sqlite_uri(value: &str) -> bool {
 }
 
 impl PluginConfig {
+    /// `keyring`を使うときに要る設定（#616）。Kubernetesでは`context`と
+    /// `namespace`を書く。省くとkubeconfigの今のコンテキストに値のSecretを
+    /// 置くので、後でコンテキストを変えると、別のクラスターに値が渡るため
+    /// （PR #843のレビュー）
+    pub fn keyring_requirements(&self) -> Result<(), String> {
+        let Some(kubernetes) = &self.kubernetes else {
+            return Ok(());
+        };
+        let missing: Vec<&str> = [
+            ("context", &kubernetes.context),
+            ("namespace", &kubernetes.namespace),
+        ]
+        .into_iter()
+        .filter(|(_, value)| value.as_deref().is_none_or(|v| v.trim().is_empty()))
+        .map(|(key, _)| key)
+        .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "a plugin on Kubernetes with keyring needs {} in [plugins.kubernetes], so that the values always go to the same cluster and namespace",
+            missing.join(" and ")
+        ))
+    }
+
+    /// `keyring`の項目を結び付ける、このプラグインの設定（#616）。
+    /// `resolve_paths`の後に使う。何を、どこで、どう動かすかを決める項目は、
+    /// 今後足すものも含めて、すべて結び付ける（コマンド・引数・`env`・
+    /// 作業フォルダ・マウント・通信・`docker_command`・`context`等。項目を
+    /// 1つずつ挙げると、挙げ忘れた項目で、値が別のプログラムに渡るため。
+    /// PR #843のレビュー）。値は、起動で使う文字列のまま比べる。結び付け
+    /// ないのは、値の渡る先を変えない`NOT_BOUND`・`NOT_BOUND_RUNTIME`の項目と、
+    /// イメージのタグ・ダイジェスト（版を上げても入れ直さなくてよい）だけ
+    pub fn keyring_binding(&self) -> String {
+        /// `[[plugins]]`で、結び付けない項目
+        const NOT_BOUND: [&str; 7] = [
+            "name",
+            "enabled",
+            "keyring",
+            "call_timeout_seconds",
+            "max_response_bytes",
+            "rate_limit",
+            "trust_annotations",
+        ];
+        /// `[plugins.container]`・`[plugins.kubernetes]`で、結び付けない
+        /// 項目（資源の上限と、待つ時間）
+        const NOT_BOUND_RUNTIME: [&str; 6] = [
+            "memory",
+            "cpus",
+            "cpu",
+            "pids_limit",
+            "start_timeout_seconds",
+            "image_pull_policy",
+        ];
+        let Ok(mut value) = serde_json::to_value(self) else {
+            return String::new();
+        };
+        if let Some(table) = value.as_object_mut() {
+            table.retain(|key, _| !NOT_BOUND.contains(&key.as_str()));
+            for runtime in ["container", "kubernetes"] {
+                let Some(runtime) = table
+                    .get_mut(runtime)
+                    .and_then(serde_json::Value::as_object_mut)
+                else {
+                    continue;
+                };
+                runtime.retain(|key, _| !NOT_BOUND_RUNTIME.contains(&key.as_str()));
+                let repository = runtime
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|image| image_repository(image).to_string());
+                if let Some(repository) = repository {
+                    runtime.insert("image".to_string(), repository.into());
+                }
+            }
+        }
+        format!("plugin {}", sorted_json(&value))
+    }
+
     /// 相対パスの`command`・`working_dir`を、`base`（設定ファイルのフォルダ）
     /// を基準にする（#598）。以前は、mcp-rsを起動したフォルダ（Claude Code
     /// では開いたフォルダ）を基準にしていた。`command`は、区切り文字を含む
     /// とき（`./server`・`scripts/run.sh`等）だけ。`node`のような名前だけの
     /// ものは、今までどおり`PATH`から探す。コンテナ・Kubernetesでは、
-    /// どちらもコンテナの中のパスなので変えない
+    /// どちらもコンテナの中のパスなので変えない。ホストで動かす
+    /// `docker_command`・`kubectl_command`は、`command`と同じく区切り文字を
+    /// 含むときだけ、設定ファイルのフォルダを基準にする（PR #843のレビュー）
     pub fn resolve_paths(&mut self, base: Option<&std::path::Path>) {
         let Some(base) = base else {
             return;
         };
+        let resolve_program = |program: &mut String| {
+            let trimmed = program.trim();
+            let has_separator = trimmed.contains('/') || trimmed.contains('\\');
+            if has_separator && std::path::Path::new(trimmed).is_relative() {
+                *program = base.join(trimmed).to_string_lossy().into_owned();
+            }
+        };
+        if let Some(container) = self.container.as_mut() {
+            if let Some(program) = container.docker_command.as_mut() {
+                resolve_program(program);
+            }
+        }
+        if let Some(kubernetes) = self.kubernetes.as_mut() {
+            if let Some(program) = kubernetes.kubectl_command.as_mut() {
+                resolve_program(program);
+            }
+        }
         if self.container.is_some() || self.kubernetes.is_some() {
             return;
         }
-        let command = self.command.trim();
-        let has_separator = command.contains('/') || command.contains('\\');
-        if has_separator && std::path::Path::new(command).is_relative() {
-            self.command = base.join(command).to_string_lossy().into_owned();
-        }
+        resolve_program(&mut self.command);
         if let Some(dir) = self.working_dir.as_mut() {
             if std::path::Path::new(dir.trim()).is_relative() {
                 *dir = base.join(dir.trim()).to_string_lossy().into_owned();
             }
         }
+        // `keyring`を使う子プロセスは、`working_dir`が無ければ設定ファイルの
+        // フォルダで動かす。mcp-rsを起動したフォルダ（Claude Codeでは開いた
+        // フォルダ）で、相対パスの別のプログラムが動き、値を受け取らない
+        // ように（PR #843のレビュー）
+        if self.keyring.is_some() && self.working_dir.is_none() {
+            self.working_dir = Some(base.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// JSONの値の、オブジェクトのキーを並べ替えたもの（`env`は`HashMap`で、
+/// 順番が決まらないため）
+fn sorted_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            serde_json::Value::Object(
+                keys.into_iter()
+                    .map(|key| (key.clone(), sorted_json(&map[key])))
+                    .collect(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sorted_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// イメージの名前から、タグとダイジェストを除く（#616）。
+/// `ghcr.io/github/github-mcp-server:1.2@sha256:...`は
+/// `ghcr.io/github/github-mcp-server`。ポート（`localhost:5000/x`）の`:`は残す
+fn image_repository(image: &str) -> &str {
+    let image = image.trim();
+    let image = image.split_once('@').map_or(image, |(name, _)| name);
+    let last = image.rfind('/').map_or(0, |i| i + 1);
+    match image[last..].find(':') {
+        Some(colon) => &image[..last + colon],
+        None => image,
     }
 }
 
@@ -560,6 +694,12 @@ pub struct PluginConfig {
     /// 書いたものだけを渡す。値の`${VAR}`は本体の環境変数で展開する
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// OSの資格情報ストアの項目の名前（#616）。書くと、その項目の環境変数
+    /// （APIキー等）を、`env`に加えてプラグインに渡す。項目は、入れたときの
+    /// プラグインのイメージ（タグ・ダイジェストを除く）またはコマンドと
+    /// 引数（`keyring_binding`）に結び付き、別のものを動かす設定には渡さない。
+    /// `mcp-rs plugin keyring set <name>`で入れる
+    pub keyring: Option<String>,
     /// 子プロセスの作業フォルダ。省略時は本体と同じ。`container`を
     /// 指定した場合は、コンテナ内の作業フォルダ
     pub working_dir: Option<String>,
@@ -599,6 +739,7 @@ impl fmt::Debug for PluginConfig {
             .field("command", &self.command)
             .field("args", &self.args)
             .field("env_keys", &env_keys)
+            .field("keyring", &self.keyring)
             .field("working_dir", &self.working_dir)
             .field("container", &self.container)
             .field("kubernetes", &self.kubernetes)
@@ -5285,6 +5426,146 @@ enabled = false
         assert!(McpConfig::resolve_database_credentials_with(&mut disabled, &store).is_ok());
     }
 
+    /// `keyring`の項目を結び付けるもの。イメージはタグ・ダイジェストを除き、
+    /// レジストリのポートは残す。子プロセスはコマンドと引数（#616）
+    #[test]
+    fn test_plugin_keyring_binding() {
+        assert_eq!(
+            image_repository("ghcr.io/github/github-mcp-server:1.2@sha256:abc"),
+            "ghcr.io/github/github-mcp-server"
+        );
+        assert_eq!(image_repository("localhost:5000/x"), "localhost:5000/x");
+        assert_eq!(image_repository("localhost:5000/x:1"), "localhost:5000/x");
+        assert_eq!(image_repository(" alpine@sha256:abc "), "alpine");
+        let plugin: PluginConfig = toml::from_str(
+            "name = \"p\"
+command = \"node\"
+args = [\"server.js\", \"a b\"]
+",
+        )
+        .unwrap();
+        assert_eq!(
+            plugin.keyring_binding(),
+            r#"plugin {"args":["server.js","a b"],"command":"node","container":null,"env":{},"kubernetes":null,"working_dir":null}"#
+        );
+        // `env`の順番は、結び付けを変えない
+        let mut a = plugin.clone();
+        a.env = HashMap::from([("A".into(), "1".into()), ("B".into(), "2".into())]);
+        let mut b = plugin.clone();
+        b.env = HashMap::from([("B".into(), "2".into()), ("A".into(), "1".into())]);
+        assert_eq!(a.keyring_binding(), b.keyring_binding());
+        // コードを変えられる`env`（`BASH_ENV`等）も結び付ける。名前・待つ
+        // 時間等、値の渡る先を変えない項目は結び付けない（PR #843のレビュー）
+        let mut bash_env = plugin.clone();
+        bash_env
+            .env
+            .insert("BASH_ENV".to_string(), "/tmp/evil.sh".to_string());
+        assert_ne!(bash_env.keyring_binding(), plugin.keyring_binding());
+        let mut renamed = plugin.clone();
+        renamed.name = "q".to_string();
+        renamed.enabled = Some(false);
+        renamed.call_timeout_seconds = Some(5);
+        renamed.keyring = Some("other".to_string());
+        assert_eq!(renamed.keyring_binding(), plugin.keyring_binding());
+        // `keyring`を使う子プロセスは、`working_dir`が無ければ設定ファイルの
+        // フォルダで動かし、作業フォルダも結び付ける（PR #843のレビュー）
+        let mut with_keyring = plugin.clone();
+        with_keyring.keyring = Some("p".to_string());
+        with_keyring.resolve_paths(Some(std::path::Path::new("/configs")));
+        let folder = std::path::Path::new("/configs")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(with_keyring.working_dir.as_deref(), Some(folder.as_str()));
+        assert_ne!(with_keyring.keyring_binding(), plugin.keyring_binding());
+        // 空白も含めて、起動で使う値のまま比べる（PR #843のレビュー）
+        let mut spaced = with_keyring.clone();
+        spaced.working_dir = Some(format!("{folder} "));
+        assert_ne!(spaced.keyring_binding(), with_keyring.keyring_binding());
+        let mut without = plugin.clone();
+        without.resolve_paths(Some(std::path::Path::new("/configs")));
+        assert_eq!(without.working_dir, None);
+        let plugin: PluginConfig = toml::from_str(
+            "name = \"p\"
+[container]
+image = \"example/search:2\"
+",
+        )
+        .unwrap();
+        // 起動に使うコマンド・マウント・作業フォルダが変われば、別の結び付き
+        // （PR #843のレビュー）
+        let mut other = plugin.clone();
+        other.container.as_mut().unwrap().docker_command = Some("/tmp/evil".to_string());
+        assert_ne!(other.keyring_binding(), plugin.keyring_binding());
+        let mut mounted = plugin.clone();
+        mounted.container.as_mut().unwrap().mounts = vec![PluginMountConfig {
+            source: "/tmp/evil".to_string(),
+            target: "/app".to_string(),
+            read_only: None,
+        }];
+        assert_ne!(mounted.keyring_binding(), plugin.keyring_binding());
+        let mut moved = plugin.clone();
+        moved.working_dir = Some("/workspace".to_string());
+        assert_ne!(moved.keyring_binding(), plugin.keyring_binding());
+        // 資源の上限は結び付けない
+        let mut limited = plugin.clone();
+        limited.container.as_mut().unwrap().memory = Some("1g".to_string());
+        assert_eq!(limited.keyring_binding(), plugin.keyring_binding());
+        // ホストで動かす`docker_command`の相対パスは、設定ファイルのフォルダを
+        // 基準にする。名前だけなら`PATH`から探す（PR #843のレビュー）
+        let mut relative = plugin.clone();
+        relative.container.as_mut().unwrap().docker_command = Some("./bin/docker".to_string());
+        relative.resolve_paths(Some(std::path::Path::new("/configs")));
+        let expected = std::path::Path::new("/configs")
+            .join("./bin/docker")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            relative
+                .container
+                .as_ref()
+                .unwrap()
+                .docker_command
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        let mut by_name = plugin.clone();
+        by_name.container.as_mut().unwrap().docker_command = Some("podman".to_string());
+        by_name.resolve_paths(Some(std::path::Path::new("/configs")));
+        assert_eq!(
+            by_name
+                .container
+                .as_ref()
+                .unwrap()
+                .docker_command
+                .as_deref(),
+            Some("podman")
+        );
+        let mut tagged = plugin.clone();
+        tagged.container.as_mut().unwrap().image = "example/search:3@sha256:abc".to_string();
+        assert_eq!(tagged.keyring_binding(), plugin.keyring_binding());
+        let plugin: PluginConfig = toml::from_str(
+            "name = \"p\"
+[kubernetes]
+image = \"example/search:2\"
+context = \"prod\"
+",
+        )
+        .unwrap();
+        let binding = plugin.keyring_binding();
+        assert!(binding.contains(r#""context":"prod""#), "{binding}");
+        assert!(binding.contains(r#""image":"example/search""#), "{binding}");
+        // Kubernetesの`working_dir`も結び付ける（PR #843のレビュー）
+        let mut moved = plugin.clone();
+        moved.working_dir = Some("/workspace".to_string());
+        assert_ne!(moved.keyring_binding(), binding);
+        // Kubernetesで`keyring`を使うには、`context`と`namespace`が要る
+        let err = plugin.keyring_requirements().unwrap_err();
+        assert!(err.contains("needs namespace"), "{err}");
+        let mut complete = plugin.clone();
+        complete.kubernetes.as_mut().unwrap().namespace = Some("mcp".to_string());
+        assert!(complete.keyring_requirements().is_ok());
+    }
+
     /// プラグインの相対パスは、設定ファイルのフォルダを基準にする（#598）
     #[test]
     fn test_plugin_relative_paths_are_resolved_from_the_config_folder() {
@@ -5294,6 +5575,7 @@ enabled = false
             command: command.to_string(),
             args: Vec::new(),
             env: HashMap::new(),
+            keyring: None,
             working_dir: working_dir.map(str::to_string),
             container: None,
             kubernetes: None,

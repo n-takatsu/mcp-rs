@@ -26,8 +26,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     （npm・PyPI・Dockerのイメージ等）と、要る環境変数を出す。HTTPでしか
     使えない（リモートの）サーバーは、プラグインにできないと示す。
     レジストリの中身は誰でも書けるので、制御文字は出さない
-  - 入れる（`add`）のは、プラグインの`env`を資格情報ストアから読む仕組みと
-    合わせて、次に作る
+- プラグインの環境変数（APIキー・トークン等）を、OSの資格情報ストアから
+  渡せるようにした（#616の2つ目の段階）
+  - `[[plugins]]`に`keyring = "<名前>"`と書くと、その項目の環境変数を`env`に
+    加えて渡す。`env`と同じ名前があれば起動しない
+  - 項目は、入れたときのプラグインの設定に結び付く。何を、どこで、どう
+    動かすかを決める項目（`command`・`args`・`env`・`working_dir`と、
+    `[plugins.container]`・`[plugins.kubernetes]`のすべて。マウント・通信・
+    `docker_command`・`context`等）を、書いたとおりに比べる。結び付けないのは、
+    名前・`enabled`・待つ時間・大きさの上限・レート制限・資源の上限と、
+    イメージのタグ・ダイジェストだけ。Kubernetesでは`context`と`namespace`が
+    必須。別のものを動かす設定には渡さないので、
+    他人が書いた設定ファイルが、値を別のプログラムに渡すことはできない
+    （WordPressのURL・`[database]`のホストと同じ考え方）。`keyring`を使う
+    子プロセスは、`working_dir`が無ければ設定ファイルのフォルダで動かす。
+    表示とエラーでは、引数は数だけ示す
+  - `docker_command`・`kubectl_command`の、区切り文字を含む相対パス
+    （`./bin/docker`等）は、`command`と同じく設定ファイルのフォルダを基準に
+    する（今までは、mcp-rsを起動したフォルダ）。名前だけ（`podman`等）は、
+    今までどおり`PATH`から探す
+  - `mcp-rs plugin keyring set <プラグイン名>`で、名前と値を聞いて入れる（値は
+    画面に出さない）。`keyring`が無ければ、プラグイン名で書き足すかを聞く。
+    `show <項目の名前>`は結び付く先と環境変数の名前だけを出し、`delete`は
+    プラグインの項目だけを消す
+  - `mcp-rs check`は、`--offline`でも項目を読めるかを確かめる。
+    `mcp-rs uninstall`は、`[[plugins]]`の`keyring`の項目も消すかを聞く。
+    `set`で`keyring`を書き足さなかったとき・書けなかったときは、
+    `uninstall`が見つけられないので、項目の消し方を伝える
+  - 入れる（`add`）のは、次に作る
 - コンテナのプラグインの外への通信を、許可した行き先にだけ中継する`network = "allowlist"`
   と`allowed_hosts`（`["api.example.com:443"]`、`*.example.com:443`も可）を
   足した（#615）。今までは、ネットワークは無し（`none`）か全部（`bridge`）しか
