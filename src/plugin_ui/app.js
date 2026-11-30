@@ -256,6 +256,8 @@ function result(server) {
     add.disabled = true;
     add.title = "Remote only: mcp-rs runs only stdio servers as plugins";
   }
+  add.className = "add";
+  add.disabled = add.disabled || wizardOpen;
   add.addEventListener("click", () => startAdd(server.name));
   item.append(add);
   return item;
@@ -285,6 +287,7 @@ function showStep(answer) {
   if (finished) {
     // Also after a failure: the config file may have been written before
     // storing the secret values failed.
+    setWizardOpen(false);
     load();
     currentQuestion = "";
     return;
@@ -306,6 +309,16 @@ function showStep(answer) {
 
 // The question being answered; the answer is used only for this question.
 let currentQuestion = "";
+// While a server is being added, the Add buttons are off, so the heading, the
+// question and the log always belong to the same server.
+let wizardOpen = false;
+
+function setWizardOpen(open) {
+  wizardOpen = open;
+  for (const add of document.querySelectorAll("#results button.add")) {
+    add.disabled = open || add.title !== "";
+  }
+}
 let wizardBusy = false;
 
 function setWizardBusy(busy) {
@@ -316,6 +329,10 @@ function setWizardBusy(busy) {
 }
 
 function startAdd(server) {
+  if (wizardOpen) {
+    return;
+  }
+  setWizardOpen(true);
   element("wizard-server").textContent = server;
   element("wizard-log").textContent = "Reading the server from the registry…";
   element("wizard-question").hidden = true;
@@ -343,6 +360,8 @@ function sendAnswer(value) {
 function cancelAdd() {
   api("/api/add/cancel", "POST", {}).then(() => {
     element("wizard").hidden = true;
+    currentQuestion = "";
+    setWizardOpen(false);
   });
 }
 
@@ -350,7 +369,8 @@ document.addEventListener("DOMContentLoaded", () => {
   load();
   element("search-button").addEventListener("click", search);
   element("search-words").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    // Not the Enter that finishes an input method's conversion.
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
       search();
     }
   });
@@ -358,7 +378,8 @@ document.addEventListener("DOMContentLoaded", () => {
     sendAnswer(element("question-input").value),
   );
   element("question-input").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    // Not the Enter that finishes an input method's conversion.
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
       sendAnswer(element("question-input").value);
     }
   });
@@ -367,5 +388,6 @@ document.addEventListener("DOMContentLoaded", () => {
   element("wizard-cancel").addEventListener("click", cancelAdd);
   element("wizard-close").addEventListener("click", () => {
     element("wizard").hidden = true;
+    setWizardOpen(false);
   });
 });

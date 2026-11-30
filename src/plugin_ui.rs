@@ -31,7 +31,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
@@ -87,10 +87,15 @@ pub(crate) struct UiState {
     pub(crate) machine: Box<dyn Host + Send + Sync>,
     /// 入れている途中のもの（1つだけ）
     pub(crate) wizard: Mutex<Option<Wizard>>,
+    /// 入れ始めるたびに増やす番号。入れ始めの処理が終わったとき、これが
+    /// 変わっていれば（後から入れ始めた・取り消した）、その結果を残さない
+    pub(crate) generation: AtomicU64,
 }
 
 /// 画面で入れている途中のサーバー
 pub(crate) struct Wizard {
+    /// 入れ始めたときの番号（`UiState::generation`）
+    generation: u64,
     /// レジストリの答え（サーバー1つ）
     server: serde_json::Value,
     /// プラグインの名前
@@ -114,6 +119,8 @@ struct Question {
 struct Replay<'a> {
     answers: &'a [Zeroizing<String>],
     next: usize,
+    /// 質問の`id`に混ぜる、入れ方を表すもの（番号・サーバー・名前）
+    salt: String,
     shown: Vec<String>,
     pending: Option<Question>,
     /// 最後の答えが、画面に出したどの質問への答えか（質問の`id`）。動かし
@@ -125,8 +132,11 @@ struct Replay<'a> {
 
 /// 質問の`id`。それまでに出したものと質問から作る（秘密の値は含まない）。
 /// 同じ答えで動かし直して同じ質問になれば同じ`id`
-fn question_id(shown: &[String], question: &str) -> String {
-    let mut text = shown.join("\n");
+fn question_id(salt: &str, shown: &[String], question: &str) -> String {
+    // 入れ方（番号・サーバー・名前）も混ぜ、同じサーバーを別の名前で入れ
+    // 始め直したときの古い答えも使わない（PR #848のレビュー）
+    let mut text = format!("{salt}\n");
+    text.push_str(&shown.join("\n"));
     text.push('\n');
     text.push_str(question);
     ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
@@ -144,7 +154,7 @@ impl Replay<'_> {
             // 確かめに、答えを使わない（PR #848のレビュー）
             if self.next + 1 == self.answers.len() {
                 if let Some(expected) = &self.expect {
-                    if !same_secret(&question_id(&self.shown, question), expected) {
+                    if !same_secret(&question_id(&self.salt, &self.shown, question), expected) {
                         self.mismatch = true;
                         return Err(std::io::Error::other(
                             "the question changed after it was shown",
@@ -170,7 +180,7 @@ impl Replay<'_> {
             None
         };
         self.pending = Some(Question {
-            id: question_id(&self.shown, question),
+            id: question_id(&self.salt, &self.shown, question),
             text: question.to_string(),
             hidden,
             yes_no,
@@ -231,6 +241,16 @@ fn step(
     let mut io = Replay {
         answers: &wizard.answers,
         next: 0,
+        salt: format!(
+            "{}\n{}\n{}",
+            wizard.generation,
+            wizard
+                .server
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or(""),
+            wizard.plugin
+        ),
         shown: Vec::new(),
         pending: None,
         expect,
@@ -292,7 +312,9 @@ pub(crate) fn start_wizard(
     server: serde_json::Value,
     plugin: String,
 ) -> serde_json::Value {
+    let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let mut wizard = Wizard {
+        generation,
         server,
         plugin,
         answers: Vec::new(),
@@ -300,11 +322,18 @@ pub(crate) fn start_wizard(
     };
     let (answer, finished, _) = step(state, &mut wizard, None);
     let mut slot = state.wizard.lock().unwrap_or_else(|e| e.into_inner());
+    // 待つ間に別のものを入れ始めた・取り消したなら、残さない（PR #848のレビュー）
+    if state.generation.load(Ordering::SeqCst) != generation {
+        return serde_json::json!({
+            "state": "cancelled",
+            "messages": [],
+            "error": "Another server was chosen, or adding was cancelled.",
+        });
+    }
     *slot = if finished { None } else { Some(wizard) };
     answer
 }
 
-/// 今の質問に答える
 /// 今の質問に答える。`question`は、画面に出した質問の`id`。今の質問と
 /// 違えば答えを使わず、今の質問を、そのことを添えて返す
 fn answer_wizard(
@@ -602,7 +631,10 @@ async fn registry_or_add(
             }
         }
         (Method::POST, "add", ["cancel"]) => {
-            *state.wizard.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut slot = state.wizard.lock().unwrap_or_else(|e| e.into_inner());
+            // 入れ始めの処理が途中でも、その結果を残さない
+            state.generation.fetch_add(1, Ordering::SeqCst);
+            *slot = None;
             json(StatusCode::OK, serde_json::json!({ "state": "cancelled" }))
         }
         _ => refuse(StatusCode::NOT_FOUND),
@@ -738,6 +770,7 @@ pub(crate) async fn run(path: PathBuf, open: bool, registry: String) -> Result<(
         store: Box::new(crate::security::keyring_store::OsKeyring),
         machine: Box::new(crate::plugin_add::RealHost),
         wizard: Mutex::new(None),
+        generation: AtomicU64::new(0),
     });
     let url = format!("{}/ui/{}/", state.origin(), state.entry);
     println!(
@@ -797,6 +830,7 @@ image = "example/search"
             store: Box::new(crate::security::keyring_store::MemoryStore::default()),
             machine: Box::new(TestHost),
             wizard: Mutex::new(None),
+            generation: AtomicU64::new(0),
         });
         (folder, state)
     }
@@ -1088,6 +1122,31 @@ command = \"x\"
             .unwrap();
         let response = router(state.clone()).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    /// 入れ始めの処理が終わる前に、別のものを入れ始めた・取り消したなら、
+    /// その結果を残さない（PR #848のレビュー）
+    #[test]
+    fn test_stale_start_is_dropped() {
+        let (_folder, state) = state();
+        let first = start_wizard(&state, npm_server(), "files".to_string());
+        let id = first["question"]["id"].as_str().unwrap().to_string();
+        // 同じサーバーを別の名前で入れ始め直すと、前の質問の`id`は違う
+        let again = start_wizard(&state, npm_server(), "other".to_string());
+        assert_ne!(again["question"]["id"].as_str().unwrap(), id);
+        let generation = state.generation.load(Ordering::SeqCst);
+        state.generation.store(generation + 5, Ordering::SeqCst);
+        let mut wizard = Wizard {
+            generation,
+            server: npm_server(),
+            plugin: "files".to_string(),
+            answers: Vec::new(),
+            digests: HashMap::new(),
+        };
+        let (_, finished, _) = step(&state, &mut wizard, None);
+        assert!(!finished);
+        // `start_wizard`の残す前の確かめと同じ
+        assert_ne!(state.generation.load(Ordering::SeqCst), wizard.generation);
     }
 
     /// 断れば書かずに終わる。入れるAPIもトークン・オリジンを求める
