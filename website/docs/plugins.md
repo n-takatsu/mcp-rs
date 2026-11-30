@@ -97,7 +97,7 @@ mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential s
 
 ### Managing plugins in your browser
 
-`mcp-rs plugin ui` opens a page in your browser that lists the plugins in the config file (as `list` does) and enables, disables or removes them (as `enable`, `disable` and `remove` do, with the same backup copy and lock). It runs until you press Ctrl+C in its terminal. `--config <path>` works as for the other commands; `--no-open` prints the page's address without opening the browser.
+`mcp-rs plugin ui` opens a page in your browser that lists the plugins in the config file (as `list` does) and enables, disables or removes them (as `enable`, `disable` and `remove` do, with the same backup copy and lock). If the config file changes after the page shows the list (for example, edited by hand), the page changes nothing and asks you to check the list again. It runs until you press Ctrl+C in its terminal. `--config <path>` works as for the other commands; `--no-open` prints the page's address without opening the browser.
 
 The page can change the config file, so mcp-rs keeps other sites from using it:
 

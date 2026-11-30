@@ -211,14 +211,17 @@ async fn handle(State(state): State<Arc<UiState>>, request: Request<Body>) -> Re
                         "remove" => Change::Remove,
                         _ => return refuse(StatusCode::NOT_FOUND),
                     };
-                    let name = query
-                        .split('&')
-                        .find_map(|pair| pair.strip_prefix("name="))
-                        .and_then(percent_decode);
-                    let Some(name) = name else {
+                    let field = |key: &str| {
+                        let prefix = format!("{key}=");
+                        query
+                            .split('&')
+                            .find_map(|pair| pair.strip_prefix(prefix.as_str()))
+                            .and_then(percent_decode)
+                    };
+                    let (Some(name), Some(revision)) = (field("name"), field("revision")) else {
                         return refuse(StatusCode::BAD_REQUEST);
                     };
-                    change_plugin(&state, change, &name)
+                    change_plugin(&state, change, &name, &revision)
                 }
                 _ => refuse(StatusCode::NOT_FOUND),
             }
@@ -245,14 +248,26 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// 設定ファイルの中身の版（SHA-256の16進数）。画面に一覧を出したときの版と
+/// 違えば、書き換えない（PR #847のレビュー）
+fn revision(content: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, content.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// 一覧
 fn list(state: &UiState) -> Response {
-    let result = read_config(&state.path).and_then(|content| plugin_summaries(&content));
+    let result = read_config(&state.path)
+        .and_then(|content| Ok((revision(&content), plugin_summaries(&content)?)));
     match result {
-        Ok(plugins) => json(
+        Ok((revision, plugins)) => json(
             StatusCode::OK,
             serde_json::json!({
                 "config": printable(&state.path.display().to_string()),
+                "revision": revision,
                 "plugins": plugins,
             }),
         ),
@@ -266,10 +281,28 @@ fn list(state: &UiState) -> Response {
     }
 }
 
-/// 有効・無効・削除
-fn change_plugin(state: &UiState, change: Change, name: &str) -> Response {
-    let result = read_config(&state.path)
-        .and_then(|content| apply_change(&state.path, &content, change, name));
+/// 有効・無効・削除。`shown`は、画面に出した一覧の版。設定ファイルが
+/// その後に変わっていれば書き換えない（同じ名前の別の項目を、確かめずに
+/// 書き換えないように）
+fn change_plugin(state: &UiState, change: Change, name: &str, shown: &str) -> Response {
+    let content = match read_config(&state.path) {
+        Ok(content) => content,
+        Err(e) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": printable(&e) }),
+            )
+        }
+    };
+    if !same_secret(&revision(&content), shown) {
+        return json(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "The config file changed after the list was shown, so nothing was changed. Check the list again.",
+            }),
+        );
+    }
+    let result = apply_change(&state.path, &content, change, name);
     match result {
         Ok(message) => json(
             StatusCode::OK,
@@ -472,13 +505,16 @@ image = "example/search"
         let (status, _, body) = send(&state, Method::GET, "/api/plugins", &[HOST, SESSION]).await;
         assert_eq!(status, StatusCode::OK);
         let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let shown = answer["revision"].as_str().unwrap().to_string();
+        assert_eq!(shown, revision(CONFIG));
         assert_eq!(answer["plugins"][0]["name"], "fs");
         assert_eq!(answer["plugins"][1]["enabled"], false);
         assert_eq!(answer["plugins"][1]["runs_in"], "container");
         // 引数は数だけ（`list`と同じ）
         assert!(!body.contains("server.js"), "{body}");
 
-        let disable = "/api/plugins/disable?name=fs";
+        let disable = format!("/api/plugins/disable?name=fs&revision={shown}");
+        let disable = disable.as_str();
         // ほかのオリジンからの書き換えは断る
         let evil = ("origin", "http://evil.example.com");
         let (status, _, _) = send(&state, Method::POST, disable, &[HOST, SESSION, evil]).await;
@@ -499,10 +535,19 @@ image = "example/search"
         assert!(written.contains("# keep this comment"), "{written}");
         assert!(written.contains("enabled = false"), "{written}");
 
+        // 一覧を出した後に設定ファイルが変われば、書き換えない（PR #847のレビュー）
+        let remove = format!("/api/plugins/remove?name=search&revision={shown}");
+        let (status, _, body) = send(&state, Method::POST, &remove, &all).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.contains("Check the list again"), "{body}");
+        assert!(std::fs::read_to_string(&state.path)
+            .unwrap()
+            .contains("example/search"));
+        let shown = revision(&std::fs::read_to_string(&state.path).unwrap());
         let (status, _, _) = send(
             &state,
             Method::POST,
-            "/api/plugins/remove?name=search",
+            &format!("/api/plugins/remove?name=search&revision={shown}"),
             &all,
         )
         .await;
@@ -511,18 +556,31 @@ image = "example/search"
             .unwrap()
             .contains("example/search"));
 
-        // 無いプラグイン・知らない操作・名前の無い要求
-        let (status, _, body) =
-            send(&state, Method::POST, "/api/plugins/enable?name=none", &all).await;
+        // 無いプラグイン・知らない操作・名前や版の無い要求
+        let shown = revision(&std::fs::read_to_string(&state.path).unwrap());
+        let (status, _, body) = send(
+            &state,
+            Method::POST,
+            &format!("/api/plugins/enable?name=none&revision={shown}"),
+            &all,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("there is no plugin 'none'"), "{body}");
         let (status, _, _) = send(&state, Method::POST, "/api/plugins/start?name=fs", &all).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _, _) = send(&state, Method::POST, "/api/plugins/enable", &all).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = send(&state, Method::POST, "/api/plugins/enable?name=fs", &all).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         // `.`という名前もクエリなら届く（PR #847のレビュー）
-        let (status, _, body) =
-            send(&state, Method::POST, "/api/plugins/enable?name=.", &all).await;
+        let (status, _, body) = send(
+            &state,
+            Method::POST,
+            &format!("/api/plugins/enable?name=.&revision={shown}"),
+            &all,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("there is no plugin '.'"), "{body}");
     }

@@ -76,8 +76,14 @@ function cell(text) {
   return element;
 }
 
+// The revision of the config file that the shown list was read from. A change
+// is made only if the file is still the same, so a click never changes an
+// entry that was replaced after the list was shown.
+let shownRevision = "";
+
 function render(answer) {
   document.getElementById("config").textContent = answer.config || "";
+  shownRevision = answer.revision || "";
   const table = document.getElementById("plugins");
   const empty = document.getElementById("empty");
   const body = table.querySelector("tbody");
@@ -145,7 +151,13 @@ function change(action, plugin) {
   }
   // The name goes in the query: in the path, the browser would turn "." and
   // ".." into other paths.
-  const path = "/api/plugins/" + action + "?name=" + encodeURIComponent(plugin);
+  const path =
+    "/api/plugins/" +
+    action +
+    "?name=" +
+    encodeURIComponent(plugin) +
+    "&revision=" +
+    encodeURIComponent(shownRevision);
   setBusy(true);
   api(path, "POST").then((answer) =>
     load().then((list) => {
