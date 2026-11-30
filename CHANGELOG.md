@@ -148,6 +148,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 文書: `CONTRIBUTING.md`を今の進め方に書き直した。古い「Current Projects」
+  （2025年11月のMySQL Phase 1と、その後の予定）を除き、空だった準備の
+  コマンドを足した。PRは`develop`へ出すこと、CIと同じ確かめのコマンド
+  （`cargo fmt`・`clippy -D warnings`・`cargo test --all-features`）、
+  CHANGELOG・文書を同じPRで直すこと、脆弱性はGitHubの非公開の報告で
+  知らせることを書いた。穴埋めの見本ばかりで、`CONTRIBUTING.md`と合わない
+  `.github/PULL_REQUEST_TEMPLATE.md`は消した（PRに書くことは`CONTRIBUTING.md`に書いた）
 - プラグインの起動の途中で終了の合図（SIGTERM・Ctrl+C）を受けたら、起動を
   待たずにやめ、後片付け（子プロセス・コンテナ・KubernetesのJob・Secret）を
   して終わる（#775）。残りのプラグインは起動しない。今までは、起動し終えて
