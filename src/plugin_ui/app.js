@@ -328,18 +328,29 @@ function setWizardBusy(busy) {
   }
 }
 
+// Each Add is one attempt; answers to requests of an earlier attempt are not
+// shown.
+let attempt = 0;
+
 function startAdd(server) {
   if (wizardOpen) {
     return;
   }
   setWizardOpen(true);
+  const mine = ++attempt;
   element("wizard-server").textContent = server;
   element("wizard-log").textContent = "Reading the server from the registry…";
   element("wizard-question").hidden = true;
+  // Close would unlock Add while this attempt is still starting.
+  element("wizard-close").hidden = true;
+  element("wizard-cancel").hidden = false;
   element("wizard").hidden = false;
   const name = element("plugin-name").value.trim();
   setWizardBusy(true);
   api("/api/add/start", "POST", name ? { server, name } : { server }).then((answer) => {
+    if (mine !== attempt) {
+      return;
+    }
     setWizardBusy(false);
     showStep(answer);
   });
@@ -350,15 +361,36 @@ function sendAnswer(value) {
   if (wizardBusy || !currentQuestion) {
     return;
   }
+  const mine = attempt;
   setWizardBusy(true);
   api("/api/add/answer", "POST", { answer: value, question: currentQuestion }).then((answer) => {
+    if (mine !== attempt) {
+      return;
+    }
     setWizardBusy(false);
     showStep(answer);
   });
 }
 
 function cancelAdd() {
-  api("/api/add/cancel", "POST", {}).then(() => {
+  // Pressed again while cancelling, it would close a later attempt.
+  if (wizardBusy) {
+    return;
+  }
+  const mine = attempt;
+  setWizardBusy(true);
+  api("/api/add/cancel", "POST", {}).then((answer) => {
+    if (mine !== attempt) {
+      return;
+    }
+    setWizardBusy(false);
+    // Close only when mcp-rs has dropped the answers given so far.
+    if (answer.state !== "cancelled") {
+      const log = element("wizard-log");
+      log.textContent += "\nCould not cancel: " + (answer.error || "no answer") + ". Try again.";
+      return;
+    }
+    attempt += 1;
     element("wizard").hidden = true;
     currentQuestion = "";
     setWizardOpen(false);
