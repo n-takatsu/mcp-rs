@@ -1,17 +1,16 @@
 // mcp-rs plugin ui: lists the plugins and enables, disables or removes them.
-// The page's address holds a one-time token (/ui/<token>/); the API needs it
-// in the X-MCP-RS-Token header. Text from the config file is shown with
-// textContent only, never as HTML.
+// The session is in an HttpOnly cookie, set when the one-time address that
+// mcp-rs printed was opened. The API also needs the X-MCP-RS-UI header, which
+// pages of other origins cannot send without a CORS preflight. Text from the
+// config file is shown with textContent only, never as HTML.
 "use strict";
-
-const token = location.pathname.split("/")[2] || "";
 
 function api(path, method) {
   return fetch(path, {
     method: method || "GET",
-    headers: { "X-MCP-RS-Token": token },
+    headers: { "X-MCP-RS-UI": "1" },
     cache: "no-store",
-    credentials: "omit",
+    credentials: "same-origin",
   }).then(async (response) => {
     let body = {};
     try {

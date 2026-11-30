@@ -102,7 +102,8 @@ mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential s
 The page can change the config file, so mcp-rs keeps other sites from using it:
 
 - It listens on `127.0.0.1` only, on a free port chosen each time
-- Its address holds a one-time token (`http://127.0.0.1:<port>/ui/<token>/`), made anew each time. The page sends the token in a header with each request; other sites' pages cannot read it or send that header. Do not share the address while `ui` runs
+- The address it prints and opens (`http://127.0.0.1:<port>/ui/<code>/`) works once: opening it gives your browser a session in a cookie that pages cannot read (`HttpOnly`, `SameSite=Strict`), and moves it to `/ui/`. Someone who sees the address later (in the terminal, or in the arguments of the program that opens the browser) cannot use it. To open the page in another browser, run `ui` again. The code and the session are made anew each time
+- Each request of the page also sends a header that pages of other sites cannot send without asking first (a CORS preflight), which mcp-rs does not answer
 - Requests with another `Host` than `127.0.0.1:<port>` are refused (against DNS rebinding), and so are changes from another origin
 - The page loads nothing from other sites, runs no inline scripts, cannot be shown in another page's frame, and does not send its address to other sites (`Referrer-Policy: no-referrer`)
 
