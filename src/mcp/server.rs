@@ -885,7 +885,7 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner()) = version;
     }
 
-    /// `initialize`の応答を書き手に渡した後に呼ぶ（それより前に知らせを
+    /// `initialize`の応答を書き終えた後に、書き手が呼ぶ（それより前に知らせを
     /// 書かないように。PR #854のレビュー）
     fn mark_initialized(&self) {
         self.initialized
@@ -1904,7 +1904,7 @@ impl McpServer {
         // 応答を書くのは、このタスクだけ。ほかのタスクは、書き終えた行を
         // 渡すだけなので、書く途中で止められて行が壊れることもない
         let (responses, mut pending) =
-            tokio::sync::mpsc::channel::<String>(STDIO_MAX_PENDING_RESPONSES);
+            tokio::sync::mpsc::channel::<(String, bool)>(STDIO_MAX_PENDING_RESPONSES);
         // ツールの一覧が変わったら、`initialize`に答えた後なら、書き手が
         // `list_changed`を送る（#849）。応答と同じ書き手が書くので、行が混ざらない
         let mut tools_changed = self.registry.subscribe_tools_changed();
@@ -1914,9 +1914,11 @@ impl McpServer {
                 let mut output = output;
                 let mut changes_open = true;
                 loop {
-                    // 応答が待っていれば、知らせより先に書く（`initialize`の
-                    // 応答より先に知らせを書かない。PR #854のレビュー）
-                    let line = tokio::select! {
+                    // 応答が待っていれば、知らせより先に書く。2つ目は、
+                    // `initialize`の応答か。知らせを許すのは、それを書き
+                    // 終えた後（書き手だけが決めるので、応答より先に知らせを
+                    // 書かない。PR #854のレビュー）
+                    let (line, initialize) = tokio::select! {
                         biased;
                         line = pending.recv() => match line {
                             Some(line) => line,
@@ -1933,12 +1935,15 @@ impl McpServer {
                             if !session.initialized() {
                                 continue;
                             }
-                            TOOLS_LIST_CHANGED.to_string()
+                            (TOOLS_LIST_CHANGED.to_string(), false)
                         }
                     };
                     output.write_all(line.as_bytes()).await?;
                     output.write_all(b"\n").await?;
                     output.flush().await?;
+                    if initialize {
+                        session.mark_initialized();
+                    }
                 }
                 Ok::<(), std::io::Error>(())
             }
@@ -1990,15 +1995,14 @@ impl McpServer {
                     // 取り消しと同じロックの下で、応答を返すかを決める
                     let deliver = lock(&queue).finish_running();
                     if let (true, Ok(Some(text))) = (deliver, response) {
-                        let answered = initialize && !text.contains("\"error\"");
+                        // 応答の`error`の有無で決める（要求の`id`が"error"でも
+                        // 取り違えない。PR #854のレビュー）
+                        let answered = initialize
+                            && serde_json::from_str::<serde_json::Value>(&text)
+                                .is_ok_and(|value| value.get("error").is_none());
                         // 相手が出力を読まなければ、ここで待つ
-                        if responses.send(text).await.is_err() {
+                        if responses.send((text, answered)).await.is_err() {
                             return; // 書き手が止まった
-                        }
-                        // 応答を書き手に渡した後で、知らせを許す（書き手は
-                        // 応答を先に書く）
-                        if answered {
-                            session.mark_initialized();
                         }
                     }
                 }
@@ -2094,7 +2098,7 @@ impl McpServer {
                 // 相手が出力を読まなければ、ここで待つ。その間も、実行・書き出し
                 // のタスクが終われば、待たずにやめる（PR #765のレビュー）
                 tokio::select! {
-                    sent = responses.send(text) => {
+                    sent = responses.send((text, false)) => {
                         if sent.is_err() {
                             break; // 書き手が止まった。下でエラーを返す
                         }
