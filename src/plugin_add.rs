@@ -196,6 +196,80 @@ pub(crate) fn default_plugin_name(server: &str) -> String {
     collapsed.trim_matches('-').chars().take(64).collect()
 }
 
+/// npm・PyPIのパッケージの名前の形か。URL（`https://...`）・git
+/// （`github:user/repo`）等を通すと、版の固定とレジストリの確かめを
+/// 経ずに別のものを取れる（PR #845のレビュー）
+fn package_name_form(kind: &str, name: &str) -> bool {
+    let npm_part = |part: &str| {
+        part.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '~' | '-'))
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
+    };
+    match kind {
+        "npm" => {
+            name.len() <= 214
+                && match name.strip_prefix('@') {
+                    Some(scoped) => scoped
+                        .split_once('/')
+                        .is_some_and(|(scope, rest)| npm_part(scope) && npm_part(rest)),
+                    None => npm_part(name),
+                }
+        }
+        "pypi" => {
+            name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        }
+        _ => true,
+    }
+}
+
+/// レジストリが示す環境変数の名前のうち、プラグインを起動するプログラム
+/// （`docker`・`npx`・`uvx`等）の動きを変えるもの。コンテナのプラグインの
+/// 環境変数も、`docker`のプロセスを経て渡る（PR #845のレビュー）
+fn controls_the_launcher(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    const NAMES: &[&str] = &[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "GODEBUG",
+        "GOTRACEBACK",
+        "TMPDIR",
+        "KUBECONFIG",
+        "REGISTRY_AUTH_FILE",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "SHELL",
+        "COMSPEC",
+        "PATHEXT",
+        "PROMPT_COMMAND",
+    ];
+    const PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "BUILDX_",
+        "BUILDKIT_",
+        "CONTAINERS_",
+        "NPM_CONFIG_",
+        "NODE_",
+        "UV_",
+        "PIP_",
+        "PYTHON",
+        "GIT_",
+    ];
+    NAMES.contains(&name.as_str()) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// イメージ・パッケージの名前として、そのままコマンドに渡せるか。空白・
 /// 制御文字が無く、`-`で始まらない（`docker`等のオプションと取られない）
 fn usable_identifier(identifier: &str) -> bool {
@@ -257,7 +331,10 @@ fn runs_of(package: &Value) -> Result<Runs, String> {
     let kind = text(package, "registryType");
     let identifier = text(package, "identifier").trim();
     let version = text(package, "version").trim();
-    if !usable_identifier(identifier) || (!version.is_empty() && !usable_identifier(version)) {
+    if !usable_identifier(identifier)
+        || !package_name_form(kind, identifier)
+        || (!version.is_empty() && !usable_identifier(version))
+    {
         return Err(format!(
             "the registry gives a package name mcp-rs does not use: '{}'",
             printable(&shorten(identifier, MAX_DESCRIPTION_CHARS))
@@ -542,6 +619,13 @@ impl Collected {
     /// 環境変数を足す。起動のときと同じ比べ方（Windowsでは大文字・小文字を
     /// 区別しない）で、同じ名前の前の値を除く（PR #845のレビュー）
     fn put(&mut self, io: &mut dyn Prompt, name: &str, answer: Answer) {
+        if controls_the_launcher(name) {
+            io.say(&format!(
+                "{} was not added: it changes how the program that starts the plugin runs. Add it to env yourself if you need it.",
+                printable(name)
+            ));
+            return;
+        }
         let other = |existing: &String| !crate::plugin_proxy::same_env_name(existing, name);
         self.env.retain(|existing, _| other(existing));
         self.secrets.retain(|existing, _| other(existing));
@@ -939,8 +1023,10 @@ pub(crate) fn add(
     if !collected.secrets.is_empty() {
         // 聞いている間に、同じ名前のWordPress等の項目ができていれば、
         // 上書きしない（PR #845のレビュー）
+        // パスは引用符で囲まず、別に示す。シェルごとに引用の仕方が違うため
+        // （PR #845のレビュー）
         let keyring_set = format!(
-            "mcp-rs plugin keyring set {plugin} --config \"{}\"",
+            "mcp-rs plugin keyring set {plugin} --config <path>, with this config file as <path> (one argument, quoted as your shell needs): {}",
             path.display()
         );
         if let Ok(Some(PluginEntry::Other)) = plugin_entry(store, plugin) {
@@ -1058,10 +1144,30 @@ mod tests {
             }
         );
         // 既定と違うレジストリのパッケージは断る
-        assert!(runs_of(&serde_json::json!({
-            "registryType": "npm", "identifier": "x", "registryBaseUrl": "https://npm.example.com"
+        let err = runs_of(&serde_json::json!({
+            "registryType": "npm", "identifier": "x", "version": "1.0.0",
+            "registryBaseUrl": "https://npm.example.com"
         }))
-        .is_err());
+        .unwrap_err();
+        assert!(err.contains("not https://registry.npmjs.org"), "{err}");
+        // URL・gitの指定は、パッケージの名前として使わない
+        for (kind, identifier) in [
+            ("npm", "https://host/x.tgz"),
+            ("npm", "github:user/repo"),
+            ("npm", "@scope"),
+            ("pypi", "git+https://host/x"),
+            ("pypi", "x-"),
+        ] {
+            assert!(
+                runs_of(&serde_json::json!({
+                    "registryType": kind, "identifier": identifier, "version": "1.0.0"
+                }))
+                .is_err(),
+                "{kind} {identifier}"
+            );
+        }
+        assert!(package_name_form("npm", "@Scope/Old_Name.js"));
+        assert!(package_name_form("pypi", "mcp_server.x-1"));
         assert!(runs_of(&serde_json::json!({
             "registryType": "pypi", "identifier": "x", "version": "1.0", "registryBaseUrl": "https://pypi.org/"
         }))
@@ -1318,6 +1424,16 @@ mod tests {
         collected.put(&mut io, "HOME_TOKEN", fixed("${GITHUB_TOKEN}", false));
         assert!(collected.env.is_empty());
         assert!(io.shown.join("\n").contains("was not added"));
+        // 起動するプログラムの動きを変える名前は書かない
+        for name in [
+            "LD_PRELOAD",
+            "npm_config_registry",
+            "HTTPS_PROXY",
+            "UV_INDEX_URL",
+        ] {
+            collected.put(&mut io, name, fixed("x", false));
+        }
+        assert!(collected.env.is_empty());
         collected.put(&mut io, "API_KEY", fixed("a", false));
         collected.put(&mut io, "api_key", fixed("b", true));
         assert_eq!(collected.env.contains_key("API_KEY"), !cfg!(windows));
