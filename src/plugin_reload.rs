@@ -265,6 +265,7 @@ impl PluginReloader {
         // 起動する。PR #854のレビュー）。起動のすぐ後の1回目は、起動のときの
         // 失敗をすぐ繰り返さないよう、しない
         if !first {
+            let running = self.registry.names();
             let retry: Vec<PluginConfig> = wanted(&plugins)
                 .into_iter()
                 .filter(|config| {
@@ -273,6 +274,9 @@ impl PluginReloader {
                         .any(|(failed, _)| *failed == config.name)
                 })
                 .filter(|config| changes.start.iter().all(|start| start.name != config.name))
+                // 動いているもの（起動のときの「同じ名前が2つ」の知らせ等）は、
+                // 起動し直さない（PR #854のレビュー）
+                .filter(|config| !running.contains(&handler_name(&config.name)))
                 .collect();
             if !retry.is_empty() {
                 info!(
