@@ -10,8 +10,7 @@ MCP-RSプロジェクトでは、効率的で一貫性のあるプルリクエ�
 
 これらのファイルは**固定名**で管理し、PR作成時に内容を更新します：
 
-1. **`.github/PULL_REQUEST_TEMPLATE.md`** - GitHubのデフォルトPRテンプレート
-2. **`PR_DESCRIPTION.md`** - PR説明の詳細版（プロジェクトルート）
+1. **`PR_DESCRIPTION.md`** - PR説明の詳細版（プロジェクトルート）
 
 ## 禁止事項
 
@@ -45,7 +44,7 @@ git pull origin develop
 ## 2. PR作成時
 
 1. `PR_DESCRIPTION.md` を該当PR向けに完全更新
-2. GitHubでPRを作成（`.github/PULL_REQUEST_TEMPLATE.md` が自動適用）
+2. GitHubでPRを作成（PRに書くことは[CONTRIBUTING.md](../CONTRIBUTING.md)を参照）
 3. `PR_DESCRIPTION.md` の内容をPR説明にコピー&ペースト
 
 ## 3. マージ後の整理
