@@ -173,7 +173,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 開発: Claude CodeがPRを作るときの決まりを`.claude/CLAUDE.md`に書いた
   （#833）。1つの機能（実装・テスト・文書）と、関連する小さなIssueは1つのPRに
   まとめ、ドラフトで開いてからReadyにし、指摘はまとめて直して1回でpushする。
-  CodeRabbitのレビューの回数（リポジトリ全体で1時間に10回まで）を減らすため。
+  CodeRabbitのレビューの回数（開発者ごと・リポジトリごとの1時間あたりの枠）を
+  減らすため。
   `.coderabbit.yaml`を足し、レビューを日本語にし、ドラフトはレビューせず、
   `.claude/CLAUDE.md`をレビューの基準にした。`CONTRIBUTING.md`のPRの大きさの
   基準も合わせた
