@@ -263,9 +263,26 @@ impl PluginReloader {
 
     /// 止める・起動する
     async fn apply(&mut self, changes: Changes, stop: impl std::future::Future<Output = ()>) {
+        // 起動し直すものは、一覧の位置を残す（同じ名前のツールが別の
+        // プラグインにもあるとき、どちらが使われるかを変えない。PR #854の
+        // レビュー）。止めている間の呼び出しは、動いていないと答える
+        let restarting: std::collections::HashSet<&str> = changes
+            .start
+            .iter()
+            .map(|config| config.name.as_str())
+            .collect();
         for name in &changes.stop {
             self.plugin_failures.retain(|(failed, _)| failed != name);
-            if let Some(handler) = self.registry.remove(&handler_name(name)) {
+            let handler = if restarting.contains(name.as_str()) {
+                self.registry
+                    .snapshot()
+                    .iter()
+                    .find(|(registered, _)| *registered == handler_name(name))
+                    .map(|(_, handler)| handler.clone())
+            } else {
+                self.registry.remove(&handler_name(name))
+            };
+            if let Some(handler) = handler {
                 handler.shutdown().await;
                 info!("Plugin '{}' was stopped: its [[plugins]] changed", name);
             }
@@ -279,8 +296,17 @@ impl PluginReloader {
         if self.warn_read_only {
             warn_untrusted_read_only_plugins(&started).await;
         }
+        let started_names: std::collections::HashSet<String> =
+            started.iter().map(|(name, _)| name.clone()).collect();
         for (name, handler) in started {
+            // 同じ名前があれば、その位置で置き換える
             self.registry.add(handler_name(&name), handler);
+        }
+        // 起動し直せなかったものは、一覧から外す
+        for name in &changes.stop {
+            if restarting.contains(name.as_str()) && !started_names.contains(name) {
+                self.registry.remove(&handler_name(name));
+            }
         }
         for failure in failures {
             self.plugin_failures
@@ -453,6 +479,64 @@ mod tests {
         );
         assert!(plugins_of("", &path).unwrap().is_empty());
         assert!(plugins_of("[[plugins]\n", &path).is_err());
+    }
+
+    /// 止めたことを覚える、ツールの無いハンドラー
+    struct Dummy(Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl McpHandler for Dummy {
+        async fn initialize(
+            &self,
+            _params: crate::mcp::InitializeParams,
+        ) -> Result<serde_json::Value, crate::mcp::McpError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn list_tools(&self) -> Result<Vec<crate::mcp::Tool>, crate::mcp::McpError> {
+            Ok(vec![])
+        }
+        async fn call_tool(
+            &self,
+            _params: crate::mcp::ToolCallParams,
+        ) -> Result<serde_json::Value, crate::mcp::McpError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn list_resources(&self) -> Result<Vec<crate::mcp::Resource>, crate::mcp::McpError> {
+            Ok(vec![])
+        }
+        async fn read_resource(
+            &self,
+            _params: crate::mcp::ResourceReadParams,
+        ) -> Result<serde_json::Value, crate::mcp::McpError> {
+            Ok(serde_json::json!({}))
+        }
+        async fn shutdown(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// 起動し直すものは、止めてから同じ位置に置き直す。起動し直せなければ
+    /// 一覧から外す。ほかのものの位置は変えない（PR #854のレビュー）
+    #[tokio::test]
+    async fn test_restart_keeps_the_order() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut reloader, registry) = reloader(folder.path(), NO_PLUGINS);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        registry.add("plugin:a".to_string(), Arc::new(Dummy(stopped.clone())));
+        registry.add("plugin:b".to_string(), Arc::new(Dummy(Arc::default())));
+        reloader.applied = vec![plugin("a", "x"), plugin("b", "y")];
+        let changes = changes(
+            &reloader.applied.clone(),
+            &[plugin("a", "mcp-rs-no-such-command-849"), plugin("b", "y")],
+        );
+        reloader.apply(changes, std::future::pending()).await;
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(registry.names(), vec!["plugin:b".to_string()]);
+        assert!(registry
+            .status()
+            .plugin_failures
+            .iter()
+            .any(|(name, _)| name == "a"));
     }
 
     /// 止めると、確かめるのをやめる
