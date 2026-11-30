@@ -190,6 +190,9 @@ function element(id) {
   return document.getElementById(id);
 }
 
+// Only the answer to the latest search is shown.
+let latestSearch = 0;
+
 function search() {
   const words = element("search-words").value.trim();
   const results = element("results");
@@ -199,7 +202,11 @@ function search() {
   }
   element("search-message").textContent = "Searching…";
   results.replaceChildren();
+  const request = ++latestSearch;
   api("/api/registry?q=" + encodeURIComponent(words)).then((answer) => {
+    if (request !== latestSearch) {
+      return;
+    }
     if (answer.error) {
       element("search-message").textContent = answer.error;
       return;
@@ -262,6 +269,9 @@ function showStep(answer) {
   if (answer.error) {
     lines.push("Error: " + answer.error);
   }
+  if (answer.notice) {
+    lines.push(answer.notice);
+  }
   if (answer.state === "done") {
     lines.push("Done.");
   }
@@ -273,11 +283,13 @@ function showStep(answer) {
   element("wizard-cancel").hidden = finished;
   element("wizard-close").hidden = !finished;
   if (finished) {
-    if (answer.state === "done") {
-      load();
-    }
+    // Also after a failure: the config file may have been written before
+    // storing the secret values failed.
+    load();
+    currentQuestion = "";
     return;
   }
+  currentQuestion = answer.question.id || "";
   element("question-text").textContent = answer.question.text;
   const choice = answer.question.yes_no !== null && answer.question.yes_no !== undefined;
   element("question-choice").hidden = !choice;
@@ -292,8 +304,13 @@ function showStep(answer) {
   }
 }
 
+// The question being answered; the answer is used only for this question.
+let currentQuestion = "";
+let wizardBusy = false;
+
 function setWizardBusy(busy) {
-  for (const id of ["question-send", "question-yes", "question-no", "wizard-cancel"]) {
+  wizardBusy = busy;
+  for (const id of ["question-send", "question-yes", "question-no", "wizard-cancel", "question-input"]) {
     element(id).disabled = busy;
   }
 }
@@ -312,8 +329,12 @@ function startAdd(server) {
 }
 
 function sendAnswer(value) {
+  // Enter pressed again while sending would answer the next question.
+  if (wizardBusy || !currentQuestion) {
+    return;
+  }
   setWizardBusy(true);
-  api("/api/add/answer", "POST", { answer: value }).then((answer) => {
+  api("/api/add/answer", "POST", { answer: value, question: currentQuestion }).then((answer) => {
     setWizardBusy(false);
     showStep(answer);
   });

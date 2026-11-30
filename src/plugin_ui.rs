@@ -103,6 +103,7 @@ pub(crate) struct Wizard {
 
 /// 画面に出す質問
 struct Question {
+    id: String,
     text: String,
     hidden: bool,
     /// はい・いいえの質問なら、その既定
@@ -115,11 +116,42 @@ struct Replay<'a> {
     next: usize,
     shown: Vec<String>,
     pending: Option<Question>,
+    /// 最後の答えが、画面に出したどの質問への答えか（質問の`id`）。動かし
+    /// 直したときの質問がそれと違えば、答えを使わない
+    expect: Option<String>,
+    /// `expect`と違う質問だった
+    mismatch: bool,
+}
+
+/// 質問の`id`。それまでに出したものと質問から作る（秘密の値は含まない）。
+/// 同じ答えで動かし直して同じ質問になれば同じ`id`
+fn question_id(shown: &[String], question: &str) -> String {
+    let mut text = shown.join("\n");
+    text.push('\n');
+    text.push_str(question);
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 impl Replay<'_> {
     fn take(&mut self, question: &str, hidden: bool) -> std::io::Result<Zeroizing<String>> {
         if let Some(answer) = self.answers.get(self.next) {
+            // 画面が答えた質問と、今の質問が同じかを確かめる。二重に送られた
+            // 答え・古い画面からの答え・設定ファイルが変わって中身の変わった
+            // 確かめに、答えを使わない（PR #848のレビュー）
+            if self.next + 1 == self.answers.len() {
+                if let Some(expected) = &self.expect {
+                    if !same_secret(&question_id(&self.shown, question), expected) {
+                        self.mismatch = true;
+                        return Err(std::io::Error::other(
+                            "the question changed after it was shown",
+                        ));
+                    }
+                }
+            }
             self.next += 1;
             // 答えた質問も、流れが分かるように出す。秘密の値は出さない
             self.shown.push(if hidden {
@@ -138,6 +170,7 @@ impl Replay<'_> {
             None
         };
         self.pending = Some(Question {
+            id: question_id(&self.shown, question),
             text: question.to_string(),
             hidden,
             yes_no,
@@ -190,12 +223,18 @@ fn printable_lines(text: &str) -> String {
 
 /// 入れる処理を、これまでの答えで初めから動かす。答えが足りなければ
 /// 次の質問を、終われば結果を返す。終わったら（成功・失敗とも）`true`
-fn step(state: &UiState, wizard: &mut Wizard) -> (serde_json::Value, bool) {
+fn step(
+    state: &UiState,
+    wizard: &mut Wizard,
+    expect: Option<String>,
+) -> (serde_json::Value, bool, bool) {
     let mut io = Replay {
         answers: &wizard.answers,
         next: 0,
         shown: Vec::new(),
         pending: None,
+        expect,
+        mismatch: false,
     };
     let host = CachedHost {
         inner: &*state.machine,
@@ -211,6 +250,9 @@ fn step(state: &UiState, wizard: &mut Wizard) -> (serde_json::Value, bool) {
     );
     wizard.digests = host.digests.into_inner();
     let messages: Vec<String> = io.shown.iter().map(|m| printable_lines(m)).collect();
+    if io.mismatch {
+        return (serde_json::Value::Null, false, true);
+    }
     match (result, io.pending) {
         (Err(_), Some(question)) => (
             serde_json::json!({
@@ -218,16 +260,19 @@ fn step(state: &UiState, wizard: &mut Wizard) -> (serde_json::Value, bool) {
                 "plugin": printable(&wizard.plugin),
                 "messages": messages,
                 "question": {
+                    "id": question.id,
                     "text": printable_lines(question.text.trim_end()),
                     "hidden": question.hidden,
                     "yes_no": question.yes_no,
                 },
             }),
             false,
+            false,
         ),
         (Ok(()), _) => (
             serde_json::json!({ "state": "done", "messages": messages }),
             true,
+            false,
         ),
         (Err(e), None) => (
             serde_json::json!({
@@ -236,6 +281,7 @@ fn step(state: &UiState, wizard: &mut Wizard) -> (serde_json::Value, bool) {
                 "error": printable_lines(&e.to_string()),
             }),
             true,
+            false,
         ),
     }
 }
@@ -252,22 +298,40 @@ pub(crate) fn start_wizard(
         answers: Vec::new(),
         digests: HashMap::new(),
     };
-    let (answer, finished) = step(state, &mut wizard);
+    let (answer, finished, _) = step(state, &mut wizard, None);
     let mut slot = state.wizard.lock().unwrap_or_else(|e| e.into_inner());
     *slot = if finished { None } else { Some(wizard) };
     answer
 }
 
 /// 今の質問に答える
-fn answer_wizard(state: &UiState, answer: Zeroizing<String>) -> Option<serde_json::Value> {
+/// 今の質問に答える。`question`は、画面に出した質問の`id`。今の質問と
+/// 違えば答えを使わず、今の質問を、そのことを添えて返す
+fn answer_wizard(
+    state: &UiState,
+    answer: Zeroizing<String>,
+    question: String,
+) -> Option<serde_json::Value> {
     let mut slot = state.wizard.lock().unwrap_or_else(|e| e.into_inner());
     let wizard = slot.as_mut()?;
     wizard.answers.push(answer);
-    let (answer, finished) = step(state, wizard);
+    let (mut reply, mut finished, mismatch) = step(state, wizard, Some(question));
+    if mismatch {
+        wizard.answers.pop();
+        (reply, finished, _) = step(state, wizard, None);
+        if let Some(object) = reply.as_object_mut() {
+            object.insert(
+                "notice".to_string(),
+                serde_json::Value::String(
+                    "The question changed after it was shown (or the answer was sent twice), so the answer was not used. Check the question again.".to_string(),
+                ),
+            );
+        }
+    }
     if finished {
         *slot = None;
     }
-    Some(answer)
+    Some(reply)
 }
 
 impl UiState {
@@ -522,11 +586,12 @@ async fn registry_or_add(
             }
         }
         (Method::POST, "add", ["answer"]) => {
-            let Some(answer) = text("answer") else {
+            let (Some(answer), Some(question)) = (text("answer"), text("question")) else {
                 return refuse(StatusCode::BAD_REQUEST);
             };
             let answer = Zeroizing::new(answer.trim().to_string());
-            let result = tokio::task::spawn_blocking(move || answer_wizard(&state, answer)).await;
+            let result =
+                tokio::task::spawn_blocking(move || answer_wizard(&state, answer, question)).await;
             match result {
                 Ok(Some(answer)) => json(StatusCode::OK, answer),
                 Ok(None) => json(
@@ -949,7 +1014,15 @@ command = \"x\"
         })
     }
 
-    async fn answer(state: &Arc<UiState>, value: &str) -> serde_json::Value {
+    async fn answer(
+        state: &Arc<UiState>,
+        value: &str,
+        question: &serde_json::Value,
+    ) -> serde_json::Value {
+        answer_to(state, value, question["question"]["id"].as_str().unwrap()).await
+    }
+
+    async fn answer_to(state: &Arc<UiState>, value: &str, id: &str) -> serde_json::Value {
         let request = Request::builder()
             .method(Method::POST)
             .uri("/api/add/answer")
@@ -957,7 +1030,7 @@ command = \"x\"
             .header(TOKEN_HEADER, TOKEN)
             .header("origin", "http://127.0.0.1:4567")
             .body(Body::from(
-                serde_json::json!({ "answer": value }).to_string(),
+                serde_json::json!({ "answer": value, "question": id }).to_string(),
             ))
             .unwrap();
         let response = router(state.clone()).oneshot(request).await.unwrap();
@@ -977,13 +1050,20 @@ command = \"x\"
             .as_str()
             .unwrap()
             .contains("not isolated"));
-        let second = answer(&state, "y").await;
+        // 二重に送った答え（同じ質問への2回目）は使わない（PR #848のレビュー）
+        let second = answer(&state, "y", &first).await;
+        let again = answer(&state, "y", &first).await;
+        assert!(
+            again["notice"].as_str().unwrap().contains("not used"),
+            "{again}"
+        );
+        assert_eq!(again["question"]["id"], second["question"]["id"]);
         assert_eq!(second["question"]["hidden"], true, "{second}");
         assert!(second["question"]["text"]
             .as_str()
             .unwrap()
             .contains("API_KEY"));
-        let third = answer(&state, "s3cret-value").await;
+        let third = answer(&state, "s3cret-value", &second).await;
         assert!(!third.to_string().contains("s3cret-value"), "{third}");
         assert_eq!(third["question"]["yes_no"], true, "{third}");
         assert!(third["messages"]
@@ -991,7 +1071,7 @@ command = \"x\"
             .unwrap()
             .iter()
             .any(|m| m.as_str().unwrap().contains("[[plugins]]\n")));
-        let done = answer(&state, "y").await;
+        let done = answer(&state, "y", &third).await;
         assert_eq!(done["state"], "done", "{done}");
         assert!(!done.to_string().contains("s3cret-value"));
         let written = std::fs::read_to_string(&state.path).unwrap();
@@ -1004,7 +1084,7 @@ command = \"x\"
             .uri("/api/add/answer")
             .header("host", "127.0.0.1:4567")
             .header(TOKEN_HEADER, TOKEN)
-            .body(Body::from(r#"{"answer":"y"}"#))
+            .body(Body::from(r#"{"answer":"y","question":"x"}"#))
             .unwrap();
         let response = router(state.clone()).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1016,7 +1096,11 @@ command = \"x\"
         let (_folder, state) = state();
         let first = start_wizard(&state, npm_server(), "files".to_string());
         assert_eq!(first["state"], "question");
-        let declined = answer(&state, "n").await;
+        // 違う質問への答えは使わない
+        let other = answer_to(&state, "n", "0000").await;
+        assert_eq!(other["state"], "question", "{other}");
+        assert!(other["notice"].is_string(), "{other}");
+        let declined = answer(&state, "n", &first).await;
         assert_eq!(declined["state"], "failed", "{declined}");
         assert_eq!(std::fs::read_to_string(&state.path).unwrap(), CONFIG);
         let (status, _, _) = send(&state, Method::POST, "/api/add/cancel", &[HOST]).await;
