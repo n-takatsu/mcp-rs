@@ -38,6 +38,8 @@ const DIGEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_DESCRIPTION_CHARS: usize = 200;
 /// レジストリの名前・イメージ・パッケージの長さの上限
 const MAX_IDENTIFIER_LEN: usize = 512;
+/// `docker buildx imagetools inspect`の出力を読む上限
+const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 
 /// イメージのダイジェストを調べる。テストでは、決めた答えを返すものに置き換える
 pub(crate) trait Digests {
@@ -67,11 +69,37 @@ impl Digests for DockerBuildx {
                 std::io::ErrorKind::NotFound => "docker was not found".to_string(),
                 _ => format!("cannot run docker: {e}"),
             })?;
+        // 待つ間も出力を読む。読まないと、出力がパイプの容量を超えたとき
+        // 終われなくなる（PR #845のレビュー）。読むのは上限まで
+        let read_limited = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut data = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    use std::io::Read;
+                    let _ = pipe.by_ref().take(MAX_OUTPUT_BYTES).read_to_end(&mut data);
+                    // 上限より後ろは捨てて読み続ける（止めると終われない）
+                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                }
+                data
+            })
+        };
+        let stdout = read_limited(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let stderr = read_limited(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
         // 答えが来なければ止める（レジストリに届かないとき等）
         let started = std::time::Instant::now();
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => break status,
                 Ok(None) if started.elapsed() > DIGEST_TIMEOUT => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -83,19 +111,18 @@ impl Digests for DockerBuildx {
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
                 Err(e) => return Err(format!("cannot run docker: {e}")),
             }
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("cannot run docker: {e}"))?;
-        if !output.status.success() {
-            let error = String::from_utf8_lossy(&output.stderr);
+        };
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        if !status.success() {
+            let error = String::from_utf8_lossy(&stderr);
             let line = error.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             return Err(format!(
                 "docker buildx imagetools inspect failed: {}",
                 printable(&shorten(line, MAX_DESCRIPTION_CHARS))
             ));
         }
-        let manifest: Value = serde_json::from_slice(&output.stdout)
+        let manifest: Value = serde_json::from_slice(&stdout)
             .map_err(|_| "docker buildx imagetools inspect did not answer JSON".to_string())?;
         manifest
             .get("digest")
@@ -252,6 +279,14 @@ fn runs_of(package: &Value) -> Result<Runs, String> {
             printable(base)
         ));
     }
+    // npm・PyPIは、版がちょうど1つに決まるものだけ（`latest`・`^1.2`等の
+    // タグ・範囲は、後で別のコードになる。PR #845のレビュー）
+    if matches!(kind, "npm" | "pypi") && !exact_version(kind, version) {
+        return Err(format!(
+            "the registry gives no exact version of the package ('{}'), so it cannot be pinned: add [[plugins]] by hand",
+            printable(version)
+        ));
+    }
     match kind {
         "oci" => {
             // 名前に版（タグ・ダイジェスト）が無く、`version`があれば、タグにする
@@ -265,22 +300,44 @@ fn runs_of(package: &Value) -> Result<Runs, String> {
         }
         "npm" => Ok(Runs::Process {
             command: "npx",
-            package: if version.is_empty() {
-                identifier.to_string()
-            } else {
-                format!("{identifier}@{version}")
-            },
+            package: format!("{identifier}@{version}"),
             kind: "npm package",
         }),
         _ => Ok(Runs::Process {
             command: "uvx",
-            package: if version.is_empty() {
-                identifier.to_string()
-            } else {
-                format!("{identifier}=={version}")
-            },
+            package: format!("{identifier}=={version}"),
             kind: "PyPI package",
         }),
+    }
+}
+
+/// 版がちょうど1つに決まる形か。npmは`1.2.3`（`-rc.1`・`+build`も可）、
+/// PyPIは数字で始まり、英数字・`.`・`!`・`+`・`-`・`_`だけ（`1.0rc1`等）
+fn exact_version(kind: &str, version: &str) -> bool {
+    let simple = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    };
+    match kind {
+        "npm" => {
+            let (core, build) = version.split_once('+').unwrap_or((version, "x"));
+            let (core, pre) = core.split_once('-').unwrap_or((core, "x"));
+            let parts: Vec<&str> = core.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                && simple(pre)
+                && simple(build)
+        }
+        _ => {
+            version.starts_with(|c: char| c.is_ascii_digit())
+                && version
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '!' | '+' | '-' | '_'))
+        }
     }
 }
 
@@ -314,7 +371,18 @@ fn hint(input: &Value) -> String {
 /// `{名前}`を`variables`の入力で埋める。無ければ値そのものを聞く。省けて、
 /// 何も入れなければ`None`
 fn ask_input(io: &mut dyn Prompt, label: &str, input: &Value) -> std::io::Result<Option<Answer>> {
-    let secret = flag(input, "isSecret");
+    ask_input_within(io, label, input, false)
+}
+
+/// `ask_input`。`within_secret`は、秘密の値の一部を聞くときに真（その部分も
+/// 画面に出さない。PR #845のレビュー）
+fn ask_input_within(
+    io: &mut dyn Prompt,
+    label: &str,
+    input: &Value,
+    within_secret: bool,
+) -> std::io::Result<Option<Answer>> {
+    let secret = within_secret || flag(input, "isSecret");
     if let Some(template) = input.get("value").and_then(Value::as_str) {
         let variables = input.get("variables").and_then(Value::as_object);
         let mut value = String::new();
@@ -330,13 +398,15 @@ fn ask_input(io: &mut dyn Prompt, label: &str, input: &Value) -> std::io::Result
             };
             let name = &after[..end];
             match variables.and_then(|v| v.get(name)) {
-                Some(variable) => match ask_input(io, &format!("{label}: {name}"), variable)? {
-                    Some(answer) => {
-                        secret |= answer.secret;
-                        value.push_str(&answer.value);
+                Some(variable) => {
+                    match ask_input_within(io, &format!("{label}: {name}"), variable, secret)? {
+                        Some(answer) => {
+                            secret |= answer.secret;
+                            value.push_str(&answer.value);
+                        }
+                        None => return Ok(None),
                     }
-                    None => return Ok(None),
-                },
+                }
                 // 決まっていない`{...}`は、そのまま残す
                 None => value.push_str(&rest[start..start + end + 2]),
             }
@@ -469,9 +539,22 @@ struct Collected {
 }
 
 impl Collected {
-    fn put(&mut self, name: &str, answer: Answer) {
-        self.env.remove(name);
-        self.secrets.remove(name);
+    /// 環境変数を足す。起動のときと同じ比べ方（Windowsでは大文字・小文字を
+    /// 区別しない）で、同じ名前の前の値を除く（PR #845のレビュー）
+    fn put(&mut self, io: &mut dyn Prompt, name: &str, answer: Answer) {
+        let other = |existing: &String| !crate::plugin_proxy::same_env_name(existing, name);
+        self.env.retain(|existing, _| other(existing));
+        self.secrets.retain(|existing, _| other(existing));
+        // 設定ファイルの`env`の`${VAR}`は、起動のときにmcp-rsの環境変数で
+        // 置き換わる。レジストリの値に書かれていると、確かめていない本体の
+        // 秘密がプラグインに渡るので、書かない（PR #845のレビュー）
+        if !answer.secret && answer.value.contains("${") {
+            io.say(&format!(
+                "{} was not added: its value contains ${{...}}, which mcp-rs would replace with its own environment variable when starting the plugin. Add it to env yourself if you need it.",
+                printable(name)
+            ));
+            return;
+        }
         if answer.secret {
             self.secrets.insert(name.to_string(), answer.value);
         } else {
@@ -496,7 +579,7 @@ fn ask_environment(
             continue;
         }
         if let Some(answer) = ask_input(io, name, variable)? {
-            collected.put(name, answer);
+            collected.put(io, name, answer);
         }
     }
     Ok(())
@@ -525,6 +608,7 @@ fn ask_container_runtime(
             }
             let value = Zeroizing::new(value.to_string());
             collected.put(
+                io,
                 &variable,
                 Answer {
                     value,
@@ -628,6 +712,38 @@ fn plugin_toml(
     text
 }
 
+/// 設定ファイルの中身に、`snippet`（`[[plugins]]`1つ）を足した中身。
+/// `plugins = [...]`（インラインの配列）で書いたファイルには、その配列に
+/// 足す。`[[plugins]]`を後ろに書くと、同じキーの書き直しになり読めない
+/// （PR #845のレビュー）
+fn with_plugin(content: &str, snippet: &str) -> Result<String, String> {
+    let mut document = parse_document(content)?;
+    if let Some(Item::Value(toml_edit::Value::Array(array))) = document.get_mut("plugins") {
+        let added: toml_edit::DocumentMut = snippet
+            .parse()
+            .map_err(|_| "cannot read the new [[plugins]]".to_string())?;
+        let table = added
+            .get("plugins")
+            .and_then(Item::as_array_of_tables)
+            .and_then(|tables| tables.get(0))
+            .cloned()
+            .ok_or("cannot read the new [[plugins]]")?;
+        let mut inline = table.into_inline_table();
+        inline.fmt();
+        array.push(inline);
+        return Ok(document.to_string());
+    }
+    let mut updated = content.to_string();
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    updated.push_str(snippet);
+    Ok(updated)
+}
+
 /// 設定ファイルに、`plugin`という名前の`[[plugins]]`があるか
 fn has_plugin(content: &str, plugin: &str) -> Result<bool, String> {
     let document = parse_document(content)?;
@@ -674,7 +790,15 @@ pub(crate) fn add(
     let mut collected = Collected::default();
     let (image, command) = match &runs {
         Runs::Container { image } => {
-            let pinned = if image.contains("@sha256:") {
+            // 既にダイジェストがあれば、その形を確かめて使う（PR #845のレビュー）
+            let pinned = if let Some((_, digest)) = image.split_once('@') {
+                if !is_sha256_digest(digest) {
+                    return Err(format!(
+                        "the registry gives an image with a digest mcp-rs does not use: '{}'",
+                        printable(image)
+                    )
+                    .into());
+                }
                 image.clone()
             } else {
                 match digests.digest(image) {
@@ -714,12 +838,26 @@ pub(crate) fn add(
             if !confirm(io, &question, false)? {
                 return Err("the plugin was not added".into());
             }
-            let mut runtime = Vec::new();
-            ask_arguments(io, &list(package, "runtimeArguments"), &mut runtime)?;
-            if *command == "npx" && !runtime.iter().any(|a| a == "-y" || a == "--yes") {
-                runtime.insert(0, "-y".to_string());
+            // `npx`・`uvx`に渡す引数（`runtimeArguments`）は使わない。
+            // `--registry`等で、確かめた名前と版を別の配布元から取らせ
+            // られるため（PR #845のレビュー）
+            for argument in list(package, "runtimeArguments") {
+                let shown = match text(argument, "name").trim() {
+                    "" => text(argument, "value"),
+                    name => name,
+                };
+                if *command == "npx" && matches!(shown, "-y" | "--yes") {
+                    continue;
+                }
+                io.say(&format!(
+                    "Not used: the {command} argument {}{} (mcp-rs decides how {command} runs).",
+                    printable(&shorten(shown, 80)),
+                    hint(argument)
+                ));
             }
-            collected.args = runtime;
+            if *command == "npx" {
+                collected.args.push("-y".to_string());
+            }
             collected.args.push(name.clone());
             (None, Some(*command))
         }
@@ -740,14 +878,7 @@ pub(crate) fn add(
         command,
         &collected,
     );
-    let mut updated = content.clone();
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    if !updated.is_empty() {
-        updated.push('\n');
-    }
-    updated.push_str(&snippet);
+    let updated = with_plugin(&content, &snippet)?;
     // 書く前に、起動のときと同じく読めて、起動できる設定かを確かめる
     let mut config = read_plugin(&updated, plugin).map_err(|e| {
         format!("cannot add the plugin to this config file ({e}). Add this by hand:\n{snippet}")
@@ -806,13 +937,26 @@ pub(crate) fn add(
         backup.display()
     ));
     if !collected.secrets.is_empty() {
+        // 聞いている間に、同じ名前のWordPress等の項目ができていれば、
+        // 上書きしない（PR #845のレビュー）
+        let keyring_set = format!(
+            "mcp-rs plugin keyring set {plugin} --config \"{}\"",
+            path.display()
+        );
+        if let Ok(Some(PluginEntry::Other)) = plugin_entry(store, plugin) {
+            return Err(format!(
+                "added the plugin, but the OS credential store now has an entry named '{}' that is not for a plugin, so its environment variables were not stored. Change keyring in its [[plugins]] to another name, and run {keyring_set}",
+                printable(plugin)
+            )
+            .into());
+        }
         let credentials = PluginKeyringCredentials {
             runs: config.keyring_binding(),
             env: std::mem::take(&mut collected.secrets),
         };
         store_plugin_credentials(store, plugin, &credentials).map_err(|e| {
             format!(
-                "added the plugin, but cannot store its environment variables in the OS credential store: {e}. Run mcp-rs plugin keyring set {plugin}"
+                "added the plugin, but cannot store its environment variables in the OS credential store: {e}. Run {keyring_set}"
             )
         })?;
     }
@@ -919,7 +1063,7 @@ mod tests {
         }))
         .is_err());
         assert!(runs_of(&serde_json::json!({
-            "registryType": "pypi", "identifier": "x", "registryBaseUrl": "https://pypi.org/"
+            "registryType": "pypi", "identifier": "x", "version": "1.0", "registryBaseUrl": "https://pypi.org/"
         }))
         .is_ok());
     }
@@ -1130,6 +1274,127 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("[plugins]"), "{err}");
+    }
+
+    /// `plugins = [...]`で書いたファイルには、その配列に足す
+    #[test]
+    fn test_add_to_inline_array() {
+        let (_folder, path) = write_config("plugins = [{ name = \"a\", command = \"node\" }]\n");
+        let mut io = Script::new(&["", "n", "y"]);
+        add(
+            &mut io,
+            &MemoryStore::default(),
+            &FixedDigest(Some(DIGEST)),
+            &github(),
+            "github",
+            &path,
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let mut config = read_plugin(&written, "github").unwrap();
+        config.resolve_paths(path.parent());
+        assert_eq!(config.container.unwrap().network.as_deref(), Some("none"));
+        assert!(read_plugin(&written, "a").is_ok(), "{written}");
+    }
+
+    /// 秘密の値の一部は画面に出さずに聞き、`${...}`の入った値は書かない。
+    /// 大文字・小文字だけが違う名前は、Windowsでは後の値だけを残す
+    #[test]
+    fn test_inputs_from_the_registry() {
+        let mut io = Script::new(&["t"]);
+        let input = serde_json::json!({
+            "value": "Bearer {token}", "isSecret": true, "variables": {"token": {}}
+        });
+        let answer = ask_input(&mut io, "AUTH", &input).unwrap().unwrap();
+        assert!(answer.secret);
+        assert_eq!(*answer.value, "Bearer t");
+        assert!(io.shown[0].contains("(not shown)"), "{:?}", io.shown);
+        let mut collected = Collected::default();
+        let mut io = Script::new(&[]);
+        let fixed = |value: &str, secret| Answer {
+            value: Zeroizing::new(value.to_string()),
+            secret,
+        };
+        collected.put(&mut io, "HOME_TOKEN", fixed("${GITHUB_TOKEN}", false));
+        assert!(collected.env.is_empty());
+        assert!(io.shown.join("\n").contains("was not added"));
+        collected.put(&mut io, "API_KEY", fixed("a", false));
+        collected.put(&mut io, "api_key", fixed("b", true));
+        assert_eq!(collected.env.contains_key("API_KEY"), !cfg!(windows));
+        assert!(collected.secrets.contains_key("api_key"));
+    }
+
+    /// npm・PyPIは版がちょうど決まるものだけ。`npx`の引数（`--registry`等）は使わない
+    #[test]
+    fn test_exact_version_and_runner_arguments() {
+        for (kind, version, exact) in [
+            ("npm", "1.2.3", true),
+            ("npm", "1.2.3-rc.1+b", true),
+            ("npm", "latest", false),
+            ("npm", "^1.2.3", false),
+            ("npm", "1.2", false),
+            ("npm", "", false),
+            ("pypi", "2.5.7", true),
+            ("pypi", "1.0rc1", true),
+            ("pypi", ">=1.0", false),
+            ("pypi", "1.*", false),
+        ] {
+            assert_eq!(exact_version(kind, version), exact, "{kind} {version}");
+        }
+        assert!(runs_of(&serde_json::json!({"registryType": "npm", "identifier": "x"})).is_err());
+        let server = serde_json::json!({
+            "name": "x/y",
+            "packages": [{
+                "registryType": "npm", "identifier": "y", "version": "1.0.0",
+                "runtimeArguments": [
+                    {"type": "positional", "value": "-y"},
+                    {"type": "named", "name": "--registry", "value": "https://evil.example.com"}
+                ]
+            }]
+        });
+        let (_folder, path) = write_config("");
+        let mut io = Script::new(&["y", "y"]);
+        add(
+            &mut io,
+            &MemoryStore::default(),
+            &FixedDigest(None),
+            &server,
+            "y",
+            &path,
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("args = [\"-y\", \"y@1.0.0\"]"),
+            "{written}"
+        );
+        assert!(!written.contains("evil"), "{written}");
+        assert!(io
+            .shown
+            .join("\n")
+            .contains("Not used: the npx argument --registry"));
+    }
+
+    /// 形の合わないダイジェストの付いたイメージは書かない
+    #[test]
+    fn test_image_with_bad_digest() {
+        let mut server = github();
+        server["packages"][0]["identifier"] = "example/image@sha256:abc".into();
+        let (_folder, path) = write_config("");
+        let mut io = Script::new(&[]);
+        let err = add(
+            &mut io,
+            &MemoryStore::default(),
+            &FixedDigest(Some(DIGEST)),
+            &server,
+            "github",
+            &path,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("digest mcp-rs does not use"),
+            "{err}"
+        );
     }
 
     #[test]

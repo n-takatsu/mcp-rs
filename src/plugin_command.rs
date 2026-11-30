@@ -643,6 +643,11 @@ fn registry_url(registry: &str) -> Result<reqwest::Url, String> {
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     });
+    // ユーザー名・パスワードの付いたURLは使わない。HTTPでは平文で送られ、
+    // レジストリは認証を求めない（PR #845のレビュー）
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("--registry must not contain a user name or password".to_string());
+    }
     match url.scheme() {
         "https" => {}
         "http" if local => {}
@@ -1145,6 +1150,9 @@ image = "registry.example.com/cluster:1"
         assert!(registry_url("http://127.0.0.1:8080").is_ok());
         assert!(registry_url("http://localhost:8080").is_ok());
         assert!(registry_url("http://example.com").is_err());
+        // ユーザー名・パスワードの付いたURLは使わない（PR #845のレビュー）
+        assert!(registry_url("http://user:pass@127.0.0.1:8080").is_err());
+        assert!(registry_url("https://user@example.com").is_err());
         assert!(registry_url("file:///etc/passwd").is_err());
         assert!(registry_url("not a url").is_err());
     }
@@ -1213,6 +1221,8 @@ image = "registry.example.com/cluster:1"
             let mut buffer = [0u8; 1024];
             while !request.windows(4).any(|w| w == b"\r\n\r\n") {
                 let n = socket.read(&mut buffer).await.unwrap();
+                // ヘッダーの途中で閉じられたら止める（PR #845のレビュー）
+                assert!(n > 0, "the connection closed before the headers ended");
                 request.extend_from_slice(&buffer[..n]);
             }
             let body = r#"{"servers":[{"server":{"name":"a/b"}}],"metadata":{"count":1}}"#;
@@ -1275,6 +1285,8 @@ image = "registry.example.com/cluster:1"
             let mut buffer = [0u8; 1024];
             while !request.windows(4).any(|w| w == b"\r\n\r\n") {
                 let n = socket.read(&mut buffer).await.unwrap();
+                // ヘッダーの途中で閉じられたら止める（PR #845のレビュー）
+                assert!(n > 0, "the connection closed before the headers ended");
                 request.extend_from_slice(&buffer[..n]);
             }
             let response = format!(
