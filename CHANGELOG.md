@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `src/handlers/wordpress.rs`（約14,700行）を、`src/handlers/wordpress/`の
+  役割ごとのファイルに分けた（#858）。処理は変えず、置き場所だけを移した。
+  ツールの振り分け（`dispatch.rs`）・ツールの定義の一覧（`tool_definitions.rs`）・
+  REST APIとのやりとり（`client.rs`）・機能ごとのツールの処理（`posts.rs`・
+  `media.rs`・`comments.rs`等）。テストも、それぞれのファイルへ移した。
+  ライブラリとして使う名前（`mcp_rs::handlers::wordpress::WordPressHandler`等）は
+  変わらない
+
 ### Fixed
 
 - プラグインのWordPressの中継で、WooCommerceの顧客（`/wp-json/wc/<版>/customers`。

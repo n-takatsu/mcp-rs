@@ -1,0 +1,1662 @@
+//! ツールの名前から、それぞれのツールの処理へ振り分ける
+
+use super::*;
+
+impl WordPressHandler {
+    /// ツール名に応じて各ツールを実行する。`call_tool`はこの結果を成功・
+    /// 失敗を問わず監査ログに記録するため、各アーム内の`?`や`return`に
+    /// よる早期リターンも監査を素通りしない（別メソッドに分けることで
+    /// 構造的に保証する）。
+    pub(super) async fn dispatch_tool(
+        &self,
+        params: ToolCallParams,
+    ) -> Result<serde_json::Value, McpError> {
+        match params.name.as_str() {
+            "wordpress_health_check" => {
+                info!("Performing WordPress health check...");
+                let health = self.health_check().await;
+
+                let status_emoji = if health.error_details.is_empty() {
+                    "✅"
+                } else {
+                    "⚠️"
+                };
+                let status_text = if health.error_details.is_empty() {
+                    "HEALTHY"
+                } else {
+                    "ISSUES DETECTED"
+                };
+
+                let mut report = format!(
+                    "{} WordPress Health Check: {}\n\n",
+                    status_emoji, status_text
+                );
+
+                // mcp-rs自身のバージョン（#434。詳しい状態はmcp_rs_status）
+                report.push_str(&format!(
+                    "🏷️ mcp-rs {} (call {} for details)\n",
+                    env!("CARGO_PKG_VERSION"),
+                    crate::mcp::STATUS_TOOL_NAME
+                ));
+                // ログのファイルのパスは、HTTPで認証していない呼び出し元には
+                // 出さない（#543、`mcp_rs_status`と同じ）
+                if crate::mcp::current_caller().is_some_and(|c| c.is_unauthenticated_remote()) {
+                    report.push_str(
+                        "📄 Log file: shown only to authenticated callers in HTTP mode\n\n",
+                    );
+                } else {
+                    report.push_str(&format!("📄 Log file: {}\n\n", health.log_destination));
+                }
+
+                if let Some(site_info) = &health.site_info {
+                    report.push_str(&format!(
+                        "🌐 Site: {} ({})\n",
+                        site_info.name, site_info.url
+                    ));
+                    report.push_str(&format!("📝 Description: {}\n\n", site_info.description));
+                }
+
+                report.push_str("📊 Health Status:\n");
+                report.push_str(&format!(
+                    "  • Site Accessible: {}\n",
+                    if health.site_accessible { "✅" } else { "❌" }
+                ));
+                // サイトに届かなければ、REST API・サインインは試していない
+                // （PR #713のレビュー）
+                report.push_str(&format!(
+                    "  • REST API Available: {}\n",
+                    health_mark_after_reaching_site(&health, health.rest_api_available)
+                ));
+                report.push_str(&format!(
+                    "  • Authentication Valid: {}\n",
+                    health_mark_after_reaching_site(&health, health.authentication_valid)
+                ));
+                // サインインが通らなければ、権限・メディアは確かめていない
+                // （#710。以前は❌と出し、失敗したように見えた）
+                report.push_str(&format!(
+                    "  • Permissions Adequate: {}\n",
+                    health_mark_after_sign_in(&health, health.permissions_adequate)
+                ));
+                // メディアの読み取りだけを確かめる。アップロードの権限
+                // （`upload_files`）は確かめていない（#759）
+                report.push_str(&format!(
+                    "  • Media Readable: {}\n",
+                    health_mark_after_sign_in(&health, health.media_upload_possible)
+                ));
+
+                if !health.error_details.is_empty() {
+                    report.push_str("\n🚨 Issues Found:\n");
+                    for (i, error) in health.error_details.iter().enumerate() {
+                        report.push_str(&format!("  {}. {}\n", i + 1, error));
+                    }
+                }
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": report
+                    }],
+                    "isError": !health.error_details.is_empty()
+                }))
+            }
+            "get_posts" | "get_pages" => {
+                let args = params.arguments.unwrap_or_default();
+                let (endpoint, with_taxonomies) = if params.name == "get_posts" {
+                    // カスタム投稿タイプ（#642）
+                    let post_type = revision_post_type_arg(&args)?;
+                    (self.post_type_endpoint(post_type).await?, true)
+                } else {
+                    ("pages".to_string(), false)
+                };
+                let query = post_list_query_arg(&args, with_taxonomies)?;
+                // その分類を持たない投稿タイプでは、WordPressは絞り込みを
+                // 無視し、絞り込んでいない一覧を返す。書き込みと同じく、
+                // 送る前に確かめる（#759）
+                if params.name == "get_posts" {
+                    self.check_terms_taxonomies(
+                        revision_post_type_arg(&args)?,
+                        None,
+                        Some(&query.categories),
+                        Some(&query.tags),
+                        false,
+                    )
+                    .await?;
+                }
+                let (items, page) = self.list(&endpoint, &query).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": list_result_text(&endpoint, &items, page)
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_all_content" => {
+                let (posts, pages) = self.get_all_content().await?;
+                let posts_summary = summarize_posts(&posts);
+                let pages_summary = summarize_posts(&pages);
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} posts and {} pages:\nPosts:\n{}\nPages:\n{}",
+                            posts.len(), pages.len(),
+                            serde_json::to_string_pretty(&posts_summary)
+                                .unwrap_or_else(|_| "Failed to serialize posts".to_string()),
+                            serde_json::to_string_pretty(&pages_summary)
+                                .unwrap_or_else(|_| "Failed to serialize pages".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_post" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = args
+                    .get("post_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+                let format = PostContentFormat::parse(args.get("format"))?;
+
+                let post = self
+                    .get_post(post_id, post_type, format == PostContentFormat::Raw)
+                    .await?;
+
+                // カテゴリ/タグIDを名前に解決する。一覧取得に失敗しても
+                // get_post自体は失敗させず、数値IDのまま表示する。IDの無い
+                // 分類（固定ページ等）は、サイト全体の一覧を取得しない（#759）
+                let category_ids = post.categories.as_deref().unwrap_or_default();
+                let categories_names = if category_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    match self.get_categories().await {
+                        Ok(categories) => {
+                            let id_to_name: HashMap<u64, String> = categories
+                                .into_iter()
+                                .filter_map(|c| c.id.map(|id| (id, c.name)))
+                                .collect();
+                            resolve_term_names(category_ids, &id_to_name)
+                        }
+                        Err(e) => {
+                            warn!("Failed to resolve category names for get_post: {}", e);
+                            category_ids.iter().map(|id| id.to_string()).collect()
+                        }
+                    }
+                };
+                let tag_ids = post.tags.as_deref().unwrap_or_default();
+                let tags_names = if tag_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    match self.get_tags().await {
+                        Ok(tags) => {
+                            let id_to_name: HashMap<u64, String> = tags
+                                .into_iter()
+                                .filter_map(|t| t.id.map(|id| (id, t.name)))
+                                .collect();
+                            resolve_term_names(tag_ids, &id_to_name)
+                        }
+                        Err(e) => {
+                            warn!("Failed to resolve tag names for get_post: {}", e);
+                            tag_ids.iter().map(|id| id.to_string()).collect()
+                        }
+                    }
+                };
+
+                // アイキャッチ画像のURLを取得する。カテゴリ/タグ名と同じく、
+                // 取得に失敗してもget_post自体は失敗させず、IDだけ表示する。
+                let featured_media = match post.featured_media {
+                    Some(media_id) if media_id > 0 => match self.get_media_item(media_id).await {
+                        Ok(media) => {
+                            featured_media_label(Some(media_id), media.source_url.as_deref())
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Failed to resolve featured media {} for get_post: {}",
+                                media_id, e
+                            );
+                            featured_media_label(Some(media_id), None)
+                        }
+                    },
+                    other => featured_media_label(other, None),
+                };
+
+                // タイトルも本文と同じ形で返す（rawならHTMLエンティティ化
+                // されていない原文）
+                let title = post_content_for_display(&post.title, format);
+                // 抜粋（#774）。抜粋に対応しない投稿タイプでは無い
+                let excerpt = post
+                    .excerpt
+                    .as_ref()
+                    .map(|excerpt| post_content_for_display(excerpt, format))
+                    .unwrap_or_else(|| "(none)".to_string());
+                // 本文のない投稿タイプ（#684）では、空の本文として見せない
+                let content_body = match &post.content {
+                    Some(content) => post_content_for_display(content, format),
+                    None => "(none)".to_string(),
+                };
+                let mut note = match &post.content {
+                    Some(_) => protected_content_note(&post),
+                    None => Some(NO_CONTENT_FIELD_NOTE),
+                }
+                .map(|note| format!("Note: {}\n", note))
+                .unwrap_or_default();
+                // カスタム投稿タイプの、独自のタクソノミーの項目（#642）
+                if !matches!(post_type, "post" | "page") {
+                    if let Some(terms) = self.custom_terms_label(post_type, &post).await {
+                        note = format!("Terms: {terms}\n{note}");
+                    }
+                }
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Post Details:\nID: {}\nFormat: {}\nTitle: {}\nExcerpt: {}\nStatus: {}\nDate: {}\nSlug: {}\nCategories: {}\nTags: {}\nFeatured Media: {}\n{}Content:\n{}",
+                            post.id.map(|id| id.to_string()).unwrap_or_else(|| "N/A".to_string()),
+                            post_format_label(&post, format),
+                            title,
+                            excerpt,
+                            post.status,
+                            post_date_label(&post),
+                            post_slug_label(&post),
+                            categories_names.join(", "),
+                            tags_names.join(", "),
+                            featured_media,
+                            note,
+                            content_body
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_post" => {
+                let args = params.arguments.unwrap_or_default();
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+                let status = post_status_or_draft(&args)?;
+                let slug = optional_slug_arg(&args)?;
+
+                let post = self
+                    .create_advanced_post(PostCreateParams {
+                        title: title.to_string(),
+                        content: content.to_string(),
+                        status,
+                        slug,
+                        ..Default::default()
+                    })
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Created post with ID: {} (Status: {}, Slug: {})",
+                            post.id.map(|id| id.to_string()).unwrap_or_else(|| "N/A".to_string()),
+                            post.status,
+                            post_slug_label(&post))
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_advanced_post" => {
+                let args = params.arguments.unwrap_or_default();
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post")
+                    .to_string();
+
+                let status = post_status_or_draft(&args)?;
+
+                let date = args
+                    .get("date")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+
+                let categories = term_ids_arg(&args, "categories")?;
+
+                let tags = term_ids_arg(&args, "tags")?;
+
+                let featured_media_id = args.get("featured_media_id").and_then(|v| v.as_u64());
+
+                let meta = args.get("meta").and_then(|v| v.as_object()).map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect::<HashMap<String, String>>()
+                });
+
+                let slug = optional_slug_arg(&args)?;
+
+                // 抜粋（#759。`draft_post`のプロンプトが書かせる）
+                let excerpt = match args.get("excerpt") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(excerpt)) => Some(excerpt.clone()),
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "excerpt must be a string".to_string(),
+                        ))
+                    }
+                };
+                let excerpt_given = excerpt.is_some();
+
+                let post = self
+                    .create_advanced_post(PostCreateParams {
+                        title: title.to_string(),
+                        content: content.to_string(),
+                        post_type: post_type.clone(),
+                        status,
+                        date,
+                        categories,
+                        tags,
+                        featured_media_id,
+                        meta,
+                        slug,
+                        excerpt,
+                        terms: terms_arg(&args)?,
+                    })
+                    .await?;
+
+                // 抜粋に対応しない投稿タイプ（固定ページ等）では、WordPressは
+                // 抜粋を黙って捨て、応答にも`excerpt`が無い（PR #763のレビュー）。
+                // 作り直させないよう、作ったことと、抜粋は保存されていない
+                // ことを伝える
+                let excerpt_note = if excerpt_given && post.excerpt.is_none() {
+                    ". WordPress did not save the excerpt: this post type does not support excerpts. The item is saved, so do not create it again"
+                } else {
+                    ""
+                };
+
+                // 要求した値ではなく、WordPressが実際に設定したステータスを
+                // 示す（権限不足でpendingに落とされる場合等がある）
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Created {} with ID: {} (Status: {}, Slug: {}){}",
+                            if post_type == "page" { "page" } else { "post" },
+                            display_opt_id(post.id),
+                            post.status,
+                            post_slug_label(&post),
+                            excerpt_note
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_comments" => {
+                let args = params.arguments.unwrap_or_default();
+                // 読めない値で、絞らずに全投稿のコメントを返さないように（#774）
+                let post_id = match args.get("post_id") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(positive_integer_id(value).ok_or_else(|| {
+                        McpError::InvalidParams("post_id must be a positive integer".to_string())
+                    })?),
+                };
+                let status = comment_status_arg(&args, "status", COMMENT_LIST_STATUSES)?;
+
+                let comments = self.get_comments(post_id, status.as_deref()).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} comments:\n{}",
+                            comments.len(),
+                            serde_json::to_string_pretty(&comments)
+                                .unwrap_or_else(|_| "Failed to serialize comments".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "upload_media" => {
+                let args = params.arguments.unwrap_or_default();
+                let arg_str = |key: &str| args.get(key).and_then(|v| v.as_str());
+
+                let (file_data, filename, mime_type) = match (
+                    arg_str("file_data"),
+                    arg_str("file_path"),
+                ) {
+                    (Some(_), Some(_)) => {
+                        return Err(McpError::InvalidParams(
+                            "Specify either file_data or file_path, not both".to_string(),
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(McpError::InvalidParams(
+                            "Missing file_data or file_path".to_string(),
+                        ));
+                    }
+                    (Some(file_data_b64), None) => {
+                        let filename = arg_str("filename").ok_or_else(|| {
+                            McpError::InvalidParams("Missing filename".to_string())
+                        })?;
+                        let mime_type = arg_str("mime_type").ok_or_else(|| {
+                            McpError::InvalidParams("Missing mime_type".to_string())
+                        })?;
+
+                        if file_data_b64.len() > MAX_UPLOAD_BASE64_LEN {
+                            return Err(McpError::InvalidParams(format!(
+                                "file_data too large: {} base64 chars (max {} bytes decoded)",
+                                file_data_b64.len(),
+                                MAX_UPLOAD_SIZE_BYTES
+                            )));
+                        }
+
+                        use base64::{engine::general_purpose, Engine as _};
+                        let file_data =
+                            general_purpose::STANDARD
+                                .decode(file_data_b64)
+                                .map_err(|e| {
+                                    McpError::InvalidParams(format!("Invalid base64 data: {}", e))
+                                })?;
+                        (file_data, filename.to_string(), mime_type.to_string())
+                    }
+                    (None, Some(file_path)) => {
+                        let path = resolve_upload_path(file_path, &self.upload_allowed_dirs)
+                            .map_err(|e| match e {
+                                McpError::InvalidParams(message)
+                                    if self.show_upload_dirs
+                                        && message == UPLOAD_PATH_NOT_ALLOWED =>
+                                {
+                                    McpError::InvalidParams(upload_path_not_allowed_with_dirs(
+                                        &self.upload_allowed_dirs,
+                                    ))
+                                }
+                                other => other,
+                            })?;
+                        let file_data = read_upload_file(&path).await?;
+                        // 省略時はファイル名・拡張子から決める。中身は
+                        // いずれの場合もvalidate_uploadで検証する
+                        let filename = match arg_str("filename") {
+                            Some(name) => name.to_string(),
+                            None => path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        };
+                        let mime_type = match arg_str("mime_type") {
+                                Some(mime_type) => mime_type.to_string(),
+                                None => mime_type_for_filename(&filename)
+                                    .ok_or_else(|| {
+                                        McpError::InvalidParams(format!(
+                                            "Cannot determine mime_type from the file extension. Allowed types: {}",
+                                            allowed_upload_mime_list()
+                                        ))
+                                    })?
+                                    .to_string(),
+                            };
+                        (file_data, filename, mime_type)
+                    }
+                };
+
+                let media = self.upload_media(&file_data, &filename, &mime_type).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Uploaded media ID {}: {}",
+                            display_opt_id(media.id),
+                            media.source_url.as_deref().unwrap_or("(no URL)")
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_media" => {
+                let (media_list, total_from_header) = self.get_media().await?;
+                let summary = summarize_media(&media_list);
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} media files (X-WP-Total: {}):\n{}",
+                            media_list.len(),
+                            total_from_header,
+                            serde_json::to_string_pretty(&summary)
+                                .unwrap_or_else(|_| "Failed to serialize media".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_media_item" => {
+                let args = params.arguments.unwrap_or_default();
+                let media_id = args
+                    .get("media_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing media_id".to_string()))?;
+
+                let media = self.get_media_item(media_id).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Media ID: {}, Title: {}, Alt: {}, URL: {}",
+                            display_opt_id(media.id),
+                            media.title.as_ref().map(|t| t.rendered.as_str()).unwrap_or("No title"),
+                            media.alt_text.as_deref().unwrap_or("No alt text"),
+                            media.source_url.as_deref().unwrap_or("No URL")
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "update_media" => {
+                let args = params.arguments.unwrap_or_default();
+                let media_id = args
+                    .get("media_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing media_id".to_string()))?;
+
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let alt_text = args
+                    .get("alt_text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let caption = args
+                    .get("caption")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let description = args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let post = args.get("post").and_then(|v| v.as_u64());
+
+                let update_params = MediaUpdateParams {
+                    title,
+                    alt_text,
+                    caption,
+                    description,
+                    post,
+                };
+
+                let media = self.update_media(media_id, update_params).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Updated media ID: {}", display_opt_id(media.id))
+                    }],
+                    "isError": false
+                }))
+            }
+            "delete_media" => {
+                let args = params.arguments.unwrap_or_default();
+                let media_id = args
+                    .get("media_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing media_id".to_string()))?;
+
+                let force = args.get("force").and_then(|v| v.as_bool());
+
+                let media = self.delete_media(media_id, force).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Deleted media ID: {} (Force: {})",
+                            display_opt_id(media.id),
+                            force.unwrap_or(false)
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_post_with_featured_image" => {
+                let args = params.arguments.unwrap_or_default();
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+                let featured_media_id = args
+                    .get("featured_media_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("Missing featured_media_id".to_string())
+                    })?;
+                let status = post_status_or_draft(&args)?;
+                let slug = optional_slug_arg(&args)?;
+
+                let post = self
+                    .create_post_with_featured_image(
+                        title.to_string(),
+                        content.to_string(),
+                        featured_media_id,
+                        status,
+                        slug,
+                    )
+                    .await?;
+                // 無いメディアのIDでも、WordPressは投稿を保存して201を返す
+                // （#750）。作り直させないよう、成功として投稿のIDを返し、
+                // 画像は付いていないことを伝える
+                let text = if post.featured_media == Some(featured_media_id) {
+                    format!(
+                        "Created post with featured image. Post ID: {}, Status: {}, Slug: {}",
+                        display_opt_id(post.id),
+                        post.status,
+                        post_slug_label(&post)
+                    )
+                } else {
+                    format!(
+                        "Created post, but WordPress did not set media {} as its featured image (featured_media is {}); the media ID may not exist. Post ID: {}, Status: {}, Slug: {}. The post is saved, so do not create it again: check the media ID with get_media, then use set_featured_image with this post ID",
+                        featured_media_id,
+                        display_opt_id(post.featured_media),
+                        display_opt_id(post.id),
+                        post.status,
+                        post_slug_label(&post)
+                    )
+                };
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": text
+                    }],
+                    "isError": false
+                }))
+            }
+            "set_featured_image" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = args
+                    .get("post_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let media_id = args
+                    .get("media_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing media_id".to_string()))?;
+
+                let post = self.set_featured_image(post_id, media_id).await?;
+                // WordPressは、画像を設定できなくても投稿の更新の応答を返す
+                // ことがある（#759）。`create_post_with_featured_image`と
+                // 同じく、応答の`featured_media`で確かめる
+                if post.featured_media != Some(media_id) {
+                    return Ok(serde_json::json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "WordPress did not set media {} as the featured image of post {} (featured_media is {}); the media ID may not exist. Check the media ID with get_media",
+                                media_id,
+                                post_id,
+                                display_opt_id(post.featured_media)
+                            )
+                        }],
+                        "isError": true
+                    }));
+                }
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Set featured image {} for post {}. Updated post ID: {}", media_id, post_id, display_opt_id(post.id))
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_categories" => {
+                let categories = self.get_categories().await?;
+                let categories_json = decode_slugs_for_display(
+                    serde_json::to_value(&categories).unwrap_or(serde_json::Value::Null),
+                );
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} categories:\n{}",
+                            categories.len(),
+                            serde_json::to_string_pretty(&categories_json)
+                                .unwrap_or_else(|_| "Failed to serialize categories".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_category" => {
+                let args = params.arguments.unwrap_or_default();
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing name".to_string()))?;
+                let description = args.get("description").and_then(|v| v.as_str());
+                let parent = args.get("parent").and_then(|v| v.as_u64());
+                let slug = args.get("slug").and_then(|v| v.as_str());
+
+                let category = self
+                    .create_category(name, description, parent, slug)
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Created category '{}' with ID: {}", name, display_opt_id(category.id))
+                    }],
+                    "isError": false
+                }))
+            }
+            "update_category" => {
+                let args = params.arguments.unwrap_or_default();
+                let category_id = args
+                    .get("category_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing category_id".to_string()))?;
+                let name = args.get("name").and_then(|v| v.as_str());
+                let description = args.get("description").and_then(|v| v.as_str());
+                let parent = args.get("parent").and_then(|v| v.as_u64());
+                let slug = args.get("slug").and_then(|v| v.as_str());
+
+                let category = self
+                    .update_category(category_id, name, description, parent, slug)
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Updated category ID {} to '{}'", category_id, category.name)
+                    }],
+                    "isError": false
+                }))
+            }
+            "delete_category" => {
+                let args = params.arguments.unwrap_or_default();
+                let category_id = args
+                    .get("category_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing category_id".to_string()))?;
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                self.delete_category(category_id, force).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Deleted category ID {} (force: {})", category_id, force)
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_tags" => {
+                let tags = self.get_tags().await?;
+                let tags_json = decode_slugs_for_display(
+                    serde_json::to_value(&tags).unwrap_or(serde_json::Value::Null),
+                );
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} tags:\n{}",
+                            tags.len(),
+                            serde_json::to_string_pretty(&tags_json)
+                                .unwrap_or_else(|_| "Failed to serialize tags".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_tag" => {
+                let args = params.arguments.unwrap_or_default();
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing name".to_string()))?;
+                let description = args.get("description").and_then(|v| v.as_str());
+                let slug = args.get("slug").and_then(|v| v.as_str());
+
+                let tag = self.create_tag(name, description, slug).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Created tag '{}' with ID: {}", name, display_opt_id(tag.id))
+                    }],
+                    "isError": false
+                }))
+            }
+            "update_tag" => {
+                let args = params.arguments.unwrap_or_default();
+                let tag_id = args
+                    .get("tag_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing tag_id".to_string()))?;
+                let name = args.get("name").and_then(|v| v.as_str());
+                let description = args.get("description").and_then(|v| v.as_str());
+                let slug = args.get("slug").and_then(|v| v.as_str());
+
+                let tag = self.update_tag(tag_id, name, description, slug).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Updated tag ID {} to '{}'", tag_id, tag.name)
+                    }],
+                    "isError": false
+                }))
+            }
+            "delete_tag" => {
+                let args = params.arguments.unwrap_or_default();
+                let tag_id = args
+                    .get("tag_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing tag_id".to_string()))?;
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                self.delete_tag(tag_id, force).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Deleted tag ID {} (force: {})", tag_id, force)
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_post_with_categories_tags" => {
+                let args = params.arguments.unwrap_or_default();
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+
+                let status = post_status_or_draft(&args)?;
+
+                let categories = term_ids_arg(&args, "categories")?;
+
+                let tags = term_ids_arg(&args, "tags")?;
+
+                let featured_media_id = args.get("featured_media_id").and_then(|v| v.as_u64());
+                let slug = optional_slug_arg(&args)?;
+
+                let post = self
+                    .create_advanced_post(PostCreateParams {
+                        title: title.to_string(),
+                        content: content.to_string(),
+                        status,
+                        categories,
+                        tags,
+                        featured_media_id,
+                        slug,
+                        ..Default::default()
+                    })
+                    .await?;
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Created post '{}' with ID: {} (Status: {}, Slug: {}), categories: {}, tags: {}",
+                            title,
+                            post.id.map(|id| id.to_string()).unwrap_or_else(|| "N/A".to_string()),
+                            post.status,
+                            post_slug_label(&post),
+                            post.categories.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()),
+                            post.tags.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()))
+                    }],
+                    "isError": false
+                }))
+            }
+            "update_post_categories_tags" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = args
+                    .get("post_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+
+                let categories = term_ids_arg(&args, "categories")?;
+
+                let tags = term_ids_arg(&args, "tags")?;
+
+                let post = self
+                    .update_post_categories_tags(post_id, post_type, categories, tags)
+                    .await?;
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Updated {} ID {} with categories: {}, tags: {}",
+                            post_type,
+                            post_id,
+                            post.categories.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()),
+                            post.tags.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()))
+                    }],
+                    "isError": false
+                }))
+            }
+            "update_post" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = args
+                    .get("post_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let status = args
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let date = args
+                    .get("date")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+
+                let categories = term_ids_arg(&args, "categories")?;
+
+                let tags = term_ids_arg(&args, "tags")?;
+
+                let featured_media_id = args.get("featured_media_id").and_then(|v| v.as_u64());
+                let slug = optional_slug_arg(&args)?;
+                // 抜粋（#774）。`create_advanced_post`と同じく、文字列だけ受ける
+                let excerpt = match args.get("excerpt") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(excerpt)) => Some(excerpt.clone()),
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "excerpt must be a string".to_string(),
+                        ))
+                    }
+                };
+                let excerpt_given = excerpt.is_some();
+                let terms = terms_arg(&args)?;
+                // 抜粋のほかに、WordPressに送る項目があるか（#779）。空の`date`・
+                // 空の`terms`（`{}`）は送らない。日時の無い`future`も、予約済みの
+                // 投稿なら送らない（予約済みでなければ、`update_post`がエラーにする）
+                let date_given = date.as_deref().is_some_and(|d| !d.trim().is_empty());
+                let status_sent = status
+                    .as_deref()
+                    .is_some_and(|s| s != "future" || date_given);
+                // 空の`categories`・`tags`（全部外す）は、投稿タイプに無いかを
+                // 確かめずに送るので、応答にその項目があるときだけ数える
+                // （PR #781のレビュー）
+                let categories_cleared = categories.as_ref().is_some_and(|c| c.is_empty());
+                let tags_cleared = tags.as_ref().is_some_and(|t| t.is_empty());
+                let content_given = content.is_some();
+                let other_given = title.is_some()
+                    || status_sent
+                    || date_given
+                    || categories.as_ref().is_some_and(|c| !c.is_empty())
+                    || tags.as_ref().is_some_and(|t| !t.is_empty())
+                    || slug.is_some()
+                    || terms.as_ref().is_some_and(|t| !t.is_empty());
+
+                let post = self
+                    .update_post(
+                        post_id,
+                        post_type,
+                        PostUpdateParams {
+                            title,
+                            content,
+                            excerpt,
+                            status,
+                            date,
+                            categories,
+                            tags,
+                            featured_media_id,
+                            meta: None,
+                            slug,
+                            terms,
+                        },
+                    )
+                    .await?;
+
+                // 抜粋に対応しない投稿タイプでは、WordPressは抜粋を黙って捨てる
+                // （`create_advanced_post`と同じ）
+                let excerpt_dropped = excerpt_given && post.excerpt.is_none();
+                // アイキャッチ画像は、応答に反映されたときだけ数える（対応しない
+                // 投稿タイプでは、WordPressは黙って無視する。PR #781のレビュー）
+                // 本文も、応答に本文があるときだけ数える（本文に対応しない投稿
+                // タイプでは、WordPressは黙って無視する。PR #773の3回目のレビュー）
+                let other_given = other_given
+                    || (content_given && post.content.is_some())
+                    || (categories_cleared && post.categories.is_some())
+                    || (tags_cleared && post.tags.is_some())
+                    || featured_media_id.is_some_and(|id| post.featured_media == Some(id));
+                // 抜粋だけを渡したなら、保存したいものが保存されていないので
+                // エラーにする（#779）。WordPressは更新日時だけは変えるので、
+                // 「何も変わっていない」とは言わない（PR #781のレビュー）
+                if excerpt_dropped && !other_given {
+                    return Ok(serde_json::json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "WordPress did not save the excerpt of {post_type} ID {post_id}, because this post type does not support excerpts. No other change was given"
+                            )
+                        }],
+                        "isError": true
+                    }));
+                }
+                let excerpt_note = if excerpt_dropped {
+                    ". WordPress did not save the excerpt: this post type does not support excerpts. The other changes are saved"
+                } else {
+                    ""
+                };
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Updated {} ID {} - Title: '{}', Status: {}, Date: {}, Slug: {}{}",
+                            post_type, post_id, post.title.rendered, post.status, post_date_label(&post), post_slug_label(&post), excerpt_note)
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_post_types" => {
+                let types: serde_json::Map<String, serde_json::Value> = self
+                    .fetch_json(&format!("{}/wp-json/wp/v2/types", self.base_url), None)
+                    .await?;
+                let mut lines = Vec::new();
+                for (slug, info) in &types {
+                    let allowed = matches!(slug.as_str(), "post" | "page")
+                        || self.allowed_post_types.iter().any(|t| t == slug);
+                    let taxonomies = info
+                        .get("taxonomies")
+                        .and_then(|t| t.as_array())
+                        .map(|t| {
+                            t.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "{} ({}): {}; taxonomies: {}",
+                        slug,
+                        info.get("name").and_then(|n| n.as_str()).unwrap_or(""),
+                        if allowed {
+                            "usable"
+                        } else {
+                            "not allowed (add it to post_types in [handlers.wordpress] to use it)"
+                        },
+                        if taxonomies.is_empty() {
+                            "none"
+                        } else {
+                            &taxonomies
+                        }
+                    ));
+                }
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} post types:\n{}", lines.len(), lines.join("\n"))
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_taxonomies" => {
+                let args = params.arguments.unwrap_or_default();
+                let mut url = format!("{}/wp-json/wp/v2/taxonomies", self.base_url);
+                if let Some(post_type) = args.get("post_type").and_then(|v| v.as_str()) {
+                    if !is_slug(post_type) {
+                        return Err(McpError::InvalidParams(
+                            "post_type is not a post type name".to_string(),
+                        ));
+                    }
+                    url = format!("{url}?type={post_type}");
+                }
+                let taxonomies: serde_json::Map<String, serde_json::Value> =
+                    self.fetch_json(&url, None).await?;
+                let lines: Vec<String> = taxonomies
+                    .iter()
+                    .map(|(slug, info)| {
+                        let text = |key: &str| {
+                            info.get(key)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        let types = info
+                            .get("types")
+                            .and_then(|t| t.as_array())
+                            .map(|t| {
+                                t.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        format!(
+                            "{} ({}): rest_base {} (the key in terms and in posts), hierarchical: {}, post types: {}",
+                            slug,
+                            text("name"),
+                            text("rest_base"),
+                            info.get("hierarchical")
+                                .and_then(|h| h.as_bool())
+                                .unwrap_or(false),
+                            types
+                        )
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} taxonomies:\n{}", lines.len(), lines.join("\n"))
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_terms" => {
+                let args = params.arguments.unwrap_or_default();
+                let taxonomy = args
+                    .get("taxonomy")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing taxonomy".to_string()))?;
+                let terms = self.get_terms(taxonomy).await?;
+                let lines: Vec<String> = terms
+                    .iter()
+                    .map(|term| {
+                        let number =
+                            |key: &str| term.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+                        let text = |key: &str| term.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                        format!(
+                            "ID {}: {} (slug: {}, parent: {}, posts: {})",
+                            number("id"),
+                            text("name"),
+                            text("slug"),
+                            number("parent"),
+                            number("count")
+                        )
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Found {} terms in {}:\n{}", lines.len(), taxonomy, lines.join("\n"))
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_revisions" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = revision_post_type_arg(&args)?;
+
+                let revisions = self.get_revisions(post_id, post_type).await?;
+                let authors = self
+                    .user_names(
+                        revisions
+                            .iter()
+                            .map(|revision| revision.author)
+                            .filter(|author| *author > 0),
+                        AUTHOR_NAMES_TIMEOUT,
+                    )
+                    .await;
+                let lines: Vec<String> = revisions
+                    .iter()
+                    .map(|revision| {
+                        let author = authors
+                            .get(&revision.author)
+                            .map(String::as_str)
+                            .unwrap_or("unknown");
+                        revision_summary(revision, author)
+                    })
+                    .collect();
+                let text = if lines.is_empty() {
+                    format!("{post_type} {post_id} has no revisions.")
+                } else {
+                    format!(
+                        "Found {} revisions of {} {} (newest first):\n{}",
+                        lines.len(),
+                        post_type,
+                        post_id,
+                        lines.join("\n")
+                    )
+                };
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_revision" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let revision_id = positive_id_arg(&args, "revision_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing revision_id".to_string()))?;
+                let post_type = revision_post_type_arg(&args)?;
+                let format = PostContentFormat::parse(args.get("format"))?;
+
+                let revision = self.get_revision(post_id, revision_id, post_type).await?;
+                let author = self
+                    .user_names([revision.author], AUTHOR_NAMES_TIMEOUT)
+                    .await
+                    .remove(&revision.author)
+                    .unwrap_or_else(|| format!("user {}", revision.author));
+                // 本文の無い型では、`get_post`と同じくタイトルで見る（PR #777の
+                // レビュー）。本文もタイトルも無ければ、抜粋で見る（#779）
+                let has_raw = match (&revision.content, &revision.title) {
+                    (Some(content), _) => content.raw.is_some(),
+                    (None, Some(title)) => title.raw.is_some(),
+                    (None, None) => revision
+                        .excerpt
+                        .as_ref()
+                        .is_some_and(|excerpt| excerpt.raw.is_some()),
+                };
+                let format_label = match format {
+                    PostContentFormat::Raw if has_raw => "raw",
+                    PostContentFormat::Raw => "rendered HTML (raw source unavailable)",
+                    PostContentFormat::Rendered => "rendered HTML",
+                    PostContentFormat::Text => "plain text",
+                };
+                let excerpt = revision
+                    .excerpt
+                    .as_ref()
+                    .map(|e| post_content_for_display(e, format))
+                    .unwrap_or_default();
+                // 投稿タイプが対応していない項目は、空として見せない（#774）
+                let field = |content: &Option<WordPressContent>| {
+                    content
+                        .as_ref()
+                        .map(|c| post_content_for_display(c, format))
+                        .unwrap_or_else(|| "(none)".to_string())
+                };
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Revision Details:\nID: {}\nOf: {} {}\nFormat: {}\nDate: {}\nAuthor: {}\nTitle: {}\nExcerpt: {}\nContent:\n{}",
+                            revision.id,
+                            post_type,
+                            post_id,
+                            format_label,
+                            revision.date.as_deref().unwrap_or("unknown"),
+                            author,
+                            field(&revision.title),
+                            excerpt,
+                            field(&revision.content)
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "restore_revision" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let revision_id = positive_id_arg(&args, "revision_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing revision_id".to_string()))?;
+                let post_type = revision_post_type_arg(&args)?;
+
+                let (revision, post, restored) = self
+                    .restore_revision(post_id, revision_id, post_type)
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Restored {} {} to revision {} (from {}): {}. Title: {}, Status: {}. The status, date and slug were not changed. When revisions are enabled on the site, WordPress keeps the content before the restore as a revision, so get_revisions and restore_revision can usually undo it.",
+                            post_type,
+                            post_id,
+                            revision.id,
+                            revision.date.as_deref().unwrap_or("unknown"),
+                            restored.join(", "),
+                            post.title.rendered,
+                            post.status
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_comment" => {
+                let args = params.arguments.unwrap_or_default();
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+                let parent = positive_id_arg(&args, "parent")?;
+                let status = comment_status_arg(&args, "status", &["approve", "hold"])?
+                    .unwrap_or_else(|| DEFAULT_REPLY_STATUS.to_string());
+                // 返信なら、投稿は返信先のコメントから決められる
+                let post_id = match (positive_id_arg(&args, "post_id")?, parent) {
+                    (Some(post_id), _) => post_id,
+                    (None, Some(parent)) => self.get_comment(parent).await?.post,
+                    (None, None) => {
+                        return Err(McpError::InvalidParams(
+                            "Missing post_id (or parent, to reply to a comment)".to_string(),
+                        ))
+                    }
+                };
+
+                let comment = self
+                    .create_comment(post_id, parent, content, &status)
+                    .await?;
+                // WordPressは、権限やディスカッション設定で、頼んだ状態と違う
+                // 状態にすることがある。作り直すと重複するので、作成済みで
+                // あることとIDを返し、update_commentでの直し方を示す（#779）
+                let requested = if status == "approve" {
+                    "approved"
+                } else {
+                    status.as_str()
+                };
+                if let Some(actual) = comment
+                    .status
+                    .as_deref()
+                    .filter(|actual| *actual != requested)
+                {
+                    return Ok(serde_json::json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "The comment was created, but WordPress set its status to '{actual}' instead of '{requested}'. Comment ID: {}. Do not create it again; change the status with update_comment (comment_id: {}, status: {status}) if allowed, or in the WordPress admin.\nCreated comment {}",
+                                display_opt_id(comment.id),
+                                display_opt_id(comment.id),
+                                comment_summary(&comment)
+                            )
+                        }],
+                        "isError": true
+                    }));
+                }
+                let note = if comment.status.as_deref() == Some("hold") {
+                    "\nThe comment is held for moderation and not shown on the site. Approve it with update_comment (status: approve) or in the WordPress admin."
+                } else {
+                    ""
+                };
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Created comment {}{}", comment_summary(&comment), note)
+                    }],
+                    "isError": false
+                }))
+            }
+            "update_comment" => {
+                let args = params.arguments.unwrap_or_default();
+                let comment_id = positive_id_arg(&args, "comment_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing comment_id".to_string()))?;
+                let status = comment_status_arg(&args, "status", COMMENT_SET_STATUSES)?;
+                let content = match args.get("content") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| {
+                                McpError::InvalidParams(
+                                    "content must be a non-empty string".to_string(),
+                                )
+                            })?,
+                    ),
+                };
+                if status.is_none() && content.is_none() {
+                    return Err(McpError::InvalidParams(
+                        "Pass status or content to change".to_string(),
+                    ));
+                }
+
+                let comment = self
+                    .update_comment(comment_id, status.as_deref(), content)
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Updated comment {}", comment_summary(&comment))
+                    }],
+                    "isError": false
+                }))
+            }
+            "delete_comment" => {
+                let args = params.arguments.unwrap_or_default();
+                let comment_id = positive_id_arg(&args, "comment_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing comment_id".to_string()))?;
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                self.delete_comment(comment_id, force).await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Deleted comment ID {} ({})",
+                            comment_id,
+                            if force { "permanently" } else { "moved to trash" }
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "delete_post" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = args
+                    .get("post_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                self.delete_post(post_id, post_type, force).await?;
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Deleted {} ID {} ({})",
+                            post_type,
+                            post_id,
+                            if force { "permanently" } else { "moved to trash" }
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "create_post_with_embeds" => {
+                let args = params.arguments.unwrap_or_default();
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+
+                let youtube_urls: Vec<&str> = args
+                    .get("youtube_urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+
+                let social_urls: Vec<&str> = args
+                    .get("social_urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post")
+                    .to_string();
+
+                let status = post_status_or_draft(&args)?;
+
+                let categories = term_ids_arg(&args, "categories")?;
+
+                let tags = term_ids_arg(&args, "tags")?;
+
+                let slug = optional_slug_arg(&args)?;
+
+                let params = PostCreateParams {
+                    title: title.to_string(),
+                    content: content.to_string(),
+                    post_type,
+                    status,
+                    categories,
+                    tags,
+                    slug,
+                    ..Default::default()
+                };
+
+                let skipped = Self::skipped_embed_urls(&youtube_urls, &social_urls);
+
+                let post = self
+                    .create_post_with_embeds(
+                        title,
+                        content,
+                        youtube_urls,
+                        social_urls,
+                        Some(params),
+                    )
+                    .await?;
+
+                let mut text = format!(
+                    "Created {} with embedded content - ID: {}, Title: {}, Status: {}, Slug: {}",
+                    if post.post_type.as_ref().unwrap_or(&"post".to_string()) == "page" {
+                        "page"
+                    } else {
+                        "post"
+                    },
+                    display_opt_id(post.id),
+                    post.title.rendered,
+                    post.status,
+                    post_slug_label(&post)
+                );
+                if !skipped.is_empty() {
+                    text.push_str(&format!(
+                        "\nNot embedded (unsupported URL): {}",
+                        skipped.join(", ")
+                    ));
+                }
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": text
+                    }],
+                    "isError": false
+                }))
+            }
+            "get_settings" => {
+                let settings = self.get_settings().await?;
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "WordPress Settings:\n- Title: {}\n- Description: {}\n- Show on front: {}\n- Posts per page: {}\n- Language: {}",
+                            settings.title.unwrap_or("N/A".to_string()),
+                            settings.description.unwrap_or("N/A".to_string()),
+                            settings.show_on_front.unwrap_or("posts".to_string()),
+                            settings.posts_per_page.unwrap_or(10),
+                            settings.language.unwrap_or("en_US".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "update_settings" => {
+                let args = params.arguments.unwrap_or_default();
+
+                let params = SettingsUpdateParams {
+                    title: args
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    description: args
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    timezone: args
+                        .get("timezone")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    show_on_front: args
+                        .get("show_on_front")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    page_on_front: args.get("page_on_front").and_then(|v| v.as_u64()),
+                    page_for_posts: args.get("page_for_posts").and_then(|v| v.as_u64()),
+                    posts_per_page: args.get("posts_per_page").and_then(|v| v.as_u64()),
+                    default_category: args.get("default_category").and_then(|v| v.as_u64()),
+                    language: args
+                        .get("language")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                };
+
+                let settings = self.update_settings(params).await?;
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Settings updated successfully:\n- Title: {}\n- Description: {}\n- Show on front: {}",
+                            settings.title.unwrap_or("N/A".to_string()),
+                            settings.description.unwrap_or("N/A".to_string()),
+                            settings.show_on_front.unwrap_or("posts".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "set_front_page" => {
+                let args = params.arguments.unwrap_or_default();
+                let page_id = args
+                    .get("page_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| McpError::InvalidParams("Missing page_id".to_string()))?;
+
+                let settings = self.set_front_page(page_id).await?;
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Front page set to static page ID: {} (Show on front: {})",
+                            page_id,
+                            settings.show_on_front.unwrap_or("page".to_string())
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            "set_front_page_to_posts" => {
+                let args = params.arguments.unwrap_or_default();
+                let posts_page_id = args.get("posts_page_id").and_then(|v| v.as_u64());
+
+                self.set_front_page_to_posts(posts_page_id).await?;
+
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "Front page set to latest posts{}",
+                            if let Some(page_id) = posts_page_id {
+                                format!(" (Posts page ID: {})", page_id)
+                            } else {
+                                String::new()
+                            }
+                        )
+                    }],
+                    "isError": false
+                }))
+            }
+            _ => Err(McpError::ToolNotFound(params.name)),
+        }
+    }
+}
