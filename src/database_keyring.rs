@@ -248,7 +248,15 @@ fn set(
                     path.display()
                 ));
             }
+            // 書き足さないときも、設定ファイルがあれば、そのロックの中で入れる
+            // （PR #864のレビュー。同じ設定ファイルに書き足している別の`set`が、
+            // 失敗の戻しで、ここで入れた中身を上書きしないように）
+            let lock = match &content {
+                Some(_) => Some(lock_config(path)?),
+                None => None,
+            };
             let (answers, _) = pending.store(io, store)?;
+            drop(lock);
             io.say("Add this to the config file:\n");
             io.say(&database_toml(&answers)?);
             Ok(())
