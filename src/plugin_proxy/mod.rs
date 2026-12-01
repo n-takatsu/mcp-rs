@@ -1562,6 +1562,19 @@ impl Connection {
                                     }
                                 })
                             }
+                            // 既に取り消されていれば、送らずに断る（PR #856のレビュー）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call"
+                                    && cancel
+                                        .as_ref()
+                                        .is_some_and(|cancel| cancel.is_cancelled()) =>
+                            {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": { "code": -32800, "message": "the tool call was cancelled" }
+                                })
+                            }
                             (Some(wordpress), wordpress::REQUEST_METHOD)
                                 if method == "tools/call" =>
                             {
@@ -1572,9 +1585,12 @@ impl Connection {
                                 // （WordPressに届いた変更を、記録から漏らさない）。
                                 // 監査ログの呼び出し元は、このツールの呼び出しのもの
                                 let caller = crate::mcp::current_caller().unwrap_or_default();
+                                // 別のタスクが動き出す前から数える（止めるときに待つため。
+                                // PR #856のレビュー）
+                                let ticket = wordpress.start_relay();
                                 let relay =
                                     tokio::spawn(crate::mcp::with_caller(caller, async move {
-                                        wordpress.relay(&params).await
+                                        wordpress.relay(&params, ticket).await
                                     }));
                                 let relay = async {
                                     relay.await.unwrap_or_else(|e| {

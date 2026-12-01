@@ -137,20 +137,14 @@ pub struct PluginWordPress {
     audit_logger: Arc<AuditLogger>,
     /// 送っている途中の要求の数（止めるときに、監査ログに残すまで待つ。
     /// PR #856のレビュー）
-    in_flight: tokio::sync::watch::Sender<usize>,
+    in_flight: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
-/// 送っている途中の要求を数える。終わる（落とす）と減らす
-struct InFlight<'a>(&'a tokio::sync::watch::Sender<usize>);
+/// 送っている途中の要求を数える（`PluginWordPress::start_relay`）。監査ログに
+/// 残し終えて落とすと減らす
+pub struct RelayTicket(Arc<tokio::sync::watch::Sender<usize>>);
 
-impl<'a> InFlight<'a> {
-    fn new(counter: &'a tokio::sync::watch::Sender<usize>) -> Self {
-        counter.send_modify(|n| *n += 1);
-        Self(counter)
-    }
-}
-
-impl Drop for InFlight<'_> {
+impl Drop for RelayTicket {
     fn drop(&mut self) {
         self.0.send_modify(|n| *n = n.saturating_sub(1));
     }
@@ -198,7 +192,7 @@ impl PluginWordPress {
             sites: map,
             client,
             audit_logger,
-            in_flight: tokio::sync::watch::channel(0).0,
+            in_flight: Arc::new(tokio::sync::watch::channel(0).0),
         })))
     }
 
@@ -227,10 +221,16 @@ impl PluginWordPress {
         }
     }
 
+    /// 要求を数え始める。送るタスクを動かす前に呼び、`relay`に渡す
+    pub fn start_relay(&self) -> RelayTicket {
+        self.in_flight.send_modify(|n| *n += 1);
+        RelayTicket(self.in_flight.clone())
+    }
+
     /// プラグインの要求（`params`）を、サイトへ送る。返すのは、JSON-RPCの
-    /// `result`か`error`
-    pub async fn relay(&self, params: &Value) -> Result<Value, Value> {
-        let _in_flight = InFlight::new(&self.in_flight);
+    /// `result`か`error`。`ticket`は、監査ログに残し終えてから落とす
+    pub async fn relay(&self, params: &Value, ticket: RelayTicket) -> Result<Value, Value> {
+        let _ticket = ticket;
         let started = std::time::Instant::now();
         let request = match Request::parse(params, &self.sites) {
             Ok(request) => request,
@@ -764,11 +764,37 @@ mod tests {
         );
     }
 
+    /// 止めるときは、数え始めた（送るタスクがまだ動いていない）要求も、
+    /// 終わるまで待つ（PR #856のレビュー）
+    #[tokio::test]
+    async fn test_wait_until_idle_waits_for_started_relays() {
+        let wp = wordpress("https://example.com", &["blog"]);
+        // 何も無ければ、すぐ戻る
+        let started = std::time::Instant::now();
+        wp.wait_until_idle(Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // 数え始めた要求があれば、落とすまで待つ
+        let ticket = wp.start_relay();
+        let started = std::time::Instant::now();
+        tokio::join!(wp.wait_until_idle(Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(ticket);
+        });
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(300) && waited < Duration::from_secs(4),
+            "{waited:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_relay_rejects_before_sending_and_audits() {
         let wp = wordpress("https://example.com", &["blog"]);
         let e = wp
-            .relay(&json!({ "method": "GET", "path": "/wp-admin/" }))
+            .relay(
+                &json!({ "method": "GET", "path": "/wp-admin/" }),
+                wp.start_relay(),
+            )
             .await
             .unwrap_err();
         assert_eq!(e["code"], json!(INVALID_PARAMS));
