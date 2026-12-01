@@ -2950,6 +2950,45 @@ pub(crate) mod tests {
                             }));
                             continue;
                         }
+                        "noisy" if args.get("oversized").is_some() => {
+                            // 上限を超える行（要求）を書く。`id`は、前の呼び出し・この
+                            // 呼び出しのもの、または読めない（PR #856のレビュー）
+                            let pad = "x".repeat(4096);
+                            let which = args["oversized"].as_str().unwrap_or("");
+                            let line = match which {
+                                "prev" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.as_u64().unwrap() - 1,
+                                    "method": "x",
+                                    "params": pad
+                                }),
+                                "current" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "method": "x",
+                                    "params": pad
+                                }),
+                                _ => json!({ "params": pad, "jsonrpc": "2.0", "method": "x" }),
+                            };
+                            {
+                                let mut raw = std::io::stdout();
+                                raw.write_all(format!("{line}\n").as_bytes()).unwrap();
+                                raw.flush().unwrap();
+                            }
+                            if which != "prev" {
+                                // この呼び出しには答えない
+                                continue;
+                            }
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": "wp-1",
+                                "method": "mcp-rs/wordpress/request",
+                                "params": args["wordpress"]
+                            }));
+                            let reply: Value =
+                                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                            text_result(reply.to_string())
+                        }
                         "noisy" if args.get("wordpress").is_some() => {
                             // `mcp-rs/wordpress/request`を送り、答えをそのまま返す（#787）
                             send(json!({
@@ -3377,6 +3416,68 @@ password = \"secret\"
         let message = reply["error"]["message"].as_str().unwrap();
         assert!(message.contains("earlier tool call"), "{message}");
         handler.shutdown().await;
+    }
+
+    /// 上限を超える行は、応答か要求か分からないので、その`id`で、答えられて
+    /// いない呼び出しから外さない（PR #856のレビュー）。前の呼び出しの`id`・
+    /// この呼び出しの`id`・読めない`id`のどれでも、後のWordPressへの要求は断る
+    #[tokio::test]
+    async fn test_oversized_line_does_not_clear_unanswered_calls() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let refused = |result: Result<Value, McpError>| {
+            let result = result.unwrap();
+            let reply: Value = serde_json::from_str(text(&result)).unwrap();
+            assert_eq!(reply["error"]["code"], json!(-32600), "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap().to_string();
+            assert!(message.contains("earlier tool call"), "{message}");
+        };
+        let wordpress = json!({ "method": "GET", "path": "/wp-admin/" });
+        for which in ["prev", "current", "none"] {
+            let mut config = test_plugin_config("wpbig");
+            config.wordpress_sites = vec!["blog".to_string()];
+            config.call_timeout_seconds = Some(1);
+            config.max_response_bytes = Some(1000);
+            let handler = PluginHandler::start_with_sites(
+                &config,
+                Arc::new(AuditLogger::with_defaults()),
+                &sites,
+            )
+            .await
+            .unwrap();
+            if which == "prev" {
+                // 前の呼び出しは答えないまま期限切れ。次の呼び出しの最中に、
+                // その`id`の上限を超える行が届く
+                let error = call(&handler, "wpbig__noisy", json!({ "noanswer": true }))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("did not respond"), "{error}");
+                refused(
+                    call(
+                        &handler,
+                        "wpbig__noisy",
+                        json!({ "oversized": which, "wordpress": wordpress }),
+                    )
+                    .await,
+                );
+            } else {
+                // この呼び出しの`id`、または読めない`id`の上限を超える行で、
+                // 呼び出しは失敗する。次の呼び出しの要求は断る
+                let error = call(&handler, "wpbig__noisy", json!({ "oversized": which }))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("larger than max_response_bytes"),
+                    "{which}: {error}"
+                );
+                refused(call(&handler, "wpbig__noisy", json!({ "wordpress": wordpress })).await);
+            }
+            handler.shutdown().await;
+        }
     }
 
     /// `mcp-rs check`は、`env`の`MCP_RS_WORDPRESS_SITES`を、起動せずに
