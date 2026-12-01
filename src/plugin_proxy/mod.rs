@@ -706,7 +706,7 @@ async fn start_egress_proxy(
         .spawn()
         .map_err(|e| format!("could not start the egress proxy with '{program}': {e}"))?;
     if let Some(stderr) = proxy.stderr.take() {
-        spawn_stderr_logger(format!("{plugin}/egress"), stderr);
+        spawn_stderr_logger(format!("{plugin}/egress"), stderr, Arc::default());
     }
     let stdout = proxy
         .stdout
@@ -1814,7 +1814,11 @@ fn call_tool_result_for_client(plugin: &str, result: Value) -> Result<Value, Mcp
 }
 
 /// プラグインの標準エラー出力を、1行ずつ本体のログに記録する。
-fn spawn_stderr_logger(plugin: String, stderr: tokio::process::ChildStderr) {
+fn spawn_stderr_logger(
+    plugin: String,
+    stderr: tokio::process::ChildStderr,
+    secrets: Arc<Vec<String>>,
+) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
         let mut buf = Vec::new();
@@ -1828,7 +1832,7 @@ fn spawn_stderr_logger(plugin: String, stderr: tokio::process::ChildStderr) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
-                    let line = line.trim_end();
+                    let line = redact_secrets(line.trim_end(), &secrets);
                     if !line.is_empty() {
                         info!("[plugin {}] {}", plugin, line);
                     }
@@ -1837,6 +1841,36 @@ fn spawn_stderr_logger(plugin: String, stderr: tokio::process::ChildStderr) {
         }
     });
 }
+
+/// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
+/// 関係の無い文字まで伏せるので除く。`MCP_RS_WORDPRESS_SITES`（サイトの名前）も
+/// 秘密ではないので除く。長い順（重なる値の、長い方を先に伏せる）
+fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
+    let mut secrets: Vec<String> = env
+        .iter()
+        .filter(|(key, _)| !same_env_name(key, wordpress::SITES_ENV_VAR))
+        .map(|(_, value)| value.clone())
+        .filter(|value| value.chars().count() >= MIN_REDACTED_SECRET_CHARS)
+        .collect();
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets.dedup();
+    Arc::new(secrets)
+}
+
+/// `line`の中の`secrets`を`***`にする（#861。プラグインが、渡された値を
+/// エラー等で標準エラーに書いても、mcp-rsのログに残さない）
+fn redact_secrets(line: &str, secrets: &[String]) -> String {
+    let mut line = line.to_string();
+    for secret in secrets {
+        if line.contains(secret.as_str()) {
+            line = line.replace(secret.as_str(), "***");
+        }
+    }
+    line
+}
+
+/// ログで伏せる値の、最も短い長さ（文字数）
+const MIN_REDACTED_SECRET_CHARS: usize = 6;
 
 /// プラグイン1つ分の中継用ハンドラー
 pub struct PluginHandler {
@@ -1942,6 +1976,8 @@ impl PluginHandler {
             ));
             env.sort();
         }
+        // プラグインの標準エラーで伏せる値（#861）
+        let secrets = secrets_to_redact(&env);
         let mut cleanup = None;
         // `network = "allowlist"`の中継のプロキシ（#615）
         let mut egress_proxy = None;
@@ -2092,7 +2128,7 @@ impl PluginHandler {
             }
             return Err("could not open the plugin's standard input/output".to_string());
         };
-        spawn_stderr_logger(config.name.clone(), stderr);
+        spawn_stderr_logger(config.name.clone(), stderr, secrets);
 
         let mut connection = Connection {
             plugin: config.name.clone(),
@@ -2821,6 +2857,30 @@ pub(crate) mod tests {
         second_only.then = Some(Box::new(exit_cleanup(3)));
         let error = second_only.execute().unwrap_err();
         assert!(error.contains("exit 3`"), "{error}");
+    }
+
+    /// プラグインに渡した値は、標準エラーのログで伏せる。短い値とサイトの
+    /// 名前は伏せない（#861）
+    #[test]
+    fn test_secrets_are_redacted_from_stderr() {
+        let env = vec![
+            ("API_KEY".to_string(), "sk-secret-123".to_string()),
+            ("TOKEN".to_string(), "sk-secret-123456".to_string()),
+            ("REGION".to_string(), "eu".to_string()),
+            ("MCP_RS_WORDPRESS_SITES".to_string(), "blogsite".to_string()),
+        ];
+        let secrets = secrets_to_redact(&env);
+        assert_eq!(
+            *secrets,
+            vec!["sk-secret-123456".to_string(), "sk-secret-123".to_string()]
+        );
+        assert_eq!(
+            redact_secrets(
+                "bad key sk-secret-123456 and sk-secret-123 in eu for blogsite",
+                &secrets
+            ),
+            "bad key *** and *** in eu for blogsite"
+        );
     }
 
     /// 出入り口を切り離せないエンジン（Docker 27以前・Podman等）では、
