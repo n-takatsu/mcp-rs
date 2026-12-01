@@ -248,12 +248,19 @@ fn set(
                     path.display()
                 ));
             }
-            // 書き足さないときも、設定ファイルがあれば、そのロックの中で入れる
-            // （PR #864のレビュー。同じ設定ファイルに書き足している別の`set`が、
-            // 失敗の戻しで、ここで入れた中身を上書きしないように）
-            let lock = match &content {
-                Some(_) => Some(lock_config(path)?),
-                None => None,
+            // 書き足さないときも、設定ファイルのロックの中で入れる（PR #864の
+            // レビュー。同じ設定ファイルに書き足している別の`set`が、失敗の
+            // 戻しで、ここで入れた中身を上書きしないように）。質問の間に設定
+            // ファイルが作られることもあるので、無くてもロックする。ロックの
+            // ファイルを置くフォルダが無ければ、書き足す`set`も無いので、ロック
+            // しない
+            let folder_exists = path
+                .parent()
+                .is_none_or(|folder| folder.as_os_str().is_empty() || folder.is_dir());
+            let lock = if folder_exists {
+                Some(lock_config(path)?)
+            } else {
+                None
             };
             let (answers, _) = pending.store(io, store)?;
             drop(lock);
