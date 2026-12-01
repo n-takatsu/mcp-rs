@@ -97,13 +97,48 @@ env = { EXAMPLE_REGION = "eu" }   # variables in env and in the entry are both p
 ```
 
 - The entry is tied to the plugin's settings as they were when you ran `set`: everything in its `[[plugins]]` that decides what runs, where, and with what (`command`, `args`, `env`, `working_dir`, and all of `[plugins.container]` or `[plugins.kubernetes]`, such as `mounts`, `network`, `docker_command`, `context` and `namespace`), compared exactly as written. mcp-rs passes the variables only to a plugin whose settings still match, so a config file someone else wrote cannot hand them to another program
-- Not tied: `name`, `enabled`, `keyring`, `call_timeout_seconds`, `max_response_bytes`, `rate_limit`, `trust_annotations`, the resource limits (`memory`, `cpus`, `cpu`, `pids_limit`), `start_timeout_seconds`, `image_pull_policy`, and the image's tag and digest (so updating the image needs nothing). After changing anything else, run `set` again
+- Not tied: `name`, `enabled`, `keyring`, `call_timeout_seconds`, `max_response_bytes`, `rate_limit`, `trust_annotations`, `wordpress_sites`, the resource limits (`memory`, `cpus`, `cpu`, `pids_limit`), `start_timeout_seconds`, `image_pull_policy`, and the image's tag and digest (so updating the image needs nothing). After changing anything else, run `set` again
 - Without `working_dir`, a child-process plugin with `keyring` runs in the folder of the config file (not the folder mcp-rs was started in, so a relative path in the arguments always means the same file). A plugin on Kubernetes with `keyring` must set both `context` and `namespace`
 - `show` and the error messages show the image or the command and the number of arguments, not the arguments or the values of `env`
 - A variable may be either in `env` or in the entry, not in both: if both have it, the plugin does not start (on Windows, names that differ only in case are the same variable). In a container or on Kubernetes, the names in the entry follow the same rules as `env` there: in a container, not `PATH` or `DOCKER_*`; on Kubernetes, only letters, digits, `-`, `.` and `_`, and not the proxy variables with `network = "allowlist"`. `set` refuses such a name before asking for its value
 - If the entry cannot be read, the plugin does not start, and the message says why. `mcp-rs check` checks the entry, also with `--offline`
 - `mcp-rs uninstall` offers to delete the entries named by `keyring` in `[[plugins]]` too. An entry that no `keyring` names (for example when you did not let `set` add `keyring`, or writing the config file failed) is not found this way: delete it with `mcp-rs plugin keyring delete <entry>`
 - The entry does not check which Docker daemon or Kubernetes cluster the variables go to. `docker` and `kubectl` choose it from the environment mcp-rs runs in (such as `DOCKER_HOST`, `DOCKER_CONTEXT` and `KUBECONFIG`), so keep that environment under your own control
+
+## Using a WordPress site registered in mcp-rs
+
+From v0.32.0, a plugin can use the WordPress sites that mcp-rs itself uses ([handlers.wordpress]), without being given their passwords. This is for plugins that add tools for WordPress plugins (such as WooCommerce, Redirection or ACF) that mcp-rs does not have.
+
+```toml
+[[plugins]]
+name = "shop"
+wordpress_sites = ["shop"]   # the site names in [handlers.wordpress.sites.<name>]; "default" with a single [handlers.wordpress]
+
+[plugins.container]
+image = "ghcr.io/example/woocommerce-mcp@sha256:..."
+# network stays "none": the plugin does not connect to the site itself
+```
+
+mcp-rs does not pass the site's URL, user name or application password to the plugin. Instead, while one of the plugin's tools is being called, the plugin sends mcp-rs a JSON-RPC request over the same connection (its standard input and output), and mcp-rs sends it to the site with the credentials:
+
+```json
+{"jsonrpc": "2.0", "id": "1", "method": "mcp-rs/wordpress/request",
+ "params": {"site": "shop", "method": "GET", "path": "/wp-json/wc/v3/products",
+            "query": {"per_page": 10}}}
+```
+
+- `site`: one of the plugin's `wordpress_sites` (can be left out when it has only one). `method`: `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. `path`: under `/wp-json/` (the site's REST API), without `?`, `#`, `.` or `..` segments. `query`: an object of strings, numbers, booleans, or arrays of them. `body`: any JSON, sent as `application/json` (not with `GET`)
+- The answer is `{"status": 200, "headers": {...}, "body": ...}`, with the status of the site's answer (also for errors such as 404), the headers `content-type`, `link`, `x-wp-total` and `x-wp-totalpages`, and the body as JSON (or as a string, if it is not JSON). A request that mcp-rs refuses, or that cannot reach the site, gets a JSON-RPC error
+- A plugin learns which sites it can use from `initialize` (`capabilities.experimental["mcp-rs/wordpress"].sites`) and from the environment variable `MCP_RS_WORDPRESS_SITES` (the names, separated by `,`)
+
+What mcp-rs enforces:
+
+- **Only the sites you name**, and only sites that mcp-rs uses: a site with `enabled = false`, or any site when `[handlers.wordpress]` is not enabled, cannot be named, and the plugin does not start. `mcp-rs check` reports it, also with `--offline`
+- **Only the REST API of that site**, over HTTPS. mcp-rs does not follow redirects, so the credentials are never sent to another address
+- **Only during a tool call**: a request sent at any other time (for example while the plugin starts) is refused. The request belongs to the call: when the call is cancelled or reaches `call_timeout_seconds`, mcp-rs stops waiting for the site, but a request already sent to the site runs to the end and is recorded in the audit log
+- **Audit log and rate limit**: each request is recorded in the audit log (plugin, site, method and path, the status, and who called the tool), and limited by the site's `rate_limit` (counted for each plugin, apart from the WordPress tools of mcp-rs)
+- **What the plugin can do with the site is not limited further**: it can do anything the WordPress user can do through the REST API, including changing and deleting content. Name a site only for a plugin you trust, and use a WordPress user with only the roles the plugin needs. With an API key or token limited to `@read_only` in HTTP mode, a plugin's tools are left out unless you set `trust_annotations = true`; a tool marked read-only can still send `POST` requests, so check the plugin before setting it
+- Changes to `[handlers.wordpress]` take effect when mcp-rs restarts, also for plugins
 
 ## Managing plugins from the command line
 
@@ -397,7 +432,7 @@ mcp-rs asks plugins for MCP protocol version 2025-11-25, and also works with plu
 ## What mcp-rs enforces
 
 - **Isolation (container and Kubernetes only)**: See [Running a plugin in a container](#running-a-plugin-in-a-container) and [Running a plugin on Kubernetes](#running-a-plugin-on-kubernetes)
-- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs. Only the variables in `env` and in its `keyring` entry are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
+- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs (also with `wordpress_sites`). Only the variables in `env` and in its `keyring` entry are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
 - **Rate limiting**: Tool calls to each plugin are rate limited, with the same defaults as WordPress
 - **Read-only marks**: A plugin marks its own tools as read-only (`readOnlyHint`). In HTTP mode, an API key or token limited to `@read_only` does not get the plugin's tools, because mcp-rs cannot check the marks (v0.27.0 and later). Set `trust_annotations = true` after checking the plugin's tools, or allow them by name. MCP clients still see the marks as the plugin sent them
 - **Audit log**: Every plugin tool call is recorded, whether it succeeds or fails, in the same audit log file as WordPress tool calls (see [Audit Log](../security/#audit-log))
@@ -410,7 +445,7 @@ mcp-rs asks plugins for MCP protocol version 2025-11-25, and also works with plu
 
 - **The plugin cannot start** (the command is not found, or it does not answer `initialize` and `tools/list` within `call_timeout_seconds`): mcp-rs logs a warning and starts without that plugin
 - **The plugin exits or stops responding later**: mcp-rs keeps running. Calls to that plugin's tools return an error that says the plugin is not running. Restart mcp-rs to start the plugin again. mcp-rs does not restart plugins automatically
-- **Requests from the plugin** (such as sampling): mcp-rs answers that they are not supported
+- **Requests from the plugin** (such as sampling): mcp-rs answers that they are not supported, except `mcp-rs/wordpress/request` from a plugin with `wordpress_sites` (see [Using a WordPress site registered in mcp-rs](#using-a-wordpress-site-registered-in-mcp-rs))
 
 ## Notes
 

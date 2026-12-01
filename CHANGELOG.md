@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- プラグインが、本体に登録したWordPressのサイトを使えるようにした（#787）。
+  `[[plugins]]`に`wordpress_sites = ["shop"]`と書くと、プラグインは、ツールの
+  呼び出しの最中に、標準入出力の接続で`mcp-rs/wordpress/request`を本体に送り、
+  本体が資格情報を付けて、そのサイトのREST API（`/wp-json/`の下）へ送る。
+  WooCommerce・Redirection・ACF等のツールを、本体に入れずにプラグインで足せる
+  - サイトのURL・ユーザー名・アプリケーションパスワードは、プラグインに渡さない。
+    プラグインは、使えるサイトの名前だけを、`initialize`の
+    `capabilities.experimental["mcp-rs/wordpress"]`と環境変数
+    `MCP_RS_WORDPRESS_SITES`で知る。プラグインの通信（`network`）は開けずに済み、
+    コンテナ・Kubernetesでも同じに使える
+  - 使えるのは、書いたサイトのうち本体で使っているもの（`enabled = false`の
+    サイトは不可）だけで、HTTPSのそのサイトの`/wp-json/`の下だけ。転送
+    （リダイレクト）は追わない。`.`・`..`・`%2e`等でREST APIの外に出るパスは断る
+  - ツールの呼び出しの外（起動の最中等）に送った要求は断る。ツールの呼び出しが
+    取り消された・期限を過ぎたら、サイトの答えを待たないが、送った要求は終わり
+    まで進め、監査ログに残す
+  - 1回ずつ監査ログに残し（プラグイン・サイト・メソッド・パス・応答の状態・
+    ツールの呼び出し元）、サイトの`rate_limit`で数える（プラグインごと）
+  - `wordpress_sites`は、`keyring`の項目を結び付ける設定に含めない（変えても
+    `plugin keyring set`をし直さずに済む）
+  - 書いたサイトが本体で使われていなければ、プラグインは起動しない。
+    `mcp-rs check`は、`--offline`でも知らせる
+  - ライブラリとして使う場合: `start_plugins_until`は、使えるサイト
+    （`PluginWordPressSites`）を受け取る。`PluginHandler::start_with_sites`を足した
+
 - 動いている間に、設定ファイルの`[[plugins]]`の変更を反映するようにした（#849）。
   数秒ごとに設定ファイルを確かめ、足した・有効にしたプラグインを起動し、消した・
   無効にしたプラグインを止め、設定の変わったプラグインを起動し直す（ほかの
