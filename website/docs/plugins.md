@@ -244,11 +244,12 @@ image = "example/search-mcp@sha256:..."   # pin the image by digest
 network = "allowlist"
 allowed_hosts = ["api.example.com:443"]   # host:port; "*.example.com:443" also allows its subdomains
 # egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+# allow_unisolated_gateway = true   # only for Docker older than 28 or Podman; see below
 ```
 
 mcp-rs then:
 
-1. creates an internal Docker network (`docker network create --internal`, named `mcp-rs-<plugin name>-<random>-net`), from which containers cannot reach the outside. On Docker 28 or later, its gateway is also isolated (`com.docker.network.bridge.gateway_mode_ipv4=isolated`), so that the plugin cannot reach services on the Docker host through the gateway address. mcp-rs decides this by the engine version (`docker version`): on an older engine, it creates the network without it and warns in the log, and when the version cannot be read, the plugin does not start
+1. creates an internal Docker network (`docker network create --internal`, named `mcp-rs-<plugin name>-<random>-net`), from which containers cannot reach the outside. On Docker 28 or later, its gateway is also isolated (`com.docker.network.bridge.gateway_mode_ipv4=isolated`), so that the plugin cannot reach services on the Docker host through the gateway address. mcp-rs decides this by the engine version (`docker version`): on an older engine, the plugin does not start unless `allow_unisolated_gateway = true` is set (then mcp-rs creates the network without it and warns in the log), and when the version cannot be read, the plugin does not start
 2. creates a second, ordinary network (`mcp-rs-<plugin name>-<random>-out`) and starts an egress proxy in a second container (`mcp-rs-<plugin name>-<random>-egress`), on both networks. The proxy is mcp-rs itself (`mcp-rs egress-proxy`), from the mcp-rs Docker image of the same version, with the same restrictions as the plugin (no capabilities, read-only)
 3. starts the plugin on the internal network, with `HTTPS_PROXY` and `HTTP_PROXY` (and the lower-case names) set to the proxy
 
@@ -265,7 +266,8 @@ Before using it:
 What it does not protect:
 
 - A plugin can still send data to the allowed hosts themselves
-- On Docker older than 28 (or another engine, such as Podman, that does not support the isolated gateway), the plugin can reach services on the Docker host at the internal network's gateway address without going through the proxy (on Docker 29.9 without the isolated gateway, this was checked to be possible). mcp-rs warns in the log in that case. Do not leave services without authentication listening on all addresses of such a host
+- On Docker older than 28 (or another engine, such as Podman, that does not support the isolated gateway), the plugin could reach services on the Docker host at the internal network's gateway address without going through the proxy (on Docker 29.9 without the isolated gateway, this was checked to be possible). From v0.32.0, mcp-rs does not start such a plugin, and says why. To start it anyway, set `allow_unisolated_gateway = true` in `[plugins.container]`; mcp-rs then warns in the log, and you should not leave services without authentication listening on all addresses of that host. If the plugin has `keyring`, run `mcp-rs plugin keyring set` again after adding it, because the setting is tied to the entry
+- A tunnel through which nothing passes in either direction for 5 minutes is closed, so that connections left open do not use up the proxy (it relays up to 256 at a time). A connection that keeps passing data is not closed
 - Name lookups of the plugin are answered by Docker's own DNS server. On Docker 29.9, it does not look up outside names for an internal network (checked); other versions may differ, and then a plugin may be able to send small amounts of data in DNS queries
 - It applies to container and Kubernetes plugins only (for Kubernetes, see [Reaching only some hosts on Kubernetes](#reaching-only-some-hosts-on-kubernetes)). A child-process plugin has no isolation
 - Limiting the network does not stop prompt injection: a plugin can still write instructions for the AI in its tool descriptions and results. Do not use a plugin you do not trust in the same conversation as tools that change things (WordPress, `[database]` with `allow_write`); check what such tools are about to do before you approve them; and in HTTP mode, give separate API keys the tools they need

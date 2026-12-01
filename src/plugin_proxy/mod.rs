@@ -312,6 +312,8 @@ struct EgressLaunch {
     proxy_name: String,
     /// 中継のプロキシを起動する`docker run`の引数
     proxy_args: Vec<String>,
+    /// 出入り口を切り離せないエンジンでも起動する（`allow_unisolated_gateway`、#860）
+    allow_unisolated_gateway: bool,
 }
 
 /// `docker run`の引数を組み立てる。`env_keys`は、値をdockerコマンドの
@@ -548,6 +550,7 @@ fn egress_launch(
         outside_network,
         proxy_name,
         proxy_args,
+        allow_unisolated_gateway: container.allow_unisolated_gateway.unwrap_or(false),
     })
 }
 
@@ -631,6 +634,23 @@ async fn create_network(
 
 /// 内部のネットワークを作り、中継のプロキシを起動して、待ち受けを始めるまで
 /// 待つ（#615）。返すプロキシの子プロセスは、プラグインと一緒に止める
+/// 内部のネットワークの出入り口を切り離すか（`true`）、切り離さずに作るか
+/// （`false`）。切り離せないエンジンでは、`allow`のときだけ作る（#860）。版が
+/// 読めなければ作らない（PR #828のレビュー。`docker version`の一時的な失敗で、
+/// 切り離さずに作らない）
+fn isolate_gateway(program: &str, major: Option<u32>, allow: bool) -> Result<bool, String> {
+    match major {
+        Some(major) if major >= ISOLATED_GATEWAY_MIN_DOCKER => Ok(true),
+        Some(_) if allow => Ok(false),
+        Some(major) => Err(format!(
+            "the container engine (version {major}) cannot isolate the gateway of the internal network for allowed_hosts, so the plugin could reach services on the Docker host without the egress proxy. Use Docker {ISOLATED_GATEWAY_MIN_DOCKER} or later, or set allow_unisolated_gateway = true in [plugins.container] to start it anyway"
+        )),
+        None => Err(format!(
+            "could not read the version of the container engine (`{program} version`), which decides whether the internal network for allowed_hosts can isolate its gateway"
+        )),
+    }
+}
+
 async fn start_egress_proxy(
     plugin: &str,
     program: &str,
@@ -664,22 +684,16 @@ async fn start_egress_proxy(
     // 失敗したら、切り離さずに作り直すことはしない
     // 版が読めないときは、起動しない（PR #828のレビュー。`docker version`の
     // 一時的な失敗で、切り離さずに作らない）
-    match engine_major_version(program, env).await {
-        Some(major) if major >= ISOLATED_GATEWAY_MIN_DOCKER => {
-            create_network(plugin, program, env, internal(true), &egress.network).await?;
-        }
-        Some(major) => {
-            create_network(plugin, program, env, internal(false), &egress.network).await?;
-            warn!(
-                "Plugin '{}': the gateway of the internal network is not isolated (the engine is version {}). The plugin may reach services on the Docker host at the gateway address without the egress proxy. Docker {} or later isolates it",
-                plugin, major, ISOLATED_GATEWAY_MIN_DOCKER
-            );
-        }
-        None => {
-            return Err(format!(
-                "could not read the version of the container engine (`{program} version`), which decides whether the internal network for allowed_hosts can isolate its gateway"
-            ));
-        }
+    let major = engine_major_version(program, env).await;
+    let isolated = isolate_gateway(program, major, egress.allow_unisolated_gateway)?;
+    create_network(plugin, program, env, internal(isolated), &egress.network).await?;
+    if !isolated {
+        warn!(
+            "Plugin '{}': the gateway of the internal network is not isolated (the engine is version {}; allowed by allow_unisolated_gateway). The plugin may reach services on the Docker host at the gateway address without the egress proxy. Docker {} or later isolates it",
+            plugin,
+            major.unwrap_or_default(),
+            ISOLATED_GATEWAY_MIN_DOCKER
+        );
     }
     // プロキシだけが外に出るネットワーク
     let outside = vec!["network".to_string(), "create".to_string()];
@@ -807,18 +821,62 @@ impl Cleanup {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let output = command
-            .output()
+        let mut child = command
+            .spawn()
             .map_err(|e| format!("could not run `{}`: {}", self.command_line(), e))?;
-        if output.status.success() {
+        // 標準エラーは別のスレッドで読む（読まずに待つと、多く書いたときに止まる）
+        // 終わった後も、標準エラーを受け継いだ子孫が残ると読み終わらないので、
+        // 受け取るのにも期限を付ける（PR #863のレビュー）
+        let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+        if let Some(mut stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                // 読むのは上限まで（PR #863のレビュー。書き続ける子孫がいても
+                // 増え続けない。上限で読むのをやめ、パイプを閉じる）
+                let mut text = Vec::new();
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(&mut stderr, CLEANUP_STDERR_MAX_BYTES),
+                    &mut text,
+                );
+                let _ = stderr_sender.send(text);
+            });
+        }
+        // 返らないコマンドで、後の後片付けまで止めない（#860）。期限を過ぎたら
+        // 止めて失敗とし、呼ぶ側（`execute`）が次のコマンドへ進む
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() >= CLEANUP_COMMAND_TIMEOUT => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "`{}` did not finish within {} seconds (stopped)",
+                        self.command_line(),
+                        CLEANUP_COMMAND_TIMEOUT.as_secs()
+                    ));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => {
+                    return Err(format!(
+                        "could not wait for `{}`: {}",
+                        self.command_line(),
+                        e
+                    ))
+                }
+            }
+        };
+        if status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_bytes = stderr_receiver
+            .recv_timeout(CLEANUP_STDERR_TIMEOUT)
+            .unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         if self.ignore_already_removed && is_already_removed(&stderr) {
             return Ok(());
         }
         let stderr = stderr.trim();
-        let mut message = format!("`{}` failed ({})", self.command_line(), output.status);
+        let mut message = format!("`{}` failed ({})", self.command_line(), status);
         if !stderr.is_empty() {
             message.push_str(": ");
             message.push_str(&truncate(stderr, 300));
@@ -865,6 +923,22 @@ impl Drop for CleanupOnDrop {
 /// 準備の途中で落とされたときに、もう1度消すまでの時間。`check`等が後片付けを
 /// 待つ時間（10秒）に収まるようにする
 const CLEANUP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 後片付けのコマンドが終わった後、標準エラーを読み終えるのを待つ時間（PR #863の
+/// レビュー）
+const CLEANUP_STDERR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 後片付けのコマンドの標準エラーを読む上限（PR #863のレビュー）。失敗の
+/// 知らせには、先頭の300文字だけを使う
+const CLEANUP_STDERR_MAX_BYTES: u64 = 64 * 1024;
+
+/// 後片付けの1つのコマンド（`docker rm -f`・`kubectl delete`等）を待つ時間（#860）。
+/// テストでは短くする
+const CLEANUP_COMMAND_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(60)
+};
 
 /// テストで、後片付けの結果（`PENDING_CLEANUPS`・`CLEANUP_FAILURES`）を
 /// 読み出す（`wait_for_cleanups`）テストを、同時に動かさないためのロック。
@@ -2749,6 +2823,54 @@ pub(crate) mod tests {
         assert!(error.contains("exit 3`"), "{error}");
     }
 
+    /// 出入り口を切り離せないエンジン（Docker 27以前・Podman等）では、
+    /// `allow_unisolated_gateway`のときだけ起動する（#860）
+    #[test]
+    fn test_isolate_gateway() {
+        assert_eq!(isolate_gateway("docker", Some(28), false), Ok(true));
+        assert_eq!(isolate_gateway("docker", Some(29), true), Ok(true));
+        let e = isolate_gateway("docker", Some(27), false).unwrap_err();
+        assert!(e.contains("allow_unisolated_gateway = true"), "{e}");
+        assert_eq!(isolate_gateway("podman", Some(5), true), Ok(false));
+        let e = isolate_gateway("docker", None, true).unwrap_err();
+        assert!(e.contains("could not read the version"), "{e}");
+    }
+
+    /// 返らない後片付けのコマンドは、期限で止めて失敗とし、後のコマンドへ進む
+    /// （#860）
+    #[test]
+    fn test_cleanup_command_that_hangs_is_stopped() {
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 30".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = ("sleep", vec!["30".to_string()]);
+        let dir = tempfile::tempdir().unwrap();
+        let touched = dir.path().join("then");
+        // Windowsのコマンドは、`SystemRoot`が無いと起動できない
+        let env = std::env::var("SystemRoot")
+            .map(|root| vec![("SystemRoot".to_string(), root)])
+            .unwrap_or_default();
+        let hanging = Cleanup {
+            program: program.to_string(),
+            args,
+            env,
+            ignore_already_removed: false,
+            then: Some(Box::new(touch_cleanup(&touched))),
+        };
+        let started = std::time::Instant::now();
+        let error = hanging.execute().unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(touched.exists(), "the next cleanup did not run");
+    }
+
     /// 後片付けのコマンドが失敗したら、コマンドと終了コードを返す（#684）
     #[test]
     fn test_cleanup_execute_reports_failure() {
@@ -3970,6 +4092,7 @@ password = \"secret\"
             docker_command: None,
             allowed_hosts: None,
             egress_proxy_image: None,
+            allow_unisolated_gateway: None,
         }
     }
 

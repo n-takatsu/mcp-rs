@@ -798,6 +798,14 @@ pub struct PluginContainerConfig {
     /// このmcp-rsと同じ版のmcp-rsのイメージ（`ghcr.io/n-takatsu/mcp-rs:<版>`）。
     /// プラグインのイメージと同じく、事前に`docker pull`しておく
     pub egress_proxy_image: Option<String>,
+    /// `network = "allowlist"`で、内部のネットワークの出入り口（ゲートウェイ）を
+    /// 切り離せないエンジン（Docker 27以前・Podman等）でも起動する（#860）。
+    /// 省略時は`false`: 起動しない。切り離せないと、プラグインはDockerのホストの
+    /// 待ち受けに、プロキシを通さずに届きうる
+    /// 省いたときは書き出さない（`keyring`の結び付けの文字列を変えない。
+    /// PR #863のレビュー）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unisolated_gateway: Option<bool>,
 }
 
 /// プラグインをKubernetesのJobとして起動する設定（#413、
@@ -5442,6 +5450,29 @@ enabled = false
             ..settings()
         };
         assert!(McpConfig::resolve_database_credentials_with(&mut disabled, &store).is_ok());
+    }
+
+    /// 省いた`allow_unisolated_gateway`は、結び付けの文字列に出さない。前の版で
+    /// 入れた項目が、そのまま使える（PR #863のレビュー）
+    #[test]
+    fn test_plugin_keyring_binding_keeps_old_container_entries() {
+        let plugin: PluginConfig = toml::from_str(
+            "name = \"p\"
+[container]
+image = \"example/x:1\"
+",
+        )
+        .unwrap();
+        assert!(
+            !plugin
+                .keyring_binding()
+                .contains("allow_unisolated_gateway"),
+            "{}",
+            plugin.keyring_binding()
+        );
+        let mut allowed = plugin.clone();
+        allowed.container.as_mut().unwrap().allow_unisolated_gateway = Some(true);
+        assert_ne!(allowed.keyring_binding(), plugin.keyring_binding());
     }
 
     /// `keyring`の項目を結び付けるもの。イメージはタグ・ダイジェストを除き、

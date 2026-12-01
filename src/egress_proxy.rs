@@ -45,6 +45,11 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 同時に中継する接続の数の上限
 const MAX_CONNECTIONS: usize = 256;
 
+/// トンネルで、どちらの向きにも何も流れない時間の上限（#860）。両端が開いた
+/// まま黙ると、接続の枠（`MAX_CONNECTIONS`）が返らないので閉じる。流れている
+/// 長い接続は閉じない
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// 許可した行き先（`host:port`。`*.example.com:443`はサブドメイン）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedHost {
@@ -290,6 +295,76 @@ fn refuse(status: &'static str, reason: impl Into<String>) -> Refusal {
     }
 }
 
+/// 両方の向きにバイト列を渡す。両方が閉じるか、`idle`の間どちらにも何も
+/// 流れなければ終える（#860）。2つの向きは別々に進め、片方の書き込みが
+/// 詰まっても、もう片方と無通信の見張りは止めない（PR #863のレビュー）
+async fn relay_until_idle(client: &mut TcpStream, upstream: &mut TcpStream, idle: Duration) {
+    let started = tokio::time::Instant::now();
+    // 最後に何か流れた時刻（`started`からのミリ秒）
+    let last_activity = std::sync::atomic::AtomicU64::new(0);
+    let touch = || {
+        let elapsed = started.elapsed().as_millis() as u64;
+        last_activity.store(elapsed, std::sync::atomic::Ordering::Relaxed);
+    };
+    let (mut client_read, mut client_write) = client.split();
+    let (mut upstream_read, mut upstream_write) = upstream.split();
+    // 片方が読み書きに失敗したら、トンネルごと終える（相手が閉じただけなら、
+    // もう片方が終わるまで続ける。PR #863のレビュー）
+    let both = async {
+        tokio::try_join!(
+            pump(&mut client_read, &mut upstream_write, &touch),
+            pump(&mut upstream_read, &mut client_write, &touch),
+        )
+    };
+    let watch = async {
+        loop {
+            let last =
+                Duration::from_millis(last_activity.load(std::sync::atomic::Ordering::Relaxed));
+            let quiet = started.elapsed().saturating_sub(last);
+            if quiet >= idle {
+                eprintln!(
+                    "closed a tunnel with no traffic for {} seconds",
+                    idle.as_secs()
+                );
+                return;
+            }
+            tokio::time::sleep(idle - quiet).await;
+        }
+    };
+    tokio::select! {
+        _ = both => {}
+        () = watch => {}
+    }
+}
+
+/// 1つの向きに、相手が閉じるまで渡す。読み書きが進むたびに`touch`を呼ぶ
+/// （少しずつしか書けないときも、書けた分で無通信の時刻を延ばす。PR #863の
+/// レビュー）。相手が閉じたら書く側を閉じて`Ok`、読み書きに失敗したら`Err`
+async fn pump<R, W>(read: &mut R, write: &mut W, touch: &impl Fn()) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let n = read.read(&mut buffer).await?;
+        if n == 0 {
+            let _ = write.shutdown().await;
+            return Ok(());
+        }
+        touch();
+        let mut written = 0;
+        while written < n {
+            let wrote = write.write(&buffer[written..n]).await?;
+            if wrote == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            written += wrote;
+            touch();
+        }
+    }
+}
+
 async fn handle(mut client: TcpStream, policy: &Policy) {
     match connect(&mut client, policy).await {
         Ok((target, mut upstream, leftover)) => {
@@ -304,7 +379,7 @@ async fn handle(mut client: TcpStream, policy: &Policy) {
                 return;
             }
             eprintln!("allowed CONNECT {target}");
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            relay_until_idle(&mut client, &mut upstream, TUNNEL_IDLE_TIMEOUT).await;
         }
         Err(refusal) if refusal.status == CLOSED_WITHOUT_REQUEST => {}
         Err(refusal) => {
@@ -430,6 +505,41 @@ async fn read_head(client: &mut TcpStream) -> Result<(String, Vec<u8>), Refusal>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// つながった2組のTCPの接続（片方はトンネルに渡し、もう片方はテストが使う）
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (connected, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        (connected.unwrap(), accepted.unwrap().0)
+    }
+
+    /// トンネルは、両方向に渡し、何も流れない間が続いたら閉じる（#860）
+    #[tokio::test]
+    async fn test_tunnel_relays_and_closes_when_idle() {
+        let (mut client, mut client_side) = tcp_pair().await;
+        let (mut upstream_side, mut upstream) = tcp_pair().await;
+        let tunnel = tokio::spawn(async move {
+            relay_until_idle(
+                &mut client_side,
+                &mut upstream_side,
+                Duration::from_millis(500),
+            )
+            .await
+        });
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        upstream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        upstream.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        // 何も流さなければ、閉じる
+        tokio::time::timeout(Duration::from_secs(5), tunnel)
+            .await
+            .expect("the idle tunnel was not closed")
+            .unwrap();
+    }
 
     #[test]
     fn test_parse_allowed_hosts() {
