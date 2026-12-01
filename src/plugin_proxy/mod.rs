@@ -1509,9 +1509,9 @@ impl Connection {
                             "Plugin '{}' sent an oversized response for another request (ignored)",
                             self.plugin
                         );
-                        if let Some(other) = other.as_ref().and_then(Value::as_u64) {
-                            self.unanswered_calls.remove(&other);
-                        }
+                        // 応答か要求かは、途中までしか読んでいないので分からない。
+                        // 答えられていない呼び出しから外さない（WordPressへの要求を
+                        // 断る側に倒す。PR #856のレビュー）
                         continue;
                     }
                     self.unanswered_calls.remove(&id);

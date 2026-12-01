@@ -112,7 +112,7 @@ From v0.32.0, a plugin can use the WordPress sites that mcp-rs itself uses ([han
 ```toml
 [[plugins]]
 name = "shop"
-wordpress_sites = ["shop"]   # the <name> of [handlers.wordpress.sites.<name>] (even with one site there); "default" only when url is written directly in [handlers.wordpress]
+wordpress_sites = ["shop"]   # the <name> of [handlers.wordpress.sites.<name>] (even with one site there); when url is written directly in [handlers.wordpress], the name is "default"
 
 [plugins.container]
 image = "ghcr.io/example/woocommerce-mcp@sha256:..."

@@ -732,7 +732,7 @@ pub struct PluginConfig {
     /// プラグインに使わせる、本体のWordPressのサイトの名前（#787。例:
     /// `["blog"]`。`[handlers.wordpress.sites.<名前>]`の名前で、サイトが
     /// 1つでもその名前を書く。`sites`を使わない形（`[handlers.wordpress]`に
-    /// `url`を直接書く形）だけ`["default"]`）。資格情報はプラグインに
+    /// `url`を直接書く形）では、名前が自動で`default`になる）。資格情報はプラグインに
     /// 渡さず、プラグインがツールの呼び出しの最中に送る
     /// `mcp-rs/wordpress/request`を、本体が資格情報を付けて、そのサイトの
     /// `/wp-json/`へ送る。使えるのは、本体で使っているサイトだけ
