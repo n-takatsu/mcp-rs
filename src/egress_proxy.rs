@@ -45,6 +45,11 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 同時に中継する接続の数の上限
 const MAX_CONNECTIONS: usize = 256;
 
+/// トンネルで、どちらの向きにも何も流れない時間の上限（#860）。両端が開いた
+/// まま黙ると、接続の枠（`MAX_CONNECTIONS`）が返らないので閉じる。流れている
+/// 長い接続は閉じない
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// 許可した行き先（`host:port`。`*.example.com:443`はサブドメイン）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedHost {
@@ -290,6 +295,48 @@ fn refuse(status: &'static str, reason: impl Into<String>) -> Refusal {
     }
 }
 
+/// 両方の向きにバイト列を渡す。両方が閉じるか、`idle`の間どちらにも何も
+/// 流れなければ終える（#860）
+async fn relay_until_idle(client: &mut TcpStream, upstream: &mut TcpStream, idle: Duration) {
+    let (mut client_read, mut client_write) = client.split();
+    let (mut upstream_read, mut upstream_write) = upstream.split();
+    let mut from_client = vec![0u8; 16 * 1024];
+    let mut from_upstream = vec![0u8; 16 * 1024];
+    let mut client_open = true;
+    let mut upstream_open = true;
+    while client_open || upstream_open {
+        // 何か流れるたびに、待ち始めからやり直す
+        tokio::select! {
+            read = client_read.read(&mut from_client), if client_open => match read {
+                Ok(0) | Err(_) => {
+                    client_open = false;
+                    let _ = upstream_write.shutdown().await;
+                }
+                Ok(n) => {
+                    if upstream_write.write_all(&from_client[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            },
+            read = upstream_read.read(&mut from_upstream), if upstream_open => match read {
+                Ok(0) | Err(_) => {
+                    upstream_open = false;
+                    let _ = client_write.shutdown().await;
+                }
+                Ok(n) => {
+                    if client_write.write_all(&from_upstream[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            },
+            _ = tokio::time::sleep(idle) => {
+                eprintln!("closed a tunnel with no traffic for {} seconds", idle.as_secs());
+                return;
+            }
+        }
+    }
+}
+
 async fn handle(mut client: TcpStream, policy: &Policy) {
     match connect(&mut client, policy).await {
         Ok((target, mut upstream, leftover)) => {
@@ -304,7 +351,7 @@ async fn handle(mut client: TcpStream, policy: &Policy) {
                 return;
             }
             eprintln!("allowed CONNECT {target}");
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            relay_until_idle(&mut client, &mut upstream, TUNNEL_IDLE_TIMEOUT).await;
         }
         Err(refusal) if refusal.status == CLOSED_WITHOUT_REQUEST => {}
         Err(refusal) => {
@@ -430,6 +477,41 @@ async fn read_head(client: &mut TcpStream) -> Result<(String, Vec<u8>), Refusal>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// つながった2組のTCPの接続（片方はトンネルに渡し、もう片方はテストが使う）
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (connected, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        (connected.unwrap(), accepted.unwrap().0)
+    }
+
+    /// トンネルは、両方向に渡し、何も流れない間が続いたら閉じる（#860）
+    #[tokio::test]
+    async fn test_tunnel_relays_and_closes_when_idle() {
+        let (mut client, mut client_side) = tcp_pair().await;
+        let (mut upstream_side, mut upstream) = tcp_pair().await;
+        let tunnel = tokio::spawn(async move {
+            relay_until_idle(
+                &mut client_side,
+                &mut upstream_side,
+                Duration::from_millis(500),
+            )
+            .await
+        });
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        upstream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        upstream.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        // 何も流さなければ、閉じる
+        tokio::time::timeout(Duration::from_secs(5), tunnel)
+            .await
+            .expect("the idle tunnel was not closed")
+            .unwrap();
+    }
 
     #[test]
     fn test_parse_allowed_hosts() {

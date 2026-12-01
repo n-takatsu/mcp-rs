@@ -772,6 +772,13 @@ pub(super) async fn prepare(
     })
 }
 
+/// `status`（Podの`status`のjsonpath）の、名前が`name`のコンテナの状態の
+/// jsonpath（#860。`containerStatuses[0]`は、補助のコンテナが足されると別の
+/// コンテナを指す）
+fn container_status(name: &str, status: &str) -> String {
+    format!("{status}.containerStatuses[?(@.name==\"{name}\")]")
+}
+
 /// 中継のプロキシのPodが待ち受けを始める（`Ready`になる）まで待ち、PodのIPを返す。
 async fn wait_for_egress_proxy(
     kubectl: &Kubectl,
@@ -782,7 +789,12 @@ async fn wait_for_egress_proxy(
     let args = vec![
         "get".to_string(),
         format!("pod/{}", pod),
-        "--output=jsonpath={.status.phase}|{.status.podIP}|{.status.containerStatuses[0].ready}|{.status.containerStatuses[0].state.waiting.reason}|{.status.containerStatuses[0].state.waiting.message}".to_string(),
+        // 補助のコンテナ（Istio等）が足されても、プロキシのコンテナの状態を
+        // 名前で選ぶ（#860）
+        format!(
+            "--output=jsonpath={{.status.phase}}|{{.status.podIP}}|{{{status}.ready}}|{{{status}.state.waiting.reason}}|{{{status}.state.waiting.message}}",
+            status = container_status(EGRESS_PROXY_CONTAINER_NAME, ".status")
+        ),
     ];
     let mut last_state = String::from("no status yet");
     loop {
@@ -840,7 +852,10 @@ async fn wait_for_running_pod(
         "get".to_string(),
         "pods".to_string(),
         format!("--selector={}={}", INSTANCE_LABEL, instance),
-        "--output=jsonpath={.items[0].metadata.name}|{.items[0].status.phase}|{.items[0].status.containerStatuses[0].state.waiting.reason}|{.items[0].status.containerStatuses[0].state.waiting.message}".to_string(),
+        format!(
+            "--output=jsonpath={{.items[0].metadata.name}}|{{.items[0].status.phase}}|{{{status}.state.waiting.reason}}|{{{status}.state.waiting.message}}",
+            status = container_status(CONTAINER_NAME, ".items[0].status")
+        ),
     ];
     let mut last_state = String::from("no pod yet");
     loop {
@@ -891,6 +906,15 @@ async fn wait_for_running_pod(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// コンテナの状態は、名前で選ぶ（#860）
+    #[test]
+    fn test_container_status_is_selected_by_name() {
+        assert_eq!(
+            container_status("egress-proxy", ".status"),
+            ".status.containerStatuses[?(@.name==\"egress-proxy\")]"
+        );
+    }
     use std::collections::HashMap;
 
     fn kubernetes_config(image: &str) -> PluginKubernetesConfig {

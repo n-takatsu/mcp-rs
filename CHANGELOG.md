@@ -202,6 +202,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- プラグインの後片付けと、通信先の許可リストの中継を直した（#860）
+  - 後片付けのコマンド（`docker rm -f`・`kubectl delete`等）が60秒で終わらなければ
+    止めて失敗とし、後のコマンド（プロキシ・ネットワークの削除等）へ進む。
+    今までは、1つが返らないと、後の後片付けが動かなかった
+  - Kubernetesで、プラグインと中継のプロキシのコンテナの状態を、名前で選ぶ。
+    Istio等で補助のコンテナが足されたPodでも、準備・失敗を見誤らない
+  - 中継のプロキシで、どちらの向きにも5分間何も流れないトンネルを閉じる。
+    開いたまま黙る接続で、接続の枠（256）を使い切らないように
+  - `network = "allowlist"`で、内部のネットワークの出入り口を切り離せない
+    エンジン（Docker 27以前・Podman等）では、プラグインを起動しない。切り離せ
+    ないと、プラグインはDockerのホストの待ち受けに、プロキシを通さずに届きうる
+    （今までは警告して起動した）。`[plugins.container]`の
+    `allow_unisolated_gateway = true`で、今までどおり警告して起動する
+
 - 文書: プラグインの文書（`plugins.md`）に、MCPのサーバーをmcp-rsのプラグインとして
   足す意味（監査ログ・回数の制限・隔離・通信の許可リスト・HTTPモードの権限・
   資格情報ストア）と、Claude Desktopの拡張機能（`.mcpb`）・Docker DesktopのMCP

@@ -798,6 +798,11 @@ pub struct PluginContainerConfig {
     /// このmcp-rsと同じ版のmcp-rsのイメージ（`ghcr.io/n-takatsu/mcp-rs:<版>`）。
     /// プラグインのイメージと同じく、事前に`docker pull`しておく
     pub egress_proxy_image: Option<String>,
+    /// `network = "allowlist"`で、内部のネットワークの出入り口（ゲートウェイ）を
+    /// 切り離せないエンジン（Docker 27以前・Podman等）でも起動する（#860）。
+    /// 省略時は`false`: 起動しない。切り離せないと、プラグインはDockerのホストの
+    /// 待ち受けに、プロキシを通さずに届きうる
+    pub allow_unisolated_gateway: Option<bool>,
 }
 
 /// プラグインをKubernetesのJobとして起動する設定（#413、
