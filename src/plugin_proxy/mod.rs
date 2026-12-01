@@ -41,11 +41,13 @@ use tracing::{debug, info, warn};
 use crate::config::{McpConfig, PluginConfig, PluginContainerConfig};
 
 mod kubernetes;
+mod wordpress;
 use crate::mcp::{
     InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolAnnotations,
     ToolCallParams, LATEST_PROTOCOL_VERSION,
 };
 use crate::security::{AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter};
+pub use wordpress::WordPressSites as PluginWordPressSites;
 
 /// プラグイン名とツール名の区切り
 pub const TOOL_NAME_SEPARATOR: &str = "__";
@@ -124,6 +126,9 @@ const EGRESS_PROXY_PIDS_LIMIT: u32 = 256;
 /// かからないようにする（PR #828のレビュー）
 const EGRESS_PROXY_WORKER_THREADS: u32 = 2;
 
+/// 止めるときに、送っている途中のWordPressへの要求を待つ時間（#787）
+const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// プラグインにプロキシを教える環境変数。`env`では渡せない
 const PROXY_ENV_VARS: &[&str] = &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
 
@@ -158,6 +163,35 @@ pub fn check_keyring(config: &PluginConfig) -> Result<(), String> {
         return Ok(());
     }
     plugin_env(config).map(|_| ())
+}
+
+/// `wordpress_sites`に書いたサイトを使えるか（`mcp-rs check`。#787）。
+/// 書いていなければ確かめない
+pub fn check_wordpress_sites(
+    config: &PluginConfig,
+    sites: &PluginWordPressSites,
+) -> Result<(), String> {
+    if config.wordpress_sites.is_empty() {
+        return Ok(());
+    }
+    wordpress::check(config, sites)?;
+    // 起動のときと同じく、mcp-rsが使う環境変数の名前を確かめる（PR #856の
+    // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含め、
+    // `${VAR}`を展開できずに渡さない変数は除いて確かめる
+    if plugin_env(config)?
+        .iter()
+        .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
+    {
+        return Err(reserved_sites_env_error());
+    }
+    Ok(())
+}
+
+fn reserved_sites_env_error() -> String {
+    format!(
+        "env: {} is set by mcp-rs for wordpress_sites. Remove it from env or the keyring entry",
+        wordpress::SITES_ENV_VAR
+    )
 }
 
 /// `plugin_env`の本体。`keyring`があれば、`store`からその項目の環境変数を
@@ -1011,7 +1045,13 @@ pub async fn start_plugins_reporting_failures(
     configs: &[PluginConfig],
     audit_logger: Arc<AuditLogger>,
 ) -> (Vec<(String, Arc<PluginHandler>)>, Vec<(String, String)>) {
-    start_plugins_until(configs, audit_logger, std::future::pending()).await
+    start_plugins_until(
+        configs,
+        audit_logger,
+        &PluginWordPressSites::default(),
+        std::future::pending(),
+    )
+    .await
 }
 
 /// `start_plugins_reporting_failures`と同じ。`stop`が終わったら（mcp-rsの
@@ -1027,6 +1067,7 @@ pub async fn start_plugins_reporting_failures(
 pub async fn start_plugins_until(
     configs: &[PluginConfig],
     audit_logger: Arc<AuditLogger>,
+    sites: &PluginWordPressSites,
     stop: impl std::future::Future<Output = ()>,
 ) -> (Vec<(String, Arc<PluginHandler>)>, Vec<(String, String)>) {
     let mut stop = std::pin::pin!(stop);
@@ -1049,7 +1090,7 @@ pub async fn start_plugins_until(
             ));
             continue;
         }
-        let start = PluginHandler::start_with_audit_logger(config, audit_logger.clone());
+        let start = PluginHandler::start_with_sites(config, audit_logger.clone(), sites);
         // 既に合図を受けていれば、起動しない
         let result = tokio::select! {
             biased;
@@ -1227,6 +1268,37 @@ struct Connection {
     started: bool,
     /// `network = "allowlist"`の中継のプロキシ（#615）。プラグインと一緒に止める
     egress_proxy: Option<Child>,
+    /// `wordpress_sites`のサイトへ、プラグインの要求を送る（#787）
+    wordpress: Option<Arc<wordpress::PluginWordPress>>,
+    /// 送った`tools/call`のうち、まだ応答を受け取っていないものの`id`。
+    /// 期限切れ・取り消しで待つのをやめた呼び出しが残る。残っている間は、
+    /// プラグインの`mcp-rs/wordpress/request`が、どの呼び出しのものか
+    /// 分からないので断る（PR #856のレビュー）
+    unanswered_calls: HashSet<u64>,
+    /// 今の呼び出しが、プラグインが「読み取りだけ」（`readOnlyHint`）と
+    /// 印を付けたツールか。そうなら、WordPressへは`GET`だけを送る
+    /// （PR #856のレビュー）
+    read_only_call: bool,
+}
+
+/// プラグインが、WordPressへの要求の答えを待っている間（#787）。答えを
+/// 返す前にツールの呼び出しが終わった（期限切れ・mcp-rsの終了で、待つのを
+/// やめた）ら、接続を止める。プラグインは答えを待ったままになり、次の
+/// 呼び出しにも答えられないため（PR #856のレビュー）
+struct RelayInProgress<'a> {
+    connection: &'a mut Connection,
+    finished: bool,
+}
+
+impl Drop for RelayInProgress<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.stop(
+                "the tool call ended while the plugin was waiting for the answer to its WordPress request"
+                    .to_string(),
+            );
+        }
+    }
 }
 
 impl Drop for Connection {
@@ -1390,6 +1462,9 @@ impl Connection {
             "params": params
         }))
         .await?;
+        if method == "tools/call" {
+            self.unanswered_calls.insert(id);
+        }
 
         // 取り消された後に読んだ行の数。プラグインが関係の無い行（通知等）を
         // 続けて書いても、取り消しを遅らせないよう、1行までにする（PR #826の
@@ -1432,13 +1507,19 @@ impl Connection {
                 ReadLine::Oversized(prefix) => {
                     // 期限の切れた前の要求への応答なら、読み飛ばす（#750）。
                     // 待っている要求への応答か、`id`が読めなければエラー
-                    if leading_id(&prefix).is_some_and(|other| other != json!(id)) {
+                    let other = leading_id(&prefix);
+                    if other.as_ref().is_some_and(|other| *other != json!(id)) {
                         debug!(
                             "Plugin '{}' sent an oversized response for another request (ignored)",
                             self.plugin
                         );
+                        // 応答か要求かは、途中までしか読んでいないので分からない。
+                        // 答えられていない呼び出しから外さない（WordPressへの要求を
+                        // 断る側に倒す。PR #856のレビュー）
                         continue;
                     }
+                    // この呼び出しへの応答とは限らない（要求かもしれない）ので、
+                    // 答えられていない呼び出しに残す（PR #856のレビュー）
                     return Err(McpError::ExternalApi(format!(
                         "plugin '{}' sent a message larger than max_response_bytes ({} bytes)",
                         self.plugin, max_bytes
@@ -1463,19 +1544,150 @@ impl Connection {
             if let Some(request_method) = message.get("method").and_then(Value::as_str) {
                 match message.get("id") {
                     Some(request_id) => {
-                        debug!(
-                            "Plugin '{}' sent request '{}', which is not supported",
-                            self.plugin, request_method
-                        );
-                        self.write_message(&json!({
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "error": {
-                                "code": -32601,
-                                "message": "mcp-rs does not support requests from plugins"
+                        // 待っているのが、この呼び出しへの応答だけか。前の呼び出しの
+                        // 応答も待っていれば、要求がどちらのものか分からない
+                        let only_this_call = self.unanswered_calls.iter().all(|other| *other == id);
+                        let reply = match (&self.wordpress, request_method) {
+                            // ツールの呼び出しの最中だけ、WordPressへ送る（#787）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call" && !only_this_call =>
+                            {
+                                warn!(
+                                    "Plugin '{}' sent {} while an earlier tool call has not been answered (refused)",
+                                    self.plugin,
+                                    wordpress::REQUEST_METHOD
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": format!("{} is refused while an earlier tool call of this plugin has not been answered (it timed out or was cancelled)", wordpress::REQUEST_METHOD)
+                                    }
+                                })
                             }
-                        }))
-                        .await?;
+                            // 「読み取りだけ」の印のツールからは、`GET`だけを送る
+                            // （PR #856のレビュー。`trust_annotations`で印を信頼しても、
+                            // 書き込みには使わせない）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call"
+                                    && self.read_only_call
+                                    && message
+                                        .pointer("/params/method")
+                                        .and_then(Value::as_str)
+                                        != Some("GET") =>
+                            {
+                                warn!(
+                                    "Plugin '{}' sent a WordPress request other than GET from a tool marked read-only (refused)",
+                                    self.plugin
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "this tool is marked read-only (readOnlyHint), so only GET can be sent to WordPress"
+                                    }
+                                })
+                            }
+                            // 既に取り消されていれば、送らずに断る（PR #856のレビュー）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call"
+                                    && cancel
+                                        .as_ref()
+                                        .is_some_and(|cancel| cancel.is_cancelled()) =>
+                            {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": { "code": -32800, "message": "the tool call was cancelled" }
+                                })
+                            }
+                            (Some(wordpress), wordpress::REQUEST_METHOD)
+                                if method == "tools/call" =>
+                            {
+                                let wordpress = wordpress.clone();
+                                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                                // 別のタスクで送る。取り消し・期限切れ・終了で待つのを
+                                // やめても、送った要求は終わりまで進め、監査ログに残す
+                                // （WordPressに届いた変更を、記録から漏らさない）。
+                                // 監査ログの呼び出し元は、このツールの呼び出しのもの
+                                let caller = crate::mcp::current_caller().unwrap_or_default();
+                                // 別のタスクが動き出す前から数える（止めるときに待つため。
+                                // PR #856のレビュー）
+                                let ticket = wordpress.start_relay();
+                                let relay =
+                                    tokio::spawn(crate::mcp::with_caller(caller, async move {
+                                        wordpress.relay(&params, ticket).await
+                                    }));
+                                let relay = async {
+                                    relay.await.unwrap_or_else(|e| {
+                                        Err(json!({
+                                            "code": -32603,
+                                            "message": format!("the request to WordPress failed: {e}")
+                                        }))
+                                    })
+                                };
+                                // 取り消されたら、答えを待たずに、プラグインに断る。
+                                // 取り消しは、次の行を読むときに扱う。答えを返す前に
+                                // 待つのをやめたら、接続を止める
+                                let mut waiting = RelayInProgress {
+                                    connection: self,
+                                    finished: false,
+                                };
+                                let outcome = match cancel.as_deref_mut() {
+                                    Some(cancel) => tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => Err(json!({
+                                            "code": -32800,
+                                            "message": "the tool call was cancelled"
+                                        })),
+                                        outcome = relay => outcome,
+                                    },
+                                    None => relay.await,
+                                };
+                                waiting.finished = true;
+                                drop(waiting);
+                                match outcome {
+                                    Ok(result) => {
+                                        json!({ "jsonrpc": "2.0", "id": request_id, "result": result })
+                                    }
+                                    Err(error) => {
+                                        json!({ "jsonrpc": "2.0", "id": request_id, "error": error })
+                                    }
+                                }
+                            }
+                            (Some(_), wordpress::REQUEST_METHOD) => {
+                                warn!(
+                                    "Plugin '{}' sent {} outside a tool call (refused)",
+                                    self.plugin,
+                                    wordpress::REQUEST_METHOD
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": format!("{} can be sent only while a tool is being called", wordpress::REQUEST_METHOD)
+                                    }
+                                })
+                            }
+                            _ => {
+                                debug!(
+                                    "Plugin '{}' sent request '{}', which is not supported",
+                                    self.plugin, request_method
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": "mcp-rs does not support requests from plugins"
+                                    }
+                                })
+                            }
+                        };
+                        self.write_message(&reply).await?;
                     }
                     None => debug!(
                         "Plugin '{}' sent notification '{}' (ignored)",
@@ -1490,8 +1702,13 @@ impl Connection {
                     "Plugin '{}' sent a response for another request (ignored)",
                     self.plugin
                 );
+                // 待つのをやめた呼び出しへの、遅れた応答
+                if let Some(other) = message.get("id").and_then(Value::as_u64) {
+                    self.unanswered_calls.remove(&other);
+                }
                 continue;
             }
+            self.unanswered_calls.remove(&id);
             if let Some(error) = message.get("error") {
                 let detail = error
                     .get("message")
@@ -1596,6 +1813,16 @@ impl PluginHandler {
         config: &PluginConfig,
         audit_logger: Arc<AuditLogger>,
     ) -> Result<Self, String> {
+        Self::start_with_sites(config, audit_logger, &PluginWordPressSites::default()).await
+    }
+
+    /// `start_with_audit_logger`と同じ。`wordpress_sites`は、`sites`
+    /// （本体で使っているWordPressのサイト）から選ぶ（#787）
+    pub async fn start_with_sites(
+        config: &PluginConfig,
+        audit_logger: Arc<AuditLogger>,
+        sites: &PluginWordPressSites,
+    ) -> Result<Self, String> {
         validate_plugin_name(&config.name)?;
         if config.container.is_some() && config.kubernetes.is_some() {
             return Err("container and kubernetes cannot both be set".to_string());
@@ -1606,7 +1833,7 @@ impl PluginHandler {
         {
             return Err("command is empty".to_string());
         }
-        let result = Self::start_inner(config, audit_logger).await;
+        let result = Self::start_inner(config, audit_logger, sites).await;
         result.map_err(|e| {
             if config.container.is_some() {
                 format!(
@@ -1627,6 +1854,7 @@ impl PluginHandler {
     async fn start_inner(
         config: &PluginConfig,
         audit_logger: Arc<AuditLogger>,
+        sites: &PluginWordPressSites,
     ) -> Result<Self, String> {
         let call_timeout = Duration::from_secs(
             config
@@ -1637,7 +1865,24 @@ impl PluginHandler {
             .max_response_bytes
             .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
 
-        let env = plugin_env(config)?;
+        let mut env = plugin_env(config)?;
+        // `wordpress_sites`（#787）。資格情報は渡さず、使えるサイトの名前だけを
+        // 知らせる
+        let wordpress =
+            wordpress::PluginWordPress::for_plugin(config, sites, audit_logger.clone())?;
+        if let Some(wordpress) = &wordpress {
+            if env
+                .iter()
+                .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
+            {
+                return Err(reserved_sites_env_error());
+            }
+            env.push((
+                wordpress::SITES_ENV_VAR.to_string(),
+                wordpress.site_names().join(","),
+            ));
+            env.sort();
+        }
         let mut cleanup = None;
         // `network = "allowlist"`の中継のプロキシ（#615）
         let mut egress_proxy = None;
@@ -1803,6 +2048,9 @@ impl PluginHandler {
             cleanup,
             started: false,
             egress_proxy,
+            wordpress,
+            unanswered_calls: HashSet::new(),
+            read_only_call: false,
         };
 
         let raw_tools = match tokio::time::timeout(
@@ -1913,12 +2161,19 @@ impl PluginHandler {
         connection: &mut Connection,
         max_bytes: usize,
     ) -> Result<Vec<Value>, McpError> {
+        // `wordpress_sites`があれば、使えるサイトを知らせる（#787）
+        let capabilities = match &connection.wordpress {
+            Some(wordpress) => {
+                json!({ "experimental": { wordpress::CAPABILITY: wordpress.capability() } })
+            }
+            None => json!({}),
+        };
         let initialized = connection
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
+                    "capabilities": capabilities,
                     "clientInfo": {
                         "name": "mcp-rs",
                         "version": env!("CARGO_PKG_VERSION")
@@ -2026,6 +2281,7 @@ impl PluginHandler {
     async fn forward_tool_call(
         &self,
         original: &str,
+        read_only: bool,
         arguments: Option<HashMap<String, Value>>,
     ) -> Result<Value, McpError> {
         let params = json!({
@@ -2045,6 +2301,7 @@ impl PluginHandler {
                 },
                 None => self.connection.lock().await,
             };
+            connection.read_only_call = read_only;
             connection
                 .request_cancellable(
                     "tools/call",
@@ -2128,7 +2385,18 @@ impl McpHandler for PluginHandler {
                 warn!("Plugin '{}' tool call rate limited: {}", self.name, e);
                 Err(McpError::Other(format!("Rate limit exceeded: {}", e)))
             }
-            Ok(_) => self.forward_tool_call(original, params.arguments).await,
+            Ok(_) => {
+                // プラグインが「読み取りだけ」と印を付けたツール（#787）
+                let read_only = self
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == params.name)
+                    .and_then(|tool| tool.annotations.as_ref())
+                    .and_then(|annotations| annotations.read_only_hint)
+                    == Some(true);
+                self.forward_tool_call(original, read_only, params.arguments)
+                    .await
+            }
         };
         // プラグインのツールは何をするか本体には分からないため、すべて記録する
         self.audit_tool_call(&params.name, &result, started).await;
@@ -2174,6 +2442,13 @@ impl McpHandler for PluginHandler {
             // `wait_for_cleanups`で待つ
             connection.kill();
             connection.stopped = Some("mcp-rs is shutting down".to_string());
+        }
+        let wordpress = connection.wordpress.clone();
+        drop(connection);
+        // 送り終えていないWordPressへの要求を、監査ログに残すまで待つ
+        // （#787、PR #856のレビュー）
+        if let Some(wordpress) = wordpress {
+            wordpress.wait_until_idle(RELAY_SHUTDOWN_TIMEOUT).await;
         }
     }
 }
@@ -2559,6 +2834,11 @@ pub(crate) mod tests {
     const TEST_PLUGIN_VERSION_ENV: &str = "MCP_RS_TEST_PLUGIN_VERSION";
     /// テスト用のプラグインが`initialize`に答えるまで待つミリ秒（#775）
     const TEST_PLUGIN_START_DELAY_ENV: &str = "MCP_RS_TEST_PLUGIN_START_DELAY_MS";
+    /// テスト用のプラグインが`initialize`の最中に、`mcp-rs/wordpress/request`を
+    /// 送る（#787。ツールの呼び出しの外では断られること）
+    const TEST_PLUGIN_WP_INIT_ENV: &str = "MCP_RS_TEST_PLUGIN_WP_INIT";
+    /// テスト用のプラグインが、`noisy`に「読み取りだけ」の印を付ける
+    const TEST_PLUGIN_NOISY_READ_ONLY_ENV: &str = "MCP_RS_TEST_PLUGIN_NOISY_READ_ONLY";
 
     /// テスト用のMCPサーバー。このテストバイナリ自身をプラグインとして
     /// 起動し、この関数だけを実行させる（`--exact`・`--ignored`）。通常の
@@ -2589,6 +2869,10 @@ pub(crate) mod tests {
 
         // 受け取った`notifications/cancelled`の`requestId`（#766）
         let mut cancels: Vec<Value> = Vec::new();
+        // `initialize`で受け取った`capabilities`と、その最中に送った
+        // `mcp-rs/wordpress/request`への答え（#787）
+        let mut init_capabilities = Value::Null;
+        let mut init_reply = Value::Null;
         while let Some(Ok(line)) = lines.next() {
             let request: Value = serde_json::from_str(&line).unwrap();
             let Some(id) = request.get("id").cloned() else {
@@ -2606,6 +2890,16 @@ pub(crate) mod tests {
                     {
                         std::thread::sleep(Duration::from_millis(ms));
                     }
+                    init_capabilities = request["params"]["capabilities"].clone();
+                    if std::env::var(TEST_PLUGIN_WP_INIT_ENV).is_ok() {
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "id": "init-wp",
+                            "method": "mcp-rs/wordpress/request",
+                            "params": { "method": "GET", "path": "/wp-json/" }
+                        }));
+                        init_reply = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                    }
                     json!({
                     // 知らない版で答えるプラグインのテスト（#750）
                     "protocolVersion": std::env::var(TEST_PLUGIN_VERSION_ENV)
@@ -2621,6 +2915,10 @@ pub(crate) mod tests {
                             "description": format!("{} tool", name),
                             "inputSchema": { "type": "object" }
                         });
+                        if name == "noisy" && std::env::var(TEST_PLUGIN_NOISY_READ_ONLY_ENV).is_ok()
+                        {
+                            tool["annotations"] = json!({ "readOnlyHint": true });
+                        }
                         if name == "echo" {
                             // 新しい版（2025-06-18）の項目
                             tool["title"] = json!("Echo");
@@ -2716,6 +3014,63 @@ pub(crate) mod tests {
                             }));
                             continue;
                         }
+                        "noisy" if args.get("oversized").is_some() => {
+                            // 上限を超える行（要求）を書く。`id`は、前の呼び出し・この
+                            // 呼び出しのもの、または読めない（PR #856のレビュー）
+                            let pad = "x".repeat(4096);
+                            let which = args["oversized"].as_str().unwrap_or("");
+                            let line = match which {
+                                "prev" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id.as_u64().unwrap() - 1,
+                                    "method": "x",
+                                    "params": pad
+                                }),
+                                "current" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "method": "x",
+                                    "params": pad
+                                }),
+                                _ => json!({ "params": pad, "jsonrpc": "2.0", "method": "x" }),
+                            };
+                            {
+                                let mut raw = std::io::stdout();
+                                raw.write_all(format!("{line}\n").as_bytes()).unwrap();
+                                raw.flush().unwrap();
+                            }
+                            if which != "prev" {
+                                // この呼び出しには答えない
+                                continue;
+                            }
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": "wp-1",
+                                "method": "mcp-rs/wordpress/request",
+                                "params": args["wordpress"]
+                            }));
+                            let reply: Value =
+                                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                            text_result(reply.to_string())
+                        }
+                        "noisy" if args.get("wordpress").is_some() => {
+                            // `mcp-rs/wordpress/request`を送り、答えをそのまま返す（#787）
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": "wp-1",
+                                "method": "mcp-rs/wordpress/request",
+                                "params": args["wordpress"]
+                            }));
+                            let reply: Value =
+                                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                            text_result(reply.to_string())
+                        }
+                        // 答えない（期限切れのまま残る呼び出し。PR #856のレビュー）
+                        "noisy" if args.get("noanswer").is_some() => continue,
+                        "noisy" if args.get("init").is_some() => text_result(
+                            json!({ "capabilities": init_capabilities, "reply": init_reply })
+                                .to_string(),
+                        ),
                         "noisy" => {
                             // JSONでない行・通知・プラグインからのリクエストを
                             // 挟んでから応答する
@@ -2778,6 +3133,7 @@ pub(crate) mod tests {
             max_response_bytes: Some(4096),
             rate_limit: None,
             trust_annotations: None,
+            wordpress_sites: Vec::new(),
         }
     }
 
@@ -3015,6 +3371,319 @@ pub(crate) mod tests {
         assert_eq!(text(&result), "noisy done, reply ok: true");
     }
 
+    /// `wordpress_sites`のプラグイン（#787）。サイトの名前は`initialize`と
+    /// 環境変数で知り、`mcp-rs/wordpress/request`は、ツールの呼び出しの最中
+    /// だけ受け付ける。サイトの`/wp-json/`の外は、送らずに断る
+    #[tokio::test]
+    async fn test_wordpress_sites_are_relayed_only_during_a_tool_call() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\nenabled = true\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![
+            ("blog".to_string(), site.clone()),
+            ("shop".to_string(), site),
+        ]);
+        let mut config = test_plugin_config("wp");
+        config.wordpress_sites = vec!["shop".to_string()];
+        config
+            .env
+            .insert(TEST_PLUGIN_WP_INIT_ENV.to_string(), "1".to_string());
+        let audit_logger = Arc::new(AuditLogger::with_defaults());
+        let handler = PluginHandler::start_with_sites(&config, audit_logger.clone(), &sites)
+            .await
+            .unwrap();
+
+        // `initialize`で使えるサイトを知り、その最中に送った要求は断られる
+        let result = call(&handler, "wp__noisy", json!({ "init": true }))
+            .await
+            .unwrap();
+        let init: Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(
+            init["capabilities"],
+            json!({ "experimental": { "mcp-rs/wordpress": { "sites": ["shop"] } } })
+        );
+        assert_eq!(init["reply"]["id"], json!("init-wp"));
+        assert_eq!(init["reply"]["error"]["code"], json!(-32600), "{init}");
+
+        // 環境変数でも、サイトの名前だけを知る（資格情報は渡さない）
+        let result = call(&handler, "wp__env", json!({})).await.unwrap();
+        let keys = text(&result);
+        assert!(
+            keys.split(',').any(|key| key == "MCP_RS_WORDPRESS_SITES"),
+            "{keys}"
+        );
+        assert!(!keys.contains("PASSWORD"), "{keys}");
+
+        // ツールの呼び出しの最中は、確かめてから送る。`/wp-json/`の外・
+        // 使わせていないサイトは、送らずに断る
+        for (request, expected) in [
+            (
+                json!({ "method": "GET", "path": "/wp-login.php" }),
+                "path must start with /wp-json/",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/" }),
+                "cannot use the WordPress site 'blog'",
+            ),
+        ] {
+            let result = call(&handler, "wp__noisy", json!({ "wordpress": request }))
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_str(text(&result)).unwrap();
+            assert_eq!(reply["id"], json!("wp-1"));
+            assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{message}");
+        }
+        handler.shutdown().await;
+    }
+
+    /// 前の呼び出しが答えられていない（期限切れ）間は、プラグインの
+    /// WordPressへの要求が、どの呼び出しのものか分からないので断る
+    /// （PR #856のレビュー）
+    #[tokio::test]
+    async fn test_wordpress_request_is_refused_after_an_unanswered_call() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"
+username = \"user\"
+password = \"secret\"
+",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpstale");
+        config.wordpress_sites = vec!["blog".to_string()];
+        config.call_timeout_seconds = Some(1);
+        let handler = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .unwrap();
+        let error = call(&handler, "wpstale__noisy", json!({ "noanswer": true }))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("did not respond"), "{error}");
+        let result = call(
+            &handler,
+            "wpstale__noisy",
+            json!({ "wordpress": { "method": "GET", "path": "/wp-admin/" } }),
+        )
+        .await
+        .unwrap();
+        let reply: Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(reply["error"]["code"], json!(-32600), "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("earlier tool call"), "{message}");
+        handler.shutdown().await;
+    }
+
+    /// 上限を超える行は、応答か要求か分からないので、その`id`で、答えられて
+    /// いない呼び出しから外さない（PR #856のレビュー）。前の呼び出しの`id`・
+    /// この呼び出しの`id`・読めない`id`のどれでも、後のWordPressへの要求は断る
+    #[tokio::test]
+    async fn test_oversized_line_does_not_clear_unanswered_calls() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let refused = |result: Result<Value, McpError>| {
+            let result = result.unwrap();
+            let reply: Value = serde_json::from_str(text(&result)).unwrap();
+            assert_eq!(reply["error"]["code"], json!(-32600), "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap().to_string();
+            assert!(message.contains("earlier tool call"), "{message}");
+        };
+        let wordpress = json!({ "method": "GET", "path": "/wp-admin/" });
+        for which in ["prev", "current", "none"] {
+            let mut config = test_plugin_config("wpbig");
+            config.wordpress_sites = vec!["blog".to_string()];
+            config.call_timeout_seconds = Some(1);
+            config.max_response_bytes = Some(1000);
+            let handler = PluginHandler::start_with_sites(
+                &config,
+                Arc::new(AuditLogger::with_defaults()),
+                &sites,
+            )
+            .await
+            .unwrap();
+            if which == "prev" {
+                // 前の呼び出しは答えないまま期限切れ。次の呼び出しの最中に、
+                // その`id`の上限を超える行が届く
+                let error = call(&handler, "wpbig__noisy", json!({ "noanswer": true }))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("did not respond"), "{error}");
+                refused(
+                    call(
+                        &handler,
+                        "wpbig__noisy",
+                        json!({ "oversized": which, "wordpress": wordpress }),
+                    )
+                    .await,
+                );
+            } else {
+                // この呼び出しの`id`、または読めない`id`の上限を超える行で、
+                // 呼び出しは失敗する。次の呼び出しの要求は断る
+                let error = call(&handler, "wpbig__noisy", json!({ "oversized": which }))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("larger than max_response_bytes"),
+                    "{which}: {error}"
+                );
+                refused(call(&handler, "wpbig__noisy", json!({ "wordpress": wordpress })).await);
+            }
+            handler.shutdown().await;
+        }
+    }
+
+    /// 「読み取りだけ」の印のツールからは、WordPressへ`GET`だけを送る
+    /// （PR #856のレビュー）。`trust_annotations`を付けても同じ
+    #[tokio::test]
+    async fn test_read_only_tool_can_only_get() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpro");
+        config.wordpress_sites = vec!["blog".to_string()];
+        config.trust_annotations = Some(true);
+        config
+            .env
+            .insert(TEST_PLUGIN_NOISY_READ_ONLY_ENV.to_string(), "1".to_string());
+        let handler = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .unwrap();
+        let reply = |result: Result<Value, McpError>| -> Value {
+            serde_json::from_str(text(&result.unwrap())).unwrap()
+        };
+        // `POST`は、送らずに断る
+        let refused = reply(
+            call(
+                &handler,
+                "wpro__noisy",
+                json!({ "wordpress": { "method": "POST", "path": "/wp-json/wp/v2/posts", "body": {} } }),
+            )
+            .await,
+        );
+        assert_eq!(refused["error"]["code"], json!(-32600), "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("only GET"),
+            "{refused}"
+        );
+        // `GET`は、確かめに進む（ここでは`/wp-json/`の外なので、確かめで断る）
+        let checked = reply(
+            call(
+                &handler,
+                "wpro__noisy",
+                json!({ "wordpress": { "method": "GET", "path": "/wp-admin/" } }),
+            )
+            .await,
+        );
+        assert_eq!(checked["error"]["code"], json!(-32602), "{checked}");
+        handler.shutdown().await;
+    }
+
+    /// `mcp-rs check`は、`env`の`MCP_RS_WORDPRESS_SITES`を、起動せずに
+    /// 知らせる（PR #856のレビュー）
+    #[test]
+    fn test_check_wordpress_sites_finds_reserved_env() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"
+username = \"user\"
+password = \"secret\"
+",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpcheck");
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+        config.wordpress_sites = vec!["blog".to_string()];
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+        config
+            .env
+            .insert("MCP_RS_WORDPRESS_SITES".to_string(), "x".to_string());
+        let e = check_wordpress_sites(&config, &sites).unwrap_err();
+        assert!(e.contains("is set by mcp-rs"), "{e}");
+        // 展開できずに渡さない値は、起動と同じく衝突にしない（PR #856のレビュー）
+        config.env.insert(
+            "MCP_RS_WORDPRESS_SITES".to_string(),
+            "${MCP_RS_TEST_SURELY_UNSET_VAR}".to_string(),
+        );
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+    }
+
+    /// `wordpress_sites`の無いプラグインは、今までどおり、要求を断る（#787）
+    #[tokio::test]
+    async fn test_wordpress_request_without_sites_is_not_supported() {
+        let handler = PluginHandler::start(&test_plugin_config("nowp"))
+            .await
+            .unwrap();
+        let result = call(
+            &handler,
+            "nowp__noisy",
+            json!({ "wordpress": { "method": "GET", "path": "/wp-json/" } }),
+        )
+        .await
+        .unwrap();
+        let reply: Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+        handler.shutdown().await;
+    }
+
+    /// `wordpress_sites`に、本体で使っていないサイトを書いたプラグインは
+    /// 起動しない。`MCP_RS_WORDPRESS_SITES`を`env`に書いたものも（#787）
+    #[tokio::test]
+    async fn test_wordpress_sites_must_be_in_use() {
+        let mut config = test_plugin_config("wpmissing");
+        config.wordpress_sites = vec!["blog".to_string()];
+        let e = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &PluginWordPressSites::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.contains("'blog' is not a WordPress site in use"), "{e}");
+
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        config
+            .env
+            .insert("MCP_RS_WORDPRESS_SITES".to_string(), "other".to_string());
+        let e = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.contains("MCP_RS_WORDPRESS_SITES is set by mcp-rs"), "{e}");
+    }
+
     #[tokio::test]
     async fn test_timeout_returns_error_and_later_calls_still_work() {
         let mut config = test_plugin_config("slow");
@@ -3164,6 +3833,7 @@ pub(crate) mod tests {
         let (started, failed) = start_plugins_until(
             &[first, slow, rest],
             audit_logger,
+            &PluginWordPressSites::default(),
             // 1つ目が起動し、2つ目の`initialize`を待っている間に合図を受ける
             tokio::time::sleep(Duration::from_secs(3)),
         )
@@ -3188,6 +3858,7 @@ pub(crate) mod tests {
         let (started, failed) = start_plugins_until(
             &[test_plugin_config("never")],
             Arc::new(AuditLogger::with_defaults()),
+            &PluginWordPressSites::default(),
             std::future::ready(()),
         )
         .await;

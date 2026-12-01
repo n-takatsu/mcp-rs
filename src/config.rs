@@ -550,7 +550,7 @@ impl PluginConfig {
     /// イメージのタグ・ダイジェスト（版を上げても入れ直さなくてよい）だけ
     pub fn keyring_binding(&self) -> String {
         /// `[[plugins]]`で、結び付けない項目
-        const NOT_BOUND: [&str; 7] = [
+        const NOT_BOUND: [&str; 8] = [
             "name",
             "enabled",
             "keyring",
@@ -558,6 +558,8 @@ impl PluginConfig {
             "max_response_bytes",
             "rate_limit",
             "trust_annotations",
+            // 動かすもの・場所は変えない（資格情報は本体が持つ、#787）
+            "wordpress_sites",
         ];
         /// `[plugins.container]`・`[plugins.kubernetes]`で、結び付けない
         /// 項目（資源の上限と、待つ時間）
@@ -727,6 +729,15 @@ pub struct PluginConfig {
     /// 変えない
     #[serde(default)]
     pub trust_annotations: Option<bool>,
+    /// プラグインに使わせる、本体のWordPressのサイトの名前（#787。例:
+    /// `["blog"]`。`[handlers.wordpress.sites.<名前>]`の名前で、サイトが
+    /// 1つでもその名前を書く。`sites`を使わない形（`[handlers.wordpress]`に
+    /// `url`を直接書く形）では、名前が自動で`default`になる）。資格情報はプラグインに
+    /// 渡さず、プラグインがツールの呼び出しの最中に送る
+    /// `mcp-rs/wordpress/request`を、本体が資格情報を付けて、そのサイトの
+    /// `/wp-json/`へ送る。使えるのは、本体で使っているサイトだけ
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wordpress_sites: Vec<String>,
 }
 
 impl fmt::Debug for PluginConfig {
@@ -748,6 +759,7 @@ impl fmt::Debug for PluginConfig {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("rate_limit", &self.rate_limit)
             .field("trust_annotations", &self.trust_annotations)
+            .field("wordpress_sites", &self.wordpress_sites)
             .finish()
     }
 }
@@ -5472,6 +5484,7 @@ args = [\"server.js\", \"a b\"]
         renamed.enabled = Some(false);
         renamed.call_timeout_seconds = Some(5);
         renamed.keyring = Some("other".to_string());
+        renamed.wordpress_sites = vec!["blog".to_string()];
         assert_eq!(renamed.keyring_binding(), plugin.keyring_binding());
         // `keyring`を使う子プロセスは、`working_dir`が無ければ設定ファイルの
         // フォルダで動かし、作業フォルダも結び付ける（PR #843のレビュー）
@@ -5590,6 +5603,7 @@ context = \"prod\"
             max_response_bytes: None,
             rate_limit: None,
             trust_annotations: None,
+            wordpress_sites: Vec::new(),
         };
 
         let mut relative = plugin("./server", Some("data"));

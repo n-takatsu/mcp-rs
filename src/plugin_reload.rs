@@ -26,7 +26,7 @@ use tracing::{info, warn};
 
 use crate::config::PluginConfig;
 use crate::mcp::{HandlerRegistry, McpHandler};
-use crate::plugin_proxy::PluginHandler;
+use crate::plugin_proxy::{PluginHandler, PluginWordPressSites};
 use crate::security::AuditLogger;
 
 /// 設定ファイルを確かめる間隔
@@ -168,6 +168,8 @@ pub struct PluginReloader {
     /// 前に読んだ設定ファイルの更新日時（同じ中身で保存し直しても、起動
     /// できなかったものを起動し直すため）
     last_modified: Option<std::time::SystemTime>,
+    /// `wordpress_sites`で使えるサイト（#787）
+    wordpress_sites: PluginWordPressSites,
 }
 
 impl PluginReloader {
@@ -193,7 +195,15 @@ impl PluginReloader {
             warn_read_only,
             last_content: None,
             last_modified: None,
+            wordpress_sites: PluginWordPressSites::default(),
         }
+    }
+
+    /// プラグインの`wordpress_sites`で使えるサイト（#787。起動のときに読んだ
+    /// もの。`[handlers.wordpress]`の変更は、今までどおり再起動で使われる）
+    pub fn with_wordpress_sites(mut self, sites: PluginWordPressSites) -> Self {
+        self.wordpress_sites = sites;
+        self
     }
 
     /// 別のタスクで動かし始める。止めるのは`ReloadTask::stop`
@@ -332,6 +342,7 @@ impl PluginReloader {
         let (started, failures) = crate::plugin_proxy::start_plugins_until(
             &changes.start,
             self.audit_logger.clone(),
+            &self.wordpress_sites,
             stop,
         )
         .await;

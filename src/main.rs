@@ -376,11 +376,17 @@ async fn build_server(
     // プラグイン（#394）。起動できなかったプラグインは警告を出して飛ばす。
     // 起動の途中で終了の合図を受けたら、起動を待たずにやめ、後片付けを
     // 始める（#775。起動し終えたプラグインは、呼ぶ側が止める）
-    let (plugins, plugin_failures) =
-        mcp_rs::plugin_proxy::start_plugins_until(&config.plugins, audit_logger.clone(), async {
+    // `wordpress_sites`で使えるサイト（#787）
+    let wordpress_sites = mcp_rs::plugin_proxy::PluginWordPressSites::from_config(config);
+    let (plugins, plugin_failures) = mcp_rs::plugin_proxy::start_plugins_until(
+        &config.plugins,
+        audit_logger.clone(),
+        &wordpress_sites,
+        async {
             shutdown.wait().await;
-        })
-        .await;
+        },
+    )
+    .await;
     let warn_read_only = http_mode && uses_read_only_preset(config);
     if warn_read_only {
         mcp_rs::plugin_reload::warn_untrusted_read_only_plugins(&plugins).await;
@@ -404,6 +410,7 @@ async fn build_server(
                 startup_failures.clone(),
                 warn_read_only,
             )
+            .with_wordpress_sites(wordpress_sites.clone())
         });
     startup_failures.extend(plugin_failures);
 

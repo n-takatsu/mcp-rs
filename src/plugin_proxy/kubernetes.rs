@@ -926,6 +926,7 @@ mod tests {
             max_response_bytes: None,
             rate_limit: None,
             trust_annotations: None,
+            wordpress_sites: Vec::new(),
         }
     }
 
