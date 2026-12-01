@@ -1,6 +1,8 @@
 //! プラグインに、本体に登録したWordPressのサイトを使わせる（#787）。
 //!
-//! プラグインには、サイトのURL・資格情報を渡さない。プラグインは、ツールの
+//! プラグインには、サイトのURL・資格情報を渡さない（ただし、サイトの応答の
+//! `link`のヘッダー・本文のリンクには、サイトのURLが出る。URLを秘密にする
+//! 仕組みではない。PR #865のレビュー）。プラグインは、ツールの
 //! 呼び出しの最中に、MCPの接続（標準入出力）で`mcp-rs/wordpress/request`の
 //! 要求を本体に送り、本体が資格情報を付けて、そのサイトのREST API
 //! （`/wp-json/...`）へ送る。プラグインの通信（`network`）を開けずに済み、
@@ -49,13 +51,21 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// プラグインに返す、WordPressの応答のヘッダー
 const RESPONSE_HEADERS: &[&str] = &["content-type", "link", "x-wp-total", "x-wp-totalpages"];
 
-/// `query`に書けない名前（#859）
-const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp"];
+/// `query`に書けない名前（#859）。`rest_route`は、パスの代わりに送り先の
+/// ルートを決める（パスの確かめと監査ログをすり抜ける。PR #865のレビュー）
+const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp", "rest_route"];
+
+/// 送らないルートの区切り。`application-passwords`は、サイトに入れる新しい
+/// パスワードを作り、応答で返す（プラグインが、中継を通らずにサイトへ入れる
+/// ようになる。PR #865のレビュー）。WordPressは、ルートの大文字・小文字を
+/// 区別しない
+const BLOCKED_PATH_SEGMENTS: &[&str] = &["application-passwords"];
 
 /// JSON-RPCのエラーの番号
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const RATE_LIMITED: i64 = -32000;
+const CANCELLED: i64 = -32800;
 
 /// 本体で使っているWordPressのサイト（名前と、資格情報を解決した設定）。
 /// プラグインの`wordpress_sites`は、この中から選ぶ
@@ -231,8 +241,15 @@ impl PluginWordPress {
     }
 
     /// プラグインの要求（`params`）を、サイトへ送る。返すのは、JSON-RPCの
-    /// `result`か`error`。`ticket`は、監査ログに残し終えてから落とす
-    pub async fn relay(&self, params: &Value, ticket: RelayTicket) -> Result<Value, Value> {
+    /// `result`か`error`。`ticket`は、監査ログに残し終えてから落とす。
+    /// `cancel`が送る前に取り消されていたら、送らない（PR #865のレビュー）。
+    /// 送り始めた要求は、取り消されても終わりまで進め、監査ログに残す
+    pub async fn relay(
+        &self,
+        params: &Value,
+        ticket: RelayTicket,
+        cancel: Option<crate::mcp::CallCancellation>,
+    ) -> Result<Value, Value> {
         let _ticket = ticket;
         let started = std::time::Instant::now();
         let request = match Request::parse(params, &self.sites) {
@@ -252,6 +269,10 @@ impl PluginWordPress {
             .await
         {
             Err(e) => Err(error(RATE_LIMITED, format!("rate limit exceeded: {e}"))),
+            // 回数の制限で待つ間に取り消されたら、送らない
+            Ok(()) if cancel.as_ref().is_some_and(|c| c.is_cancelled()) => {
+                return Err(error(CANCELLED, "the tool call was cancelled"));
+            }
             Ok(()) => self.send(site, request).await,
         };
         self.audit(&target, &result, started).await;
@@ -510,8 +531,15 @@ impl Request {
                     }
                     match value {
                         Value::Array(items) => {
+                            // PHPは、同じ名前が続くと最後の値だけを残す。`include[]`の
+                            // 形で送り、すべての値を渡す（PR #865のレビュー）
+                            let name = if key.contains('[') {
+                                key.clone()
+                            } else {
+                                format!("{key}[]")
+                            };
                             for item in items {
-                                pairs.append_pair(key, &scalar(key, item)?);
+                                pairs.append_pair(&name, &scalar(key, item)?);
                             }
                         }
                         value => {
@@ -595,6 +623,14 @@ fn check_path(path: &str) -> Result<(), String> {
     for (i, segment) in segments.iter().enumerate() {
         if (segment.is_empty() && i != last) || *segment == "." || *segment == ".." {
             return Err("path must not contain empty, . or .. segments".to_string());
+        }
+        if BLOCKED_PATH_SEGMENTS
+            .iter()
+            .any(|blocked| segment.eq_ignore_ascii_case(blocked))
+        {
+            return Err(format!(
+                "path must not contain {segment}: mcp-rs does not let plugins create or read the site's credentials"
+            ));
         }
     }
     Ok(())
@@ -700,8 +736,25 @@ mod tests {
         assert_eq!(request.method, reqwest::Method::GET);
         assert_eq!(
             request.url.as_str(),
-            "https://example.com/shop/wp-json/wc/v3/products?per_page=10&status=publish&include=1&include=2&x=true"
+            "https://example.com/shop/wp-json/wc/v3/products?per_page=10&status=publish&include%5B%5D=1&include%5B%5D=2&x=true"
         );
+        // PHPには、配列として2つとも届く（同じ名前を2回送ると、最後だけが残る）
+        let include: Vec<String> = request
+            .url
+            .query_pairs()
+            .filter(|(k, _)| k == "include[]")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(include, ["1", "2"]);
+        // 名前に`[`があれば、そのまま使う
+        let request = parse(json!({
+            "site": "shop",
+            "method": "GET",
+            "path": "/wp-json/wc/v3/products",
+            "query": { "meta[key]": ["a", "b"] }
+        }))
+        .unwrap();
+        assert_eq!(request.url.query(), Some("meta%5Bkey%5D=a&meta%5Bkey%5D=b"));
         assert!(request.body.is_none());
         let request = parse(json!({
             "site": "blog",
@@ -736,6 +789,8 @@ mod tests {
             "/wp-json/a b",
             "/wp-json/a\\b",
             "/wp-json/\u{3042}",
+            "/wp-json/wp/v2/users/me/application-passwords",
+            "/wp-json/wp/v2/users/1/Application-Passwords/introspect",
         ] {
             let e = parse(json!({ "site": "blog", "method": "GET", "path": path })).unwrap_err();
             assert!(e.starts_with("path"), "{path}: {e}");
@@ -788,6 +843,11 @@ mod tests {
             (
                 json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_jsonp": "f" } }),
                 "query: '_jsonp' cannot be sent",
+            ),
+            // 送り先のルートを変える`rest_route`（PR #865のレビュー）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "rest.route": "/wp/v2/users" } }),
+                "query: 'rest.route' cannot be sent",
             ),
             // PHPが`_method`に変える名前（PR #862のレビュー）
             (
@@ -856,12 +916,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_relay_does_not_send_after_the_call_is_cancelled() {
+        // 送る前に取り消された要求は、送らず、監査ログにも残さない（PR #865の
+        // レビュー）。example.comには送らない（送れば、つながらない誤りになる）
+        let wp = wordpress("https://example.com", &["blog"]);
+        let e = wp
+            .relay(
+                &json!({ "site": "blog", "method": "POST", "path": "/wp-json/wp/v2/posts" }),
+                wp.start_relay(),
+                Some(crate::mcp::CallCancellation::already_cancelled()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e["code"], json!(CANCELLED));
+        assert!(wp.audit_logger.get_all_entries().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_relay_rejects_before_sending_and_audits() {
         let wp = wordpress("https://example.com", &["blog"]);
         let e = wp
             .relay(
                 &json!({ "method": "GET", "path": "/wp-admin/" }),
                 wp.start_relay(),
+                None,
             )
             .await
             .unwrap_err();

@@ -111,6 +111,21 @@ Our project follows a detailed 0.01 increment versioning strategy to provide gra
   `database-keyring set`を同時に動かしたときに、別の実行が入れた値を
   消さない
 
+### 🔧 このリリースのPRのレビューの指摘（#865）
+
+v0.32.0のリリースのPR（#865）のレビュー（CodeRabbit）の指摘を直した。主なもの:
+
+- **WordPressへの中継**: 送る前に呼び出しが取り消されたら、送らない。
+  `query`の`rest_route`（送り先のルートを変える）と、`application-passwords`の
+  あるパス（サイトに入れる新しいパスワードを作り、プラグインが中継を通らずに
+  入れるようになる）を断る。`query`の配列は、WordPressにすべての値が届く
+  `name[]=`の形で送る
+- **`mcp-rs plugin keyring set`**: 質問の間に設定ファイルが変わっていたら、
+  保存しない。`wordpress_sites`のあるプラグインの`MCP_RS_WORDPRESS_SITES`を、
+  値を聞く前に断る
+- そのほか、中継のプロキシのヘッダーの大きさと接続の期限、設定ファイルを
+  読めないときのログ、後片付け・`uninstall`の案内、文書
+
 ### 🛠️ 開発
 
 - Claude CodeがPRを作るときの決まり（`.claude/CLAUDE.md`）と、CodeRabbitの

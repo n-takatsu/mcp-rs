@@ -181,7 +181,7 @@ mcp-rs v0.28.0 and later also accept version `2026-07-28`, which has no `initial
   "result": {
     "protocolVersion": "2025-11-25",
     "capabilities": {
-      "tools": { "listChanged": false },
+      "tools": { "listChanged": true },
       "resources": { "subscribe": false, "listChanged": false }
     },
     "serverInfo": {

@@ -354,9 +354,16 @@ impl CallAbort {
 }
 
 /// STDIOで実行中の要求が取り消されたかを知る（#766）。[`call_cancellation`]
+#[derive(Clone)]
 pub(crate) struct CallCancellation(tokio::sync::watch::Receiver<bool>);
 
 impl CallCancellation {
+    /// 既に取り消されたもの（テスト用）
+    #[cfg(test)]
+    pub(crate) fn already_cancelled() -> Self {
+        Self(tokio::sync::watch::channel(true).1)
+    }
+
     /// 取り消された
     pub(crate) fn is_cancelled(&self) -> bool {
         *self.0.borrow()

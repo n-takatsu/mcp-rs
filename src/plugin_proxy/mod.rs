@@ -48,6 +48,7 @@ use crate::mcp::{
 };
 use crate::security::{AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter};
 pub use wordpress::WordPressSites as PluginWordPressSites;
+pub(crate) use wordpress::SITES_ENV_VAR as WORDPRESS_SITES_ENV_VAR;
 
 /// プラグイン名とツール名の区切り
 pub const TOOL_NAME_SEPARATOR: &str = "__";
@@ -1680,9 +1681,11 @@ impl Connection {
                                 // 別のタスクが動き出す前から数える（止めるときに待つため。
                                 // PR #856のレビュー）
                                 let ticket = wordpress.start_relay();
+                                // 送る前に取り消されたら、送らない（PR #865のレビュー）
+                                let relay_cancel = cancel.as_deref().cloned();
                                 let relay =
                                     tokio::spawn(crate::mcp::with_caller(caller, async move {
-                                        wordpress.relay(&params, ticket).await
+                                        wordpress.relay(&params, ticket, relay_cancel).await
                                     }));
                                 let relay = async {
                                     relay.await.unwrap_or_else(|e| {

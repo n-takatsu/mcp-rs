@@ -85,12 +85,9 @@ fn parse(args: &[String]) -> Result<Action, String> {
         None => return Err(format!("{SUBCOMMAND} needs set, show or delete. {usage}")),
         Some("-h" | "--help") => return Ok(Action::Help),
         Some(action @ ("set" | "show" | "delete")) => action,
-        Some(other) => {
-            return Err(format!(
-                "unknown action '{}' (use set, show or delete). {usage}",
-                printable(other)
-            ))
-        }
+        // 誤って値を渡したとき、もう一度表示しないように、入力は示さない
+        // （PR #865のレビュー）
+        Some(_) => return Err(format!("unknown action (use set, show or delete). {usage}")),
     };
     let set = action == "set";
     let mut name = None;
@@ -215,6 +212,18 @@ pub(crate) fn valid_variable_name(name: &str) -> bool {
 /// 環境変数`variable`を、このプラグインの動かし方で渡せるか。起動の
 /// ときと同じく、`env`に足した形で確かめる（値は使わない）
 fn runtime_allows(config: &PluginConfig, variable: &str) -> Result<(), String> {
+    // `wordpress_sites`があれば、mcp-rsが渡す変数。起動が断るので、ここでも
+    // 断る（PR #865のレビュー）
+    if !config.wordpress_sites.is_empty()
+        && crate::plugin_proxy::same_env_name(
+            variable,
+            crate::plugin_proxy::WORDPRESS_SITES_ENV_VAR,
+        )
+    {
+        return Err(format!(
+            "{variable} is set by mcp-rs for a plugin with wordpress_sites"
+        ));
+    }
     if config.container.is_none() && config.kubernetes.is_none() {
         return Ok(());
     }
@@ -357,6 +366,9 @@ fn set(
     // 足す（#861。同時に動いた別の`set`が保存した変数を、質問の前に読んだ一覧で
     // 消さない）。同じ動かし方の項目でなくなっていれば、入力した変数だけにする
     let lock = lock_config(path).map_err(|e| e.to_string())?;
+    // 質問の間に設定ファイルが変わっていたら（`command`等が変わると、結び付けも
+    // 変わる）、保存しない（PR #865のレビュー）
+    check_unchanged(path, &content, &format!("{SUBCOMMAND} set")).map_err(|e| e.to_string())?;
     let mut env: BTreeMap<String, Zeroizing<String>> = match plugin_entry(store, &name)? {
         Some(PluginEntry::Other) => return Err(not_plugin(&name).into()),
         Some(PluginEntry::Plugin { runs: stored, .. }) if stored == runs => {

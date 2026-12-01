@@ -176,10 +176,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     切り離す（`gateway_mode_ipv4=isolated`）。`--internal`だけでは、プラグインが
     ゲートウェイのアドレスで、プロキシを通らずにDockerのホストのサービスに
     つながる（Docker 29.9で確かめた）。切り離すかは、エンジンの版で決める。
-    28より前の版・Podman等では、付けずに作り、ログで警告する。版が読めなければ、
+    28より前の版・Podman等では、起動しない（`allow_unisolated_gateway = true`の
+    ときだけ、付けずに作り、ログで警告する。下の「修正」を参照）。版が読めなければ、
     起動しない
   - プロキシのイメージも事前に`docker pull`する（`egress_proxy_image`で変えられる）。
-    Docker 25以降が要る
+    Docker 28以降が要る（`allow_unisolated_gateway = true`なら、プロキシを2つの
+    `--network`で起動するため、Docker 25以降）
   - 許した行き先そのものへの持ち出し、DNSの問い合わせに載せた持ち出し（Dockerの
     版による。Docker 29.9では引けないことを確かめた）、
     プロンプトインジェクションは防げないこと、子プロセスのプラグインには
@@ -283,6 +285,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 監査ログには、結果を`CANCELLED`として残す（呼び出し元も今までどおり）
   - プラグインのツール以外の、読み取りだけでないツール（WordPressの変更等）は、
     今までどおり最後まで行い、応答だけを返さない。HTTPモードは変わらない
+
+- このリリースのPR（#865）のレビューの指摘を直した
+  - WordPressへの中継: 送る前に呼び出しが取り消されたら、送らない（回数の制限で
+    待つ間に取り消されたときも）。`query`の`rest_route`（パスの代わりに送り先の
+    ルートを決める）を断る。`application-passwords`のあるパス（サイトに入れる
+    新しいパスワードを作る）を断る。`query`の配列は`name[]=a&name[]=b`の形で
+    送る（同じ名前を続けると、PHPは最後の値だけを残していた）
+  - `mcp-rs plugin keyring set`: `wordpress_sites`のあるプラグインでは、
+    `MCP_RS_WORDPRESS_SITES`を値を聞く前に断る。質問の間に設定ファイルが
+    変わっていたら、保存しない。知らないサブコマンドを、エラーに示さない
+  - 資格情報ストアの項目を読めなかったとき、「プラグインの項目ではない」と
+    言わず、読めなかったことを伝える
+  - `mcp-rs uninstall`の、プラグインの項目を消すコマンドの案内を
+    `mcp-rs plugin keyring delete -- <名前>`の形にする（`-`で始まる名前）
+  - 中継のプロキシ: ヘッダーの大きさの上限を、終わりの空行が見つかったときも
+    確かめる。つなぐ先のアドレスが幾つあっても、つなぐ期限を全体で1つにする
+  - 動いたままの反映: 設定ファイルを続けて読めないとき、ログに1回書く
+  - 後片付けの案内に、Kubernetesのプロキシの`pods`・`networkpolicies`を足す
+  - 文書: `initialize`の応答の例（`tools.listChanged`は`true`）、中継の応答に
+    サイトのURLが出ること
 
 ## [0.31.0] - 2026-11-28
 
