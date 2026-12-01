@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-01
+
 ### Added
 
 - プラグインが、本体に登録したWordPressのサイトを使えるようにした（#787）。
