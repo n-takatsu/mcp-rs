@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::DatabaseSettings;
 use crate::init::{
-    append_to_config_file, ask_database, ask_database_password, ask_with_default, check_store,
-    check_unchanged, confirm, database_toml, lock_config, make_backup, put_back_entry,
+    append_to_config_file, ask_database_password, ask_database_unstored, ask_with_default,
+    check_store, check_unchanged, confirm, database_toml, lock_config, make_backup, put_back_entry,
     write_atomically, Prompt, Terminal,
 };
 use crate::security::keyring_store::{
@@ -222,27 +222,23 @@ fn set(
                 "{} has no [database]. Answer a few questions to set it up.\n",
                 path.display()
             ));
-            // 書き足せなかったら、項目を前の中身に戻す（PR #782のレビュー）。
-            // 入れられなかったときは、`ask_database`が戻す
-            let (answers, previous) = ask_database(io, store, Some(name), &[])?;
-            // 保存した中身。戻すのは、項目がまだこの中身のときだけ（#861。
-            // 書き足すかを聞く間に、別の`set`が保存した中身を消さない）
-            let ours = store.get(name.trim()).map_err(|e| e.to_string())?;
+            // 書き足すかは、資格情報を入れる前に聞く。書き足すなら、確かめ・
+            // 入れる・書き足す・失敗したときの戻しを、設定ファイルの1つのロックの
+            // 中で行う（#861。同時に動いた別の`set`が入れた中身を、戻しで消さない）
+            let pending = ask_database_unstored(io, store, Some(name), &[])?;
             if let Some(content) = &content {
-                let added = add_section(io, path, content, &answers).map_err(|e| {
-                    match store.get(name.trim()) {
-                        Ok(current) if current == ours => put_back_entry(store, name, previous, e),
-                        _ => format!(
-                            "{e} ('{name}' was changed by another run meanwhile, so it was left as it is)"
-                        )
-                        .into(),
-                    }
-                })?;
-                if let Some(backup) = added {
+                if confirm(io, &format!("Add [database] to {}?", path.display()), true)? {
+                    let section = database_toml(pending.answers())?;
+                    let lock = lock_config(path)?;
+                    check_unchanged(path, content, "database-keyring set")?;
+                    let (_, previous) = pending.store(io, store)?;
+                    let added = append_to_config_file(path, &section)
+                        .map_err(|e| put_back_entry(store, name, previous, e.into()));
+                    drop(lock);
                     io.say(&format!(
                         "Added [database] to {} (kept the previous file as {}).",
                         path.display(),
-                        backup.display()
+                        added?.display()
                     ));
                     return Ok(());
                 }
@@ -252,30 +248,12 @@ fn set(
                     path.display()
                 ));
             }
+            let (answers, _) = pending.store(io, store)?;
             io.say("Add this to the config file:\n");
             io.say(&database_toml(&answers)?);
             Ok(())
         }
     }
-}
-
-/// `[database]`を書き足すかを聞き、書き足す。書き足したら控えのパス、
-/// 断られたら`None`
-fn add_section(
-    io: &mut dyn Prompt,
-    path: &Path,
-    content: &str,
-    answers: &crate::init::DatabaseAnswers,
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    if !confirm(io, &format!("Add [database] to {}?", path.display()), true)? {
-        return Ok(None);
-    }
-    // 質問の間に変わった設定ファイルには書き足さない（#779。
-    // `[database]`が足されていると、重複して壊れる）。確かめてから書き
-    // 終わるまでロックする（PR #832のレビュー）
-    let _lock = lock_config(path)?;
-    check_unchanged(path, content, "database-keyring set")?;
-    Ok(Some(append_to_config_file(path, &database_toml(answers)?)?))
 }
 
 /// 設定ファイルの`[database]`。無ければ`None`
@@ -837,8 +815,9 @@ ssl_mode = "verify-full"
         let store = crate::security::keyring_store::ReadBackFailingStore::default();
         old_entry(&store.inner);
         let (_dir, path) = config_in_temp(without);
-        // localhost（ssl_mode: prefer）、書き込みは許さない
-        let mut io = Script::new(&["", "", "", "app", "reader", "new-pass", "", ""]);
+        // localhost（ssl_mode: prefer）、書き込みは許さない。書き足すかは、
+        // 入れる前に聞く（#861）
+        let mut io = Script::new(&["", "", "", "app", "reader", "new-pass", "", "", ""]);
         let err = set(&mut io, &store, "app@db", &path)
             .unwrap_err()
             .to_string();
@@ -951,7 +930,7 @@ ssl_mode = "verify-full"
         let (_dir, path) = config_in_temp(without);
         let store = MemoryStore::default();
         let mut io = Creating {
-            script: Script::new(&["", "", "", "app", "reader", "new-pass", "", ""]),
+            script: Script::new(&["", "", "", "app", "reader", "new-pass", "", "", ""]),
             store: &store,
         };
         let err = set(&mut io, &store, "app@db", &path)
@@ -1253,8 +1232,8 @@ ssl_mode = "verify-full"
             load_database_credentials(&store2, "app@db", "db.example.com", 5432, "reader").unwrap();
         assert_eq!(*stored.password, "old-pass");
 
-        // 新しく作った項目は消す（PR #782のレビュー）
-        assert!(err.contains("put 'shop@localhost' back as it was"), "{err}");
+        // 確かめてから入れるので、項目も作らない（#861）
+        assert!(!err.contains("put 'shop@localhost' back"), "{err}");
         assert_eq!(store.get("shop@localhost").unwrap(), None);
 
         // 別の項目に変える経路でも、保存しない（#861）

@@ -1888,7 +1888,16 @@ fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
     let mut secrets: Vec<String> = env
         .iter()
         .filter(|(key, _)| !same_env_name(key, wordpress::SITES_ENV_VAR))
-        .map(|(_, value)| value.clone())
+        // 改行のある値は、行ごとにも伏せる（標準エラーは1行ずつ読むため。
+        // PR #864のレビュー）
+        .flat_map(|(_, value)| {
+            std::iter::once(value.clone()).chain(
+                value
+                    .lines()
+                    .filter(|line| line.len() < value.len())
+                    .map(|line| line.trim_end_matches('\r').to_string()),
+            )
+        })
         .filter(|value| value.chars().count() >= MIN_REDACTED_SECRET_CHARS)
         .collect();
     secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
@@ -2950,6 +2959,15 @@ pub(crate) mod tests {
             Some("value ***".to_string())
         );
         assert_eq!(lines.next(b"   \n"), None);
+        // 改行のある値は、行ごとにも伏せる
+        let secrets = secrets_to_redact(&[(
+            "KEY".to_string(),
+            "-----BEGIN KEY-----\nsecretline1\n-----END KEY-----".to_string(),
+        )]);
+        assert_eq!(
+            redact_secrets("got secretline1 here", &secrets),
+            "got *** here"
+        );
     }
 
     /// 出入り口を切り離せないエンジン（Docker 27以前・Podman等）では、
