@@ -1514,7 +1514,8 @@ impl Connection {
                         // 断る側に倒す。PR #856のレビュー）
                         continue;
                     }
-                    self.unanswered_calls.remove(&id);
+                    // この呼び出しへの応答とは限らない（要求かもしれない）ので、
+                    // 答えられていない呼び出しに残す（PR #856のレビュー）
                     return Err(McpError::ExternalApi(format!(
                         "plugin '{}' sent a message larger than max_response_bytes ({} bytes)",
                         self.plugin, max_bytes
