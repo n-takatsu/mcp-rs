@@ -830,8 +830,13 @@ impl Cleanup {
         let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
         if let Some(mut stderr) = child.stderr.take() {
             std::thread::spawn(move || {
+                // 読むのは上限まで（PR #863のレビュー。書き続ける子孫がいても
+                // 増え続けない。上限で読むのをやめ、パイプを閉じる）
                 let mut text = Vec::new();
-                let _ = std::io::Read::read_to_end(&mut stderr, &mut text);
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(&mut stderr, CLEANUP_STDERR_MAX_BYTES),
+                    &mut text,
+                );
                 let _ = stderr_sender.send(text);
             });
         }
@@ -922,6 +927,10 @@ const CLEANUP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(
 /// 後片付けのコマンドが終わった後、標準エラーを読み終えるのを待つ時間（PR #863の
 /// レビュー）
 const CLEANUP_STDERR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 後片付けのコマンドの標準エラーを読む上限（PR #863のレビュー）。失敗の
+/// 知らせには、先頭の300文字だけを使う
+const CLEANUP_STDERR_MAX_BYTES: u64 = 64 * 1024;
 
 /// 後片付けの1つのコマンド（`docker rm -f`・`kubectl delete`等）を待つ時間（#860）。
 /// テストでは短くする

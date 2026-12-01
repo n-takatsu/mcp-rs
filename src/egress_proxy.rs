@@ -308,8 +308,10 @@ async fn relay_until_idle(client: &mut TcpStream, upstream: &mut TcpStream, idle
     };
     let (mut client_read, mut client_write) = client.split();
     let (mut upstream_read, mut upstream_write) = upstream.split();
+    // 片方が読み書きに失敗したら、トンネルごと終える（相手が閉じただけなら、
+    // もう片方が終わるまで続ける。PR #863のレビュー）
     let both = async {
-        tokio::join!(
+        tokio::try_join!(
             pump(&mut client_read, &mut upstream_write, &touch),
             pump(&mut upstream_read, &mut client_write, &touch),
         )
@@ -335,27 +337,30 @@ async fn relay_until_idle(client: &mut TcpStream, upstream: &mut TcpStream, idle
     }
 }
 
-/// 1つの向きに、読めなくなるまで渡す。読み書きのたびに`touch`を呼ぶ。読み終えたら
-/// 書く側を閉じる
-async fn pump<R, W>(read: &mut R, write: &mut W, touch: &impl Fn())
+/// 1つの向きに、相手が閉じるまで渡す。読み書きが進むたびに`touch`を呼ぶ
+/// （少しずつしか書けないときも、書けた分で無通信の時刻を延ばす。PR #863の
+/// レビュー）。相手が閉じたら書く側を閉じて`Ok`、読み書きに失敗したら`Err`
+async fn pump<R, W>(read: &mut R, write: &mut W, touch: &impl Fn()) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
-        match read.read(&mut buffer).await {
-            Ok(0) | Err(_) => {
-                let _ = write.shutdown().await;
-                return;
+        let n = read.read(&mut buffer).await?;
+        if n == 0 {
+            let _ = write.shutdown().await;
+            return Ok(());
+        }
+        touch();
+        let mut written = 0;
+        while written < n {
+            let wrote = write.write(&buffer[written..n]).await?;
+            if wrote == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
             }
-            Ok(n) => {
-                touch();
-                if write.write_all(&buffer[..n]).await.is_err() {
-                    return;
-                }
-                touch();
-            }
+            written += wrote;
+            touch();
         }
     }
 }
