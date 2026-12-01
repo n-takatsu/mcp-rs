@@ -225,9 +225,19 @@ fn set(
             // 書き足せなかったら、項目を前の中身に戻す（PR #782のレビュー）。
             // 入れられなかったときは、`ask_database`が戻す
             let (answers, previous) = ask_database(io, store, Some(name), &[])?;
+            // 保存した中身。戻すのは、項目がまだこの中身のときだけ（#861。
+            // 書き足すかを聞く間に、別の`set`が保存した中身を消さない）
+            let ours = store.get(name.trim()).map_err(|e| e.to_string())?;
             if let Some(content) = &content {
-                let added = add_section(io, path, content, &answers)
-                    .map_err(|e| put_back_entry(store, name, previous, e))?;
+                let added = add_section(io, path, content, &answers).map_err(|e| {
+                    match store.get(name.trim()) {
+                        Ok(current) if current == ours => put_back_entry(store, name, previous, e),
+                        _ => format!(
+                            "{e} ('{name}' was changed by another run meanwhile, so it was left as it is)"
+                        )
+                        .into(),
+                    }
+                })?;
                 if let Some(backup) = added {
                     io.say(&format!(
                         "Added [database] to {} (kept the previous file as {}).",

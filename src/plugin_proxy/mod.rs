@@ -1822,6 +1822,7 @@ fn spawn_stderr_logger(
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
         let mut buf = Vec::new();
+        let mut lines = StderrLines::new(secrets);
         loop {
             buf.clear();
             match (&mut reader)
@@ -1831,15 +1832,53 @@ fn spawn_stderr_logger(
             {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    let line = redact_secrets(line.trim_end(), &secrets);
-                    if !line.is_empty() {
+                    if let Some(line) = lines.next(&buf) {
                         info!("[plugin {}] {}", plugin, line);
                     }
                 }
             }
         }
     });
+}
+
+/// プラグインの標準エラーの1回の読み取り（`MAX_STDERR_LINE_BYTES`まで）を、
+/// ログに書く行にする（#861）
+struct StderrLines {
+    secrets: Arc<Vec<String>>,
+    /// 上限を超えた行の残りを、改行まで読み捨てている途中。上限で切れた
+    /// 断片には、秘密の値が分かれて入りうる（伏せきれない）ので、上限を
+    /// 超えた行は中身を書かない（PR #864のレビュー）
+    discarding: bool,
+}
+
+impl StderrLines {
+    fn new(secrets: Arc<Vec<String>>) -> Self {
+        Self {
+            secrets,
+            discarding: false,
+        }
+    }
+
+    /// `read`（改行まで、または上限まで読んだもの）から、ログに書く行。書かない
+    /// ときは`None`
+    fn next(&mut self, read: &[u8]) -> Option<String> {
+        let complete = read.ends_with(b"\n");
+        if self.discarding {
+            self.discarding = !complete;
+            return None;
+        }
+        if !complete && read.len() as u64 >= MAX_STDERR_LINE_BYTES {
+            self.discarding = true;
+            return Some(format!(
+                "(a line longer than {MAX_STDERR_LINE_BYTES} bytes was not logged)"
+            ));
+        }
+        // 伏せてから、行末の空白を除く（末尾に空白のある値も伏せる。PR #864の
+        // レビュー）
+        let line = redact_secrets(&String::from_utf8_lossy(read), &self.secrets);
+        let line = line.trim_end();
+        (!line.is_empty()).then(|| line.to_string())
+    }
 }
 
 /// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
@@ -2881,6 +2920,36 @@ pub(crate) mod tests {
             ),
             "bad key *** and *** in eu for blogsite"
         );
+    }
+
+    /// 上限を超えた行は、中身を書かずに読み捨てる。上限で切れた断片に、
+    /// 秘密の値が分かれて入るため。末尾に空白のある値も伏せる（PR #864の
+    /// レビュー）
+    #[test]
+    fn test_stderr_lines_hide_split_and_trailing_secrets() {
+        let secret = "abcdef123456".to_string();
+        let mut lines =
+            StderrLines::new(Arc::new(vec![secret.clone(), "padded-value ".to_string()]));
+        // 上限で切れた行（秘密の値の前半を含む）と、その残り（後半）は書かない
+        let mut first = vec![b'x'; MAX_STDERR_LINE_BYTES as usize - 2];
+        first.extend_from_slice(b"ab");
+        assert_eq!(
+            lines.next(&first),
+            Some(format!(
+                "(a line longer than {MAX_STDERR_LINE_BYTES} bytes was not logged)"
+            ))
+        );
+        assert_eq!(lines.next(b"cdef123456 tail\n"), None);
+        // 次の行からは、今までどおり書く
+        assert_eq!(
+            lines.next(b"bad key abcdef123456\n"),
+            Some("bad key ***".to_string())
+        );
+        assert_eq!(
+            lines.next(b"value padded-value \n"),
+            Some("value ***".to_string())
+        );
+        assert_eq!(lines.next(b"   \n"), None);
     }
 
     /// 出入り口を切り離せないエンジン（Docker 27以前・Podman等）では、
