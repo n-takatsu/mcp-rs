@@ -49,6 +49,9 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// プラグインに返す、WordPressの応答のヘッダー
 const RESPONSE_HEADERS: &[&str] = &["content-type", "link", "x-wp-total", "x-wp-totalpages"];
 
+/// `query`に書けない名前（#859）
+const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp"];
+
 /// JSON-RPCのエラーの番号
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
@@ -428,9 +431,12 @@ impl Request {
             .as_object()
             .ok_or("params must be an object with site, method and path")?;
         for key in params.keys() {
-            if !matches!(key.as_str(), "site" | "method" | "path" | "query" | "body") {
+            if !matches!(
+                key.as_str(),
+                "requestId" | "site" | "method" | "path" | "query" | "body"
+            ) {
                 return Err(format!(
-                    "unknown parameter '{key}' (use site, method, path, query and body)"
+                    "unknown parameter '{key}' (use requestId, site, method, path, query and body)"
                 ));
             }
         }
@@ -484,6 +490,24 @@ impl Request {
                     if key.is_empty() {
                         return Err("query: a name is empty".to_string());
                     }
+                    // NUL等の制御文字は、PHPがそこで名前を切る（`_method\0x`が
+                    // `_method`になる）ので、名前に使わせない（PR #862のレビュー）
+                    if key.chars().any(char::is_control) {
+                        return Err(format!(
+                            "query: the name {key:?} must not contain control characters"
+                        ));
+                    }
+                    // WordPressが、要求の扱いを変える名前（#859）。`_method`は
+                    // メソッドを上書きする（`GET`で書き込める）。`_envelope`・
+                    // `_jsonp`は、答えの形を変える
+                    if RESERVED_QUERY_NAMES
+                        .iter()
+                        .any(|reserved| php_variable_name(key).eq_ignore_ascii_case(reserved))
+                    {
+                        return Err(format!(
+                            "query: '{key}' cannot be sent, because WordPress uses it to change how the request is handled"
+                        ));
+                    }
                     match value {
                         Value::Array(items) => {
                             for item in items {
@@ -515,6 +539,19 @@ impl Request {
             body,
         })
     }
+}
+
+/// PHPが、問い合わせの名前を変数の名前にするときの形（`php_register_variable_ex`。
+/// PR #862のレビュー）。先頭の空白を除き、最初の`[`より後ろを捨て、空白と`.`を
+/// `_`にする。` _method`・`.method`・`_method[]`も、WordPressには`_method`に見える
+fn php_variable_name(key: &str) -> String {
+    key.trim_start_matches(' ')
+        .split('[')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c == ' ' || c == '.' { '_' } else { c })
+        .collect()
 }
 
 /// 問い合わせの値（文字列・数・真偽値）
@@ -738,6 +775,37 @@ mod tests {
             (
                 json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "a": {} } }),
                 "query: the value of 'a'",
+            ),
+            // WordPressがメソッドを上書きする`_method`等（#859）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_method": "DELETE" } }),
+                "query: '_method' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_METHOD": "DELETE" } }),
+                "query: '_METHOD' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_jsonp": "f" } }),
+                "query: '_jsonp' cannot be sent",
+            ),
+            // PHPが`_method`に変える名前（PR #862のレビュー）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { ".method": "DELETE" } }),
+                "query: '.method' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { " _method": "DELETE" } }),
+                "query: ' _method' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_method[x]": "DELETE" } }),
+                "query: '_method[x]' cannot be sent",
+            ),
+            // PHPはNULで名前を切る（PR #862のレビュー）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_method\u{0}x": "DELETE" } }),
+                "must not contain control characters",
             ),
         ] {
             let e = parse(params).unwrap_err();
