@@ -92,8 +92,8 @@ Plugins. mcp-rs now reads changes to `[[plugins]]` while it runs, so anyone who 
 
 - **🔌 Find and add plugins**: `mcp-rs plugin` lists, enables, disables and removes plugins, and `mcp-rs plugin add` adds a server from the official MCP Registry (in a container with the image pinned by digest when there is one). `mcp-rs plugin ui` does the same in your browser. See [Plugins](docs/plugins/)
 - **🔑 API keys from the OS credential store**: `keyring = "<name>"` in `[[plugins]]` passes a plugin's API keys from the OS credential store, only to a plugin that runs what they were stored for
-- **🛡️ Outbound allowlist**: `network = "allowlist"` and `allowed_hosts` let a plugin in a container or on Kubernetes reach only the hosts you allow, through an egress proxy
-- **📝 WordPress sites for plugins**: `wordpress_sites` lets a plugin use a WordPress site of mcp-rs without getting its password; mcp-rs sends the plugin's requests to the site's REST API and records each one in the audit log
+- **🛡️ Outbound allowlist**: `network = "allowlist"` and `allowed_hosts` let a plugin in a container or on Kubernetes reach only the hosts you allow, through an egress proxy. On Kubernetes, this needs a cluster that enforces NetworkPolicy; see [Reaching only some hosts on Kubernetes](docs/plugins/#reaching-only-some-hosts-on-kubernetes)
+- **📝 WordPress sites for plugins**: `wordpress_sites` lets a plugin use a WordPress site of mcp-rs without getting its password; mcp-rs sends the plugin's requests to the site's REST API and records them in the audit log (a request still running when the plugin stops may not be recorded; see [Plugins](docs/plugins/))
 - **🔄 Changes while running**: Changes to `[[plugins]]` are applied without a restart, and MCP clients are told that the tools changed (STDIO mode)
 - **🔧 Fixes**: Fixes from the review of the changes since v0.31.0
 

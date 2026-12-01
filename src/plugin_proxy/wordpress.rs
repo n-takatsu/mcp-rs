@@ -637,6 +637,8 @@ fn check_path(path: &str) -> Result<(), String> {
 /// - `batch`（中で、ほかのルートへの要求をまとめて送れる。ここの確かめを
 ///   すり抜ける）
 /// - `wp/v2/users`への`GET`以外（ユーザーのパスワード・メールアドレスを変えられる）
+/// - WooCommerceの`wc/<版>/customers`への`GET`以外（顧客のパスワードを変えられる。
+///   `customers/batch`も含む。PR #868のレビュー）
 fn check_route(path: &str, method: &reqwest::Method) -> Result<(), String> {
     let decoded = urlencoding::decode(path)
         .map_err(|_| "path: the %-encoded characters are not UTF-8".to_string())?
@@ -662,6 +664,15 @@ fn check_route(path: &str, method: &reqwest::Method) -> Result<(), String> {
     if segments.starts_with(&["wp", "v2", "users"]) && *method != reqwest::Method::GET {
         return Err(
             "path: only GET can be sent to /wp-json/wp/v2/users (a plugin must not change the users' passwords or e-mail addresses)"
+                .to_string(),
+        );
+    }
+    if segments.first() == Some(&"wc")
+        && segments.get(2) == Some(&"customers")
+        && *method != reqwest::Method::GET
+    {
+        return Err(
+            "path: only GET can be sent to /wp-json/wc/*/customers (a plugin must not change the customers' passwords)"
                 .to_string(),
         );
     }
@@ -858,6 +869,27 @@ mod tests {
         }
         assert!(parse(
             json!({ "site": "blog", "method": "GET", "path": "/wp-json/wp/v2/users/me" })
+        )
+        .is_ok());
+        // WooCommerceの顧客も、読めるが変えられない（PR #868のレビュー）
+        for path in [
+            "/wp-json/wc/v3/customers",
+            "/wp-json/wc/v3/customers/5",
+            "/wp-json/wc/v3/customers/batch",
+            "/wp-json/WC/v2/Customers/5",
+        ] {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let e =
+                    parse(json!({ "site": "blog", "method": method, "path": path })).unwrap_err();
+                assert!(e.contains("only GET"), "{method} {path}: {e}");
+            }
+        }
+        assert!(parse(
+            json!({ "site": "blog", "method": "GET", "path": "/wp-json/wc/v3/customers/5" })
+        )
+        .is_ok());
+        assert!(parse(
+            json!({ "site": "blog", "method": "PUT", "path": "/wp-json/wc/v3/products/5" })
         )
         .is_ok());
         let long = format!("/wp-json/{}", "a".repeat(MAX_PATH_LEN));

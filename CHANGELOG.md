@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- プラグインのWordPressの中継で、WooCommerceの顧客（`/wp-json/wc/<版>/customers`。
+  `customers/batch`も含む）への`GET`以外を断る。顧客のパスワードを変え、
+  プラグインが中継を通らずに顧客としてサイトに入れるようになるため（#868の
+  レビュー）
+- 文書の直し（#868のレビュー）: APIの文書の一覧の`ttlMs`を、実装と同じ
+  `60000`にした。サイトのトップの概要に、Kubernetesの許可リストには
+  NetworkPolicyを適用するクラスターが要ること、プラグインを止めるときに
+  送り途中の要求が監査ログに残らないことがあることを書いた。v0.32.0の
+  リリースノートで、サイトのURLは応答に出ることを書いた
+
 ## [0.32.0] - 2026-12-01
 
 ### Added
