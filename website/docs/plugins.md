@@ -112,7 +112,7 @@ From v0.32.0, a plugin can use the WordPress sites that mcp-rs itself uses ([han
 ```toml
 [[plugins]]
 name = "shop"
-wordpress_sites = ["shop"]   # the site names in [handlers.wordpress.sites.<name>]; "default" with a single [handlers.wordpress]
+wordpress_sites = ["shop"]   # the <name> of [handlers.wordpress.sites.<name>] (even with one site there); "default" only when url is written directly in [handlers.wordpress]
 
 [plugins.container]
 image = "ghcr.io/example/woocommerce-mcp@sha256:..."
@@ -135,8 +135,8 @@ What mcp-rs enforces:
 
 - **Only the sites you name**, and only sites that mcp-rs uses: a site with `enabled = false`, or any site when `[handlers.wordpress]` is not enabled, cannot be named, and the plugin does not start. `mcp-rs check` reports it, also with `--offline`
 - **Only the REST API of that site**, over HTTPS. mcp-rs does not follow redirects, so the credentials are never sent to another address
-- **Only during a tool call**: a request sent at any other time (for example while the plugin starts) is refused. The request belongs to the call: when the call is cancelled or reaches `call_timeout_seconds`, mcp-rs stops waiting for the site, but a request already sent to the site runs to the end and is recorded in the audit log
-- **Audit log and rate limit**: each request is recorded in the audit log (plugin, site, method and path, the status, and who called the tool), and limited by the site's `rate_limit` (counted for each plugin, apart from the WordPress tools of mcp-rs)
+- **Only during a tool call**: a request sent at any other time (for example while the plugin starts) is refused. The request belongs to the call: when the call is cancelled or reaches `call_timeout_seconds`, mcp-rs stops waiting for the site, but a request already sent to the site runs to the end and is recorded in the audit log. If the call ends before the plugin gets the answer, mcp-rs stops the plugin, because it would keep waiting for that answer. While an earlier call to the plugin is still unanswered (it timed out or was cancelled), its requests are refused, because mcp-rs cannot tell which call they belong to. When the plugin stops (mcp-rs ends, or the plugin is removed or changed), mcp-rs waits up to 10 seconds for requests still being sent, so that they are recorded
+- **Audit log and rate limit**: each request is recorded in the audit log (plugin, site, method, the status, and who called the tool). Of the path, only the namespace and the first part of the route (such as `/wp-json/wc/v3/products`) and the parts that are only digits (such as IDs) are recorded; other parts become `*`, so a value passed in the path is not kept. When the site answered but its body could not be read (for example, larger than 8 MB), the status is recorded too, and limited by the site's `rate_limit` (counted for each plugin, apart from the WordPress tools of mcp-rs)
 - **What the plugin can do with the site is not limited further**: it can do anything the WordPress user can do through the REST API, including changing and deleting content. Name a site only for a plugin you trust, and use a WordPress user with only the roles the plugin needs. With an API key or token limited to `@read_only` in HTTP mode, a plugin's tools are left out unless you set `trust_annotations = true`; a tool marked read-only can still send `POST` requests, so check the plugin before setting it
 - Changes to `[handlers.wordpress]` take effect when mcp-rs restarts, also for plugins
 

@@ -135,6 +135,25 @@ pub struct PluginWordPress {
     sites: BTreeMap<String, Site>,
     client: reqwest::Client,
     audit_logger: Arc<AuditLogger>,
+    /// 送っている途中の要求の数（止めるときに、監査ログに残すまで待つ。
+    /// PR #856のレビュー）
+    in_flight: tokio::sync::watch::Sender<usize>,
+}
+
+/// 送っている途中の要求を数える。終わる（落とす）と減らす
+struct InFlight<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl<'a> InFlight<'a> {
+    fn new(counter: &'a tokio::sync::watch::Sender<usize>) -> Self {
+        counter.send_modify(|n| *n += 1);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 impl PluginWordPress {
@@ -179,6 +198,7 @@ impl PluginWordPress {
             sites: map,
             client,
             audit_logger,
+            in_flight: tokio::sync::watch::channel(0).0,
         })))
     }
 
@@ -192,9 +212,25 @@ impl PluginWordPress {
         json!({ "sites": self.site_names() })
     }
 
+    /// 送っている途中の要求が無くなるまで、`timeout`まで待つ
+    pub async fn wait_until_idle(&self, timeout: Duration) {
+        let mut in_flight = self.in_flight.subscribe();
+        if tokio::time::timeout(timeout, in_flight.wait_for(|n| *n == 0))
+            .await
+            .is_err()
+        {
+            warn!(
+                "Plugin '{}': a request to WordPress did not finish within {} seconds while stopping; it may be missing from the audit log",
+                self.plugin,
+                timeout.as_secs()
+            );
+        }
+    }
+
     /// プラグインの要求（`params`）を、サイトへ送る。返すのは、JSON-RPCの
     /// `result`か`error`
     pub async fn relay(&self, params: &Value) -> Result<Value, Value> {
+        let _in_flight = InFlight::new(&self.in_flight);
         let started = std::time::Instant::now();
         let request = match Request::parse(params, &self.sites) {
             Ok(request) => request,
@@ -205,7 +241,7 @@ impl PluginWordPress {
             "wordpress:{} {} {}",
             request.site,
             request.method,
-            request.url.path()
+            audit_path(request.url.path(), site.base.path())
         );
         let result = match site
             .rate_limiter
@@ -251,13 +287,17 @@ impl PluginWordPress {
             }
         }
         let bytes = read_body(response).await.map_err(|e| {
-            error(
+            // 受け取った状態は、監査ログに残す（PR #856のレビュー。作った後に
+            // 本文を読めなくても、作ったことが分かるように）
+            let mut error = error(
                 INTERNAL_ERROR,
                 format!(
                     "could not read the response of the WordPress site '{}': {e}",
                     request.site
                 ),
-            )
+            );
+            error["data"] = json!({ "status": status });
+            error
         })?;
         let body = serde_json::from_slice::<Value>(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
@@ -276,7 +316,11 @@ impl PluginWordPress {
                 .and_then(Value::as_u64)
                 .map(|status| status.to_string())
                 .unwrap_or_default(),
-            Err(_) => "FAILURE".to_string(),
+            // 状態を受け取った後の失敗（本文が大きすぎる等）は、状態も残す
+            Err(e) => match e.pointer("/data/status").and_then(Value::as_u64) {
+                Some(status) => format!("FAILURE (status {status})"),
+                None => "FAILURE".to_string(),
+            },
         };
         let success = result.as_ref().is_ok_and(|value| {
             value
@@ -305,6 +349,33 @@ impl PluginWordPress {
             warn!("Failed to write audit log entry for {target}: {e}");
         }
     }
+}
+
+/// 監査ログに残すパス（PR #856のレビュー）。サイトのフォルダを除いた
+/// `/wp-json/`からの、名前空間とルートの最初の区切り（`wc/v3/products`）
+/// までと、その後の数字だけの区切り（投稿等のID）を残し、ほかの区切りは
+/// `*`にする。パスで使い捨ての値を受け取るREST APIの値を残さないように
+fn audit_path(path: &str, base_path: &str) -> String {
+    const KEPT_SEGMENTS: usize = 3;
+    let path = path
+        .strip_prefix(base_path.trim_end_matches('/'))
+        .unwrap_or(path);
+    let rest = path.strip_prefix(REST_PREFIX).unwrap_or("");
+    let segments: Vec<&str> = rest
+        .split('/')
+        .enumerate()
+        .map(|(i, segment)| {
+            if i < KEPT_SEGMENTS
+                || segment.is_empty()
+                || segment.bytes().all(|b| b.is_ascii_digit())
+            {
+                segment
+            } else {
+                "*"
+            }
+        })
+        .collect();
+    format!("{REST_PREFIX}{}", segments.join("/"))
 }
 
 /// JSON-RPCのエラー
@@ -672,6 +743,25 @@ mod tests {
             let e = parse(params).unwrap_err();
             assert!(e.contains(expected), "{e}");
         }
+    }
+
+    /// 監査ログには、名前空間とルートの最初の区切りと、数字の区切りだけを
+    /// 残す（PR #856のレビュー）
+    #[test]
+    fn test_audit_path_hides_free_segments() {
+        assert_eq!(audit_path("/wp-json/", "/"), "/wp-json/");
+        assert_eq!(
+            audit_path("/wp-json/wc/v3/products/123", "/"),
+            "/wp-json/wc/v3/products/123"
+        );
+        assert_eq!(
+            audit_path("/shop/wp-json/x/v1/reset/s3cret-token/", "/shop"),
+            "/wp-json/x/v1/reset/*/"
+        );
+        assert_eq!(
+            audit_path("/wp-json/wp/v2/posts/5/revisions/7", "/"),
+            "/wp-json/wp/v2/posts/5/*/7"
+        );
     }
 
     #[tokio::test]
