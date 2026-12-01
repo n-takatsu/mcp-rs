@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     サイトが答えた後に本文を読めなかったときも、状態を残す
   - 1回ずつ監査ログに残し（プラグイン・サイト・メソッド・パス・応答の状態・
     ツールの呼び出し元）、サイトの`rate_limit`で数える（プラグインごと）
+  - プラグインが「読み取りだけ」（`readOnlyHint`）の印を付けたツールの呼び出しでは、
+    `GET`だけを送る（`trust_annotations`で印を信頼しても、書き込みには使わせない）
   - `wordpress_sites`は、`keyring`の項目を結び付ける設定に含めない（変えても
     `plugin keyring set`をし直さずに済む）
   - 書いたサイトが本体で使われていなければ、プラグインは起動しない。

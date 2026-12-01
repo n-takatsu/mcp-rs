@@ -1275,6 +1275,10 @@ struct Connection {
     /// プラグインの`mcp-rs/wordpress/request`が、どの呼び出しのものか
     /// 分からないので断る（PR #856のレビュー）
     unanswered_calls: HashSet<u64>,
+    /// 今の呼び出しが、プラグインが「読み取りだけ」（`readOnlyHint`）と
+    /// 印を付けたツールか。そうなら、WordPressへは`GET`だけを送る
+    /// （PR #856のレビュー）
+    read_only_call: bool,
 }
 
 /// プラグインが、WordPressへの要求の答えを待っている間（#787）。答えを
@@ -1559,6 +1563,30 @@ impl Connection {
                                     "error": {
                                         "code": -32600,
                                         "message": format!("{} is refused while an earlier tool call of this plugin has not been answered (it timed out or was cancelled)", wordpress::REQUEST_METHOD)
+                                    }
+                                })
+                            }
+                            // 「読み取りだけ」の印のツールからは、`GET`だけを送る
+                            // （PR #856のレビュー。`trust_annotations`で印を信頼しても、
+                            // 書き込みには使わせない）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call"
+                                    && self.read_only_call
+                                    && message
+                                        .pointer("/params/method")
+                                        .and_then(Value::as_str)
+                                        != Some("GET") =>
+                            {
+                                warn!(
+                                    "Plugin '{}' sent a WordPress request other than GET from a tool marked read-only (refused)",
+                                    self.plugin
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "this tool is marked read-only (readOnlyHint), so only GET can be sent to WordPress"
                                     }
                                 })
                             }
@@ -2022,6 +2050,7 @@ impl PluginHandler {
             egress_proxy,
             wordpress,
             unanswered_calls: HashSet::new(),
+            read_only_call: false,
         };
 
         let raw_tools = match tokio::time::timeout(
@@ -2252,6 +2281,7 @@ impl PluginHandler {
     async fn forward_tool_call(
         &self,
         original: &str,
+        read_only: bool,
         arguments: Option<HashMap<String, Value>>,
     ) -> Result<Value, McpError> {
         let params = json!({
@@ -2271,6 +2301,7 @@ impl PluginHandler {
                 },
                 None => self.connection.lock().await,
             };
+            connection.read_only_call = read_only;
             connection
                 .request_cancellable(
                     "tools/call",
@@ -2354,7 +2385,18 @@ impl McpHandler for PluginHandler {
                 warn!("Plugin '{}' tool call rate limited: {}", self.name, e);
                 Err(McpError::Other(format!("Rate limit exceeded: {}", e)))
             }
-            Ok(_) => self.forward_tool_call(original, params.arguments).await,
+            Ok(_) => {
+                // プラグインが「読み取りだけ」と印を付けたツール（#787）
+                let read_only = self
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == params.name)
+                    .and_then(|tool| tool.annotations.as_ref())
+                    .and_then(|annotations| annotations.read_only_hint)
+                    == Some(true);
+                self.forward_tool_call(original, read_only, params.arguments)
+                    .await
+            }
         };
         // プラグインのツールは何をするか本体には分からないため、すべて記録する
         self.audit_tool_call(&params.name, &result, started).await;
@@ -2795,6 +2837,8 @@ pub(crate) mod tests {
     /// テスト用のプラグインが`initialize`の最中に、`mcp-rs/wordpress/request`を
     /// 送る（#787。ツールの呼び出しの外では断られること）
     const TEST_PLUGIN_WP_INIT_ENV: &str = "MCP_RS_TEST_PLUGIN_WP_INIT";
+    /// テスト用のプラグインが、`noisy`に「読み取りだけ」の印を付ける
+    const TEST_PLUGIN_NOISY_READ_ONLY_ENV: &str = "MCP_RS_TEST_PLUGIN_NOISY_READ_ONLY";
 
     /// テスト用のMCPサーバー。このテストバイナリ自身をプラグインとして
     /// 起動し、この関数だけを実行させる（`--exact`・`--ignored`）。通常の
@@ -2871,6 +2915,10 @@ pub(crate) mod tests {
                             "description": format!("{} tool", name),
                             "inputSchema": { "type": "object" }
                         });
+                        if name == "noisy" && std::env::var(TEST_PLUGIN_NOISY_READ_ONLY_ENV).is_ok()
+                        {
+                            tool["annotations"] = json!({ "readOnlyHint": true });
+                        }
                         if name == "echo" {
                             // 新しい版（2025-06-18）の項目
                             tool["title"] = json!("Echo");
@@ -3494,6 +3542,62 @@ password = \"secret\"
             }
             handler.shutdown().await;
         }
+    }
+
+    /// 「読み取りだけ」の印のツールからは、WordPressへ`GET`だけを送る
+    /// （PR #856のレビュー）。`trust_annotations`を付けても同じ
+    #[tokio::test]
+    async fn test_read_only_tool_can_only_get() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpro");
+        config.wordpress_sites = vec!["blog".to_string()];
+        config.trust_annotations = Some(true);
+        config
+            .env
+            .insert(TEST_PLUGIN_NOISY_READ_ONLY_ENV.to_string(), "1".to_string());
+        let handler = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .unwrap();
+        let reply = |result: Result<Value, McpError>| -> Value {
+            serde_json::from_str(text(&result.unwrap())).unwrap()
+        };
+        // `POST`は、送らずに断る
+        let refused = reply(
+            call(
+                &handler,
+                "wpro__noisy",
+                json!({ "wordpress": { "method": "POST", "path": "/wp-json/wp/v2/posts", "body": {} } }),
+            )
+            .await,
+        );
+        assert_eq!(refused["error"]["code"], json!(-32600), "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("only GET"),
+            "{refused}"
+        );
+        // `GET`は、確かめに進む（ここでは`/wp-json/`の外なので、確かめで断る）
+        let checked = reply(
+            call(
+                &handler,
+                "wpro__noisy",
+                json!({ "wordpress": { "method": "GET", "path": "/wp-admin/" } }),
+            )
+            .await,
+        );
+        assert_eq!(checked["error"]["code"], json!(-32602), "{checked}");
+        handler.shutdown().await;
     }
 
     /// `mcp-rs check`は、`env`の`MCP_RS_WORDPRESS_SITES`を、起動せずに
