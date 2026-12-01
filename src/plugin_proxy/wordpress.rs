@@ -49,6 +49,9 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// プラグインに返す、WordPressの応答のヘッダー
 const RESPONSE_HEADERS: &[&str] = &["content-type", "link", "x-wp-total", "x-wp-totalpages"];
 
+/// `query`に書けない名前（#859）
+const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp"];
+
 /// JSON-RPCのエラーの番号
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
@@ -428,9 +431,12 @@ impl Request {
             .as_object()
             .ok_or("params must be an object with site, method and path")?;
         for key in params.keys() {
-            if !matches!(key.as_str(), "site" | "method" | "path" | "query" | "body") {
+            if !matches!(
+                key.as_str(),
+                "requestId" | "site" | "method" | "path" | "query" | "body"
+            ) {
                 return Err(format!(
-                    "unknown parameter '{key}' (use site, method, path, query and body)"
+                    "unknown parameter '{key}' (use requestId, site, method, path, query and body)"
                 ));
             }
         }
@@ -483,6 +489,17 @@ impl Request {
                 for (key, value) in query {
                     if key.is_empty() {
                         return Err("query: a name is empty".to_string());
+                    }
+                    // WordPressが、要求の扱いを変える名前（#859）。`_method`は
+                    // メソッドを上書きする（`GET`で書き込める）。`_envelope`・
+                    // `_jsonp`は、答えの形を変える
+                    if RESERVED_QUERY_NAMES
+                        .iter()
+                        .any(|reserved| key.eq_ignore_ascii_case(reserved))
+                    {
+                        return Err(format!(
+                            "query: '{key}' cannot be sent, because WordPress uses it to change how the request is handled"
+                        ));
                     }
                     match value {
                         Value::Array(items) => {
@@ -738,6 +755,19 @@ mod tests {
             (
                 json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "a": {} } }),
                 "query: the value of 'a'",
+            ),
+            // WordPressがメソッドを上書きする`_method`等（#859）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_method": "DELETE" } }),
+                "query: '_method' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_METHOD": "DELETE" } }),
+                "query: '_METHOD' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_jsonp": "f" } }),
+                "query: '_jsonp' cannot be sent",
             ),
         ] {
             let e = parse(params).unwrap_err();

@@ -1270,11 +1270,6 @@ struct Connection {
     egress_proxy: Option<Child>,
     /// `wordpress_sites`のサイトへ、プラグインの要求を送る（#787）
     wordpress: Option<Arc<wordpress::PluginWordPress>>,
-    /// 送った`tools/call`のうち、まだ応答を受け取っていないものの`id`。
-    /// 期限切れ・取り消しで待つのをやめた呼び出しが残る。残っている間は、
-    /// プラグインの`mcp-rs/wordpress/request`が、どの呼び出しのものか
-    /// 分からないので断る（PR #856のレビュー）
-    unanswered_calls: HashSet<u64>,
     /// 今の呼び出しが、プラグインが「読み取りだけ」（`readOnlyHint`）と
     /// 印を付けたツールか。そうなら、WordPressへは`GET`だけを送る
     /// （PR #856のレビュー）
@@ -1462,9 +1457,6 @@ impl Connection {
             "params": params
         }))
         .await?;
-        if method == "tools/call" {
-            self.unanswered_calls.insert(id);
-        }
 
         // 取り消された後に読んだ行の数。プラグインが関係の無い行（通知等）を
         // 続けて書いても、取り消しを遅らせないよう、1行までにする（PR #826の
@@ -1513,13 +1505,8 @@ impl Connection {
                             "Plugin '{}' sent an oversized response for another request (ignored)",
                             self.plugin
                         );
-                        // 応答か要求かは、途中までしか読んでいないので分からない。
-                        // 答えられていない呼び出しから外さない（WordPressへの要求を
-                        // 断る側に倒す。PR #856のレビュー）
                         continue;
                     }
-                    // この呼び出しへの応答とは限らない（要求かもしれない）ので、
-                    // 答えられていない呼び出しに残す（PR #856のレビュー）
                     return Err(McpError::ExternalApi(format!(
                         "plugin '{}' sent a message larger than max_response_bytes ({} bytes)",
                         self.plugin, max_bytes
@@ -1544,16 +1531,19 @@ impl Connection {
             if let Some(request_method) = message.get("method").and_then(Value::as_str) {
                 match message.get("id") {
                     Some(request_id) => {
-                        // 待っているのが、この呼び出しへの応答だけか。前の呼び出しの
-                        // 応答も待っていれば、要求がどちらのものか分からない
-                        let only_this_call = self.unanswered_calls.iter().all(|other| *other == id);
+                        // 要求が、今待っている`tools/call`のものか（#859）。プラグインは、
+                        // 受け取った`tools/call`の`id`を`requestId`に書く。答えた後・
+                        // 取り消された呼び出しの要求を、次の呼び出しのものとして
+                        // 中継・監査しない
+                        let for_this_call =
+                            message.pointer("/params/requestId") == Some(&json!(id));
                         let reply = match (&self.wordpress, request_method) {
                             // ツールの呼び出しの最中だけ、WordPressへ送る（#787）
                             (Some(_), wordpress::REQUEST_METHOD)
-                                if method == "tools/call" && !only_this_call =>
+                                if method == "tools/call" && !for_this_call =>
                             {
                                 warn!(
-                                    "Plugin '{}' sent {} while an earlier tool call has not been answered (refused)",
+                                    "Plugin '{}' sent {} whose requestId is not the tool call being handled (refused)",
                                     self.plugin,
                                     wordpress::REQUEST_METHOD
                                 );
@@ -1562,7 +1552,7 @@ impl Connection {
                                     "id": request_id,
                                     "error": {
                                         "code": -32600,
-                                        "message": format!("{} is refused while an earlier tool call of this plugin has not been answered (it timed out or was cancelled)", wordpress::REQUEST_METHOD)
+                                        "message": format!("{}: requestId must be the id of the tools/call request being handled ({id})", wordpress::REQUEST_METHOD)
                                     }
                                 })
                             }
@@ -1702,13 +1692,8 @@ impl Connection {
                     "Plugin '{}' sent a response for another request (ignored)",
                     self.plugin
                 );
-                // 待つのをやめた呼び出しへの、遅れた応答
-                if let Some(other) = message.get("id").and_then(Value::as_u64) {
-                    self.unanswered_calls.remove(&other);
-                }
                 continue;
             }
-            self.unanswered_calls.remove(&id);
             if let Some(error) = message.get("error") {
                 let detail = error
                     .get("message")
@@ -2049,7 +2034,6 @@ impl PluginHandler {
             started: false,
             egress_proxy,
             wordpress,
-            unanswered_calls: HashSet::new(),
             read_only_call: false,
         };
 
@@ -3014,52 +2998,18 @@ pub(crate) mod tests {
                             }));
                             continue;
                         }
-                        "noisy" if args.get("oversized").is_some() => {
-                            // 上限を超える行（要求）を書く。`id`は、前の呼び出し・この
-                            // 呼び出しのもの、または読めない（PR #856のレビュー）
-                            let pad = "x".repeat(4096);
-                            let which = args["oversized"].as_str().unwrap_or("");
-                            let line = match which {
-                                "prev" => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id.as_u64().unwrap() - 1,
-                                    "method": "x",
-                                    "params": pad
-                                }),
-                                "current" => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "method": "x",
-                                    "params": pad
-                                }),
-                                _ => json!({ "params": pad, "jsonrpc": "2.0", "method": "x" }),
-                            };
-                            {
-                                let mut raw = std::io::stdout();
-                                raw.write_all(format!("{line}\n").as_bytes()).unwrap();
-                                raw.flush().unwrap();
-                            }
-                            if which != "prev" {
-                                // この呼び出しには答えない
-                                continue;
-                            }
-                            send(json!({
-                                "jsonrpc": "2.0",
-                                "id": "wp-1",
-                                "method": "mcp-rs/wordpress/request",
-                                "params": args["wordpress"]
-                            }));
-                            let reply: Value =
-                                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-                            text_result(reply.to_string())
-                        }
                         "noisy" if args.get("wordpress").is_some() => {
-                            // `mcp-rs/wordpress/request`を送り、答えをそのまま返す（#787）
+                            // `mcp-rs/wordpress/request`を送り、答えをそのまま返す（#787）。
+                            // `requestId`は、受け取った`tools/call`の`id`（#859）。
+                            // `request_id_offset`で、ほかの呼び出しの`id`にする
+                            let mut params = args["wordpress"].clone();
+                            let offset = args["request_id_offset"].as_i64().unwrap_or(0);
+                            params["requestId"] = json!(id.as_i64().unwrap() + offset);
                             send(json!({
                                 "jsonrpc": "2.0",
                                 "id": "wp-1",
                                 "method": "mcp-rs/wordpress/request",
-                                "params": args["wordpress"]
+                                "params": params
                             }));
                             let reply: Value =
                                 serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
@@ -3440,11 +3390,12 @@ pub(crate) mod tests {
         handler.shutdown().await;
     }
 
-    /// 前の呼び出しが答えられていない（期限切れ）間は、プラグインの
-    /// WordPressへの要求が、どの呼び出しのものか分からないので断る
-    /// （PR #856のレビュー）
+    /// プラグインの要求は、`requestId`が今のツール呼び出しのときだけ中継する
+    /// （#859）。答えずに期限切れになった呼び出し（取り消しで応答を返さない
+    /// プラグインと同じ）の後も、次の呼び出しの要求は中継し、前の呼び出しの
+    /// `requestId`の要求は断る
     #[tokio::test]
-    async fn test_wordpress_request_is_refused_after_an_unanswered_call() {
+    async fn test_wordpress_request_is_bound_to_its_call() {
         let mut site: crate::config::WordPressConfig = toml::from_str(
             "url = \"https://example.com\"
 username = \"user\"
@@ -3454,7 +3405,7 @@ password = \"secret\"
         .unwrap();
         site.enabled = Some(true);
         let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
-        let mut config = test_plugin_config("wpstale");
+        let mut config = test_plugin_config("wpbound");
         config.wordpress_sites = vec!["blog".to_string()];
         config.call_timeout_seconds = Some(1);
         let handler = PluginHandler::start_with_sites(
@@ -3464,84 +3415,37 @@ password = \"secret\"
         )
         .await
         .unwrap();
-        let error = call(&handler, "wpstale__noisy", json!({ "noanswer": true }))
+        let error = call(&handler, "wpbound__noisy", json!({ "noanswer": true }))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("did not respond"), "{error}");
-        let result = call(
-            &handler,
-            "wpstale__noisy",
-            json!({ "wordpress": { "method": "GET", "path": "/wp-admin/" } }),
-        )
-        .await
-        .unwrap();
-        let reply: Value = serde_json::from_str(text(&result)).unwrap();
-        assert_eq!(reply["error"]["code"], json!(-32600), "{reply}");
-        let message = reply["error"]["message"].as_str().unwrap();
-        assert!(message.contains("earlier tool call"), "{message}");
-        handler.shutdown().await;
-    }
-
-    /// 上限を超える行は、応答か要求か分からないので、その`id`で、答えられて
-    /// いない呼び出しから外さない（PR #856のレビュー）。前の呼び出しの`id`・
-    /// この呼び出しの`id`・読めない`id`のどれでも、後のWordPressへの要求は断る
-    #[tokio::test]
-    async fn test_oversized_line_does_not_clear_unanswered_calls() {
-        let mut site: crate::config::WordPressConfig = toml::from_str(
-            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
-        )
-        .unwrap();
-        site.enabled = Some(true);
-        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
-        let refused = |result: Result<Value, McpError>| {
-            let result = result.unwrap();
-            let reply: Value = serde_json::from_str(text(&result)).unwrap();
-            assert_eq!(reply["error"]["code"], json!(-32600), "{reply}");
-            let message = reply["error"]["message"].as_str().unwrap().to_string();
-            assert!(message.contains("earlier tool call"), "{message}");
+        let reply = |result: Result<Value, McpError>| -> Value {
+            serde_json::from_str(text(&result.unwrap())).unwrap()
         };
         let wordpress = json!({ "method": "GET", "path": "/wp-admin/" });
-        for which in ["prev", "current", "none"] {
-            let mut config = test_plugin_config("wpbig");
-            config.wordpress_sites = vec!["blog".to_string()];
-            config.call_timeout_seconds = Some(1);
-            config.max_response_bytes = Some(1000);
-            let handler = PluginHandler::start_with_sites(
-                &config,
-                Arc::new(AuditLogger::with_defaults()),
-                &sites,
+        // 今の呼び出しの`requestId`: 確かめに進む（`/wp-json/`の外なので断る）
+        let checked = reply(
+            call(
+                &handler,
+                "wpbound__noisy",
+                json!({ "wordpress": wordpress }),
             )
-            .await
-            .unwrap();
-            if which == "prev" {
-                // 前の呼び出しは答えないまま期限切れ。次の呼び出しの最中に、
-                // その`id`の上限を超える行が届く
-                let error = call(&handler, "wpbig__noisy", json!({ "noanswer": true }))
-                    .await
-                    .unwrap_err();
-                assert!(error.to_string().contains("did not respond"), "{error}");
-                refused(
-                    call(
-                        &handler,
-                        "wpbig__noisy",
-                        json!({ "oversized": which, "wordpress": wordpress }),
-                    )
-                    .await,
-                );
-            } else {
-                // この呼び出しの`id`、または読めない`id`の上限を超える行で、
-                // 呼び出しは失敗する。次の呼び出しの要求は断る
-                let error = call(&handler, "wpbig__noisy", json!({ "oversized": which }))
-                    .await
-                    .unwrap_err();
-                assert!(
-                    error.to_string().contains("larger than max_response_bytes"),
-                    "{which}: {error}"
-                );
-                refused(call(&handler, "wpbig__noisy", json!({ "wordpress": wordpress })).await);
-            }
-            handler.shutdown().await;
-        }
+            .await,
+        );
+        assert_eq!(checked["error"]["code"], json!(-32602), "{checked}");
+        // 前の呼び出しの`requestId`: 中継しない
+        let refused = reply(
+            call(
+                &handler,
+                "wpbound__noisy",
+                json!({ "wordpress": wordpress, "request_id_offset": -1 }),
+            )
+            .await,
+        );
+        assert_eq!(refused["error"]["code"], json!(-32600), "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("requestId must be"), "{message}");
+        handler.shutdown().await;
     }
 
     /// 「読み取りだけ」の印のツールからは、WordPressへ`GET`だけを送る
