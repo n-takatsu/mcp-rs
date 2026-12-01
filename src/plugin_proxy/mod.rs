@@ -2968,6 +2968,11 @@ pub(crate) mod tests {
             redact_secrets("got secretline1 here", &secrets),
             "got *** here"
         );
+        // 改行のある値でも、6文字未満の行は伏せない（値全体は伏せる。PR #864の
+        // レビュー）
+        let secrets = secrets_to_redact(&[("KEY".to_string(), "abc\ndef".to_string())]);
+        assert_eq!(*secrets, vec!["abc\ndef".to_string()]);
+        assert_eq!(redact_secrets("abc def", &secrets), "abc def");
     }
 
     /// 出入り口を切り離せないエンジン（Docker 27以前・Podman等）では、
