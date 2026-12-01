@@ -176,18 +176,11 @@ pub fn check_wordpress_sites(
     }
     wordpress::check(config, sites)?;
     // 起動のときと同じく、mcp-rsが使う環境変数の名前を確かめる（PR #856の
-    // レビュー）。`keyring`の項目の名前も
-    let names: Vec<String> = if config.keyring.is_some() {
-        plugin_env(config)?
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect()
-    } else {
-        config.env.keys().cloned().collect()
-    };
-    if names
+    // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含め、
+    // `${VAR}`を展開できずに渡さない変数は除いて確かめる
+    if plugin_env(config)?
         .iter()
-        .any(|key| same_env_name(key, wordpress::SITES_ENV_VAR))
+        .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
     {
         return Err(reserved_sites_env_error());
     }
@@ -3407,6 +3400,12 @@ password = \"secret\"
             .insert("MCP_RS_WORDPRESS_SITES".to_string(), "x".to_string());
         let e = check_wordpress_sites(&config, &sites).unwrap_err();
         assert!(e.contains("is set by mcp-rs"), "{e}");
+        // 展開できずに渡さない値は、起動と同じく衝突にしない（PR #856のレビュー）
+        config.env.insert(
+            "MCP_RS_WORDPRESS_SITES".to_string(),
+            "${MCP_RS_TEST_SURELY_UNSET_VAR}".to_string(),
+        );
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
     }
 
     /// `wordpress_sites`の無いプラグインは、今までどおり、要求を断る（#787）
