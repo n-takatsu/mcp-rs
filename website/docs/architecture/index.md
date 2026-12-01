@@ -57,7 +57,7 @@ Every tool call, from every handler and in both modes, is written to the audit l
 | `src/logging.rs` | Log files and their location |
 | `src/mcp/` | MCP server, protocol versions, `mcp_rs_status`, tool limits |
 | `src/transport/` | STDIO, HTTP, WebSocket, OAuth |
-| `src/handlers/wordpress.rs` | WordPress tools |
+| `src/handlers/wordpress/` | WordPress tools: `mod.rs` (the handler), `dispatch.rs` and `tool_definitions.rs` (routing and the tool list), `client.rs` (REST API), and one file per feature (`posts.rs`, `media.rs`, `comments.rs` and others) |
 | `src/handlers/database/` | Database tools (PostgreSQL) |
 | `src/plugin_proxy/` | Plugins: starting them and forwarding calls |
 | `src/security/` | Encrypted credentials, authentication, rate limiting, anti-replay, intrusion detection, audit log |

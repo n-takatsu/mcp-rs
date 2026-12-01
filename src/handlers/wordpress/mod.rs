@@ -1,0 +1,1317 @@
+//! WordPressのハンドラー（`WordPressHandler`）。このファイルには、ハンドラーの
+//! 型・作り方・監査ログと、`McpHandler`の実装を置く。ほかは役割ごとのファイルに
+//! 分けている（#858）:
+//! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧
+//! - `client`: REST APIとのやりとり。`types`: REST APIの型とツールの引数の型
+//! - `posts`・`terms`・`comments`・`media`・`revisions`・`settings`・`embeds`・
+//!   `health`: 機能ごとのツールの処理
+//! - `listing`・`format`・`slug`・`upload`・`resources`: ツールが共有する道具
+
+use async_trait::async_trait;
+use regex::Regex;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+use crate::config::WordPressConfig;
+use crate::mcp::{
+    InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolAnnotations,
+    ToolCallParams,
+};
+use crate::security::{
+    AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter, SecureCredentials,
+};
+
+mod client;
+mod comments;
+mod dispatch;
+mod embeds;
+mod format;
+mod health;
+mod listing;
+mod media;
+mod posts;
+mod resources;
+mod revisions;
+mod settings;
+mod slug;
+mod terms;
+#[cfg(test)]
+mod test_support;
+mod tool_definitions;
+mod types;
+mod upload;
+
+use self::client::*;
+use self::comments::*;
+use self::format::*;
+use self::health::*;
+use self::listing::*;
+pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
+use self::posts::*;
+use self::resources::*;
+use self::revisions::*;
+use self::slug::*;
+use self::terms::*;
+#[cfg(test)]
+use self::test_support::*;
+use self::tool_definitions::*;
+pub use self::types::*;
+use self::upload::*;
+
+/// `call_tool`の全ツール呼び出し共通のレート制限キー。
+/// `WordPressHandler`は1インスタンスにつき1つのWordPressサイトに
+/// 対応するため、クライアント単位ではなくハンドラ（サイト接続）単位で
+/// 制限する。
+const RATE_LIMIT_CLIENT_ID: &str = "wordpress-tool-calls";
+
+/// ツールの性質のヒント（annotations、#417）を、ツール名の命名規則
+/// （`is_mutating_tool`と同じ）から決める。クライアントは、これを見て実行前に
+/// 確認するか等を決める。
+/// - 変更しないツール（`get_*`等）: 読み取り専用
+/// - `create_*`・`upload_*`: 新しく作る。既存のものは変えないが、繰り返すと
+///   その分作られる
+/// - `update_*`・`set_*`・`delete_*`・`restore_*`: 既存のものを上書き・削除する。同じ引数で
+///   繰り返しても、追加の影響は無い
+///
+/// どのツールも、設定したWordPressサイトとだけやり取りする（開かれた世界では
+/// ない）。
+fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
+    let base = ToolAnnotations {
+        open_world_hint: Some(false),
+        ..Default::default()
+    };
+    if !is_mutating_tool(name) {
+        return ToolAnnotations {
+            read_only_hint: Some(true),
+            ..base
+        };
+    }
+    let creates = name.starts_with("create_") || name.starts_with("upload_");
+    ToolAnnotations {
+        read_only_hint: Some(false),
+        destructive_hint: Some(!creates),
+        idempotent_hint: Some(!creates),
+        ..base
+    }
+}
+
+/// 変更系ツールのツール名接頭辞。本ファイルのツール命名規則
+/// （`create_*`/`update_*`/`delete_*`/`upload_*`/`set_*`/`restore_*`）に合わせており、
+/// 新規ツール追加時も個別対応なしに自動的に監査ログ対象へ含まれる。
+const MUTATING_TOOL_PREFIXES: &[&str] = &[
+    "create_", "update_", "delete_", "upload_", "set_", "restore_",
+];
+
+/// ツール名が変更系（WordPress側の状態を変更する）かどうかを判定する。
+fn is_mutating_tool(name: &str) -> bool {
+    MUTATING_TOOL_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// ツールが操作の対象のIDに使う引数のキー（監査ログ用。#755）。対象の
+/// IDを持たないツール（作成・一覧等）は`None`。`get_comments`の`post_id`は
+/// 絞り込み、`create_comment`の`post_id`は作るコメントの関連先で、操作の
+/// 対象ではないので記録しない（PR #757のレビュー）
+fn target_id_key(tool_name: &str) -> Option<&'static str> {
+    Some(match tool_name {
+        "get_post"
+        | "update_post"
+        | "delete_post"
+        | "update_post_categories_tags"
+        | "set_featured_image"
+        | "get_revisions"
+        | "get_revision"
+        | "restore_revision" => "post_id",
+        "get_media_item" | "update_media" | "delete_media" => "media_id",
+        "update_category" | "delete_category" => "category_id",
+        "update_tag" | "delete_tag" => "tag_id",
+        "update_comment" | "delete_comment" => "comment_id",
+        "set_front_page" => "page_id",
+        "set_front_page_to_posts" => "posts_page_id",
+        _ => return None,
+    })
+}
+
+/// 引数から対象リソースのIDを取り出す（監査ログの補助情報用）。ツールが
+/// 実際に使うキー（`target_id_key`）だけを見る。決まった順のキー（`id`が
+/// 先）で探すと、知らない引数`id`を渡されたとき、操作したものと違うIDを
+/// 記録してしまうため（#755）。無ければ`None`（例: 新規作成系ツールは
+/// 呼び出し時点では対象IDを持たない）。
+fn extract_target_id(
+    tool_name: &str,
+    arguments: &Option<HashMap<String, serde_json::Value>>,
+) -> Option<String> {
+    let key = target_id_key(tool_name)?;
+    arguments.as_ref()?.get(key).map(|v| match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    })
+}
+
+#[derive(Clone)]
+pub struct WordPressHandler {
+    client: Client,
+    base_url: String,
+    /// セキュア認証情報（新しい暗号化対応）
+    secure_credentials: Option<SecureCredentials>,
+    /// 後方互換性のための平文認証情報
+    username: Option<String>,
+    password: Option<String>,
+    rate_limiter: Arc<RateLimiter>,
+    audit_logger: Arc<AuditLogger>,
+    /// `upload_media`の`file_path`で読み込みを許可するフォルダ（起動時に
+    /// 正規化済み）。空なら`file_path`は使えない。
+    upload_allowed_dirs: Arc<Vec<PathBuf>>,
+    /// `file_path`を断るエラーに、許可フォルダの一覧を出すか（#819）。stdioの
+    /// ときだけ出す。HTTP・WebSocketでは、サーバーのフォルダ構成を、つないで
+    /// きた相手に見せることになるので出さない（既定は出さない）
+    show_upload_dirs: bool,
+    /// `post`・`page`のほかに使ってよいカスタム投稿タイプ（#642）
+    allowed_post_types: Arc<Vec<String>>,
+    /// カスタム投稿タイプのREST APIの場所（`rest_base`）。サイトに1回だけ聞く
+    type_endpoints: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+}
+
+// Debugトレイトでパスワードを露出しないようにカスタム実装
+// （SecureCredentialsのDebug実装と同じ方針）
+impl std::fmt::Debug for WordPressHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WordPressHandler")
+            .field("client", &self.client)
+            .field("base_url", &self.base_url)
+            .field("secure_credentials", &self.secure_credentials)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("rate_limiter", &self.rate_limiter)
+            .field("audit_logger", &self.audit_logger)
+            .field("upload_allowed_dirs", &self.upload_allowed_dirs)
+            .field("show_upload_dirs", &self.show_upload_dirs)
+            .finish()
+    }
+}
+
+/// 引数`key`の、正の整数のIDを読む（#639）
+fn positive_id_arg(
+    args: &HashMap<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u64>, McpError> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| McpError::InvalidParams(format!("{key} must be a positive integer"))),
+    }
+}
+
+impl WordPressHandler {
+    pub fn new(config: WordPressConfig) -> Self {
+        // 後方互換性のために一時的に残す - try_new()の使用を推奨
+        Self::try_new(config).unwrap_or_else(|e| {
+            panic!("WordPressHandler initialization failed: {}", e);
+        })
+    }
+
+    /// 安全なコンストラクタ - エラーハンドリング付き
+    /// ツール呼び出しを記録する監査ログを差し替える。本体は、プラグイン等と
+    /// 同じ監査ログ（設定の`[audit]`で書き込み先を決めたもの）を渡す（#416）。
+    /// 既定はメモリにだけ残す監査ログ。
+    pub fn with_audit_logger(mut self, audit_logger: Arc<AuditLogger>) -> Self {
+        self.audit_logger = audit_logger;
+        self
+    }
+
+    /// `upload_media`の`file_path`を断るエラーに、許可フォルダの一覧を出す
+    /// （#819。既定は出さない）。stdioで動くときだけ`true`にする。
+    /// HTTP・WebSocketでは、サーバーのフォルダ構成を、つないできた相手に
+    /// 見せることになる
+    pub fn with_upload_dirs_in_errors(mut self, show: bool) -> Self {
+        self.show_upload_dirs = show;
+        self
+    }
+
+    pub fn try_new(config: WordPressConfig) -> Result<Self, String> {
+        // URLにユーザー名・パスワード（`https://user:pass@…`）を書くと、状態の
+        // 表示・エラーにそのまま出るので断る（#746。`mcp-rs init`と同じ）。
+        // エラーには、URLを出さない
+        // 読めないURLも断る（読めないと、ユーザー名・パスワードがあるか確かめ
+        // られないため。PR #747のレビュー）
+        match url::Url::parse(config.url.trim()) {
+            Ok(url) if !url.username().is_empty() || url.password().is_some() => {
+                return Err(
+                    "handlers.wordpress.url must not contain a user name or password (https://user:pass@...): write the site address only, and put the credentials in username and password (or keyring)"
+                        .to_string(),
+                );
+            }
+            // REST APIのパス（`/wp-json/wp/v2/...`）はURLの後ろに付けるので、
+            // `?lang=ja`・`#...`があると、パスが問い合わせ・フラグメントの一部に
+            // なり、REST APIに届かない（#759）。`/blog`等のサブディレクトリはよい
+            Ok(url) if url.query().is_some() || url.fragment().is_some() => {
+                return Err(
+                    "handlers.wordpress.url must not contain a query (?...) or fragment (#...): write the site address only, such as https://example.com or https://example.com/blog"
+                        .to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "handlers.wordpress.url is not a valid URL ({e}): write the site address, such as https://example.com"
+                ));
+            }
+        }
+        // URL検証 - HTTPS強制
+        if !config.url.starts_with("https://") {
+            return Err(format!(
+                "Insecure URL detected: {}. Only HTTPS connections are allowed for security reasons.",
+                config.url
+            ));
+        }
+
+        // タイムアウト設定付きのHTTPクライアントを作成
+        let timeout_secs = config.timeout_seconds.unwrap_or(30);
+        let client = Client::builder()
+            .timeout(Duration::from_secs(timeout_secs)) // 設定可能なタイムアウト
+            .connect_timeout(Duration::from_secs(10)) // 接続タイムアウト: 10秒
+            .user_agent("mcp-rs/1.0") // User-Agentを設定
+            .https_only(true) // HTTPS強制
+            .min_tls_version(reqwest::tls::Version::TLS_1_2) // TLS 1.2以上を要求
+            .build()
+            .map_err(|e| format!("HTTP client build failed: {}", e))?;
+
+        // レート制限設定
+        let rate_limit_config = config.rate_limit.clone().unwrap_or_default();
+        let rate_limiter = Arc::new(RateLimiter::new(rate_limit_config));
+
+        // 監査ログ（RateLimiterと同様、サイト接続単位でハンドラが保持する）
+        let audit_logger = Arc::new(AuditLogger::with_defaults());
+
+        // セキュア認証情報の作成
+        let secure_credentials = Some(config.create_secure_credentials());
+
+        let upload_allowed_dirs =
+            canonicalize_upload_dirs(config.upload_allowed_dirs.as_deref().unwrap_or_default())?;
+        if !upload_allowed_dirs.is_empty() {
+            info!(
+                "upload_media file_path is enabled for: {:?}",
+                upload_allowed_dirs
+            );
+        }
+
+        let allowed_post_types = config.post_types.clone().unwrap_or_default();
+        for post_type in &allowed_post_types {
+            if !is_slug(post_type) || matches!(post_type.as_str(), "post" | "page") {
+                return Err(format!(
+                    "post_types: '{post_type}' is not a custom post type name (lowercase letters, digits, '_' and '-'; post and page are always allowed)"
+                ));
+            }
+        }
+
+        Ok(Self {
+            client,
+            base_url: config.url.clone(),
+            secure_credentials,
+            username: Some(config.username),
+            password: Some(config.password),
+            rate_limiter,
+            audit_logger,
+            upload_allowed_dirs: Arc::new(upload_allowed_dirs),
+            show_upload_dirs: false,
+            allowed_post_types: Arc::new(allowed_post_types),
+            type_endpoints: Default::default(),
+        })
+    }
+
+    /// ツール呼び出しの結果を監査ログに記録する。成功/失敗どちらも記録する
+    /// （インシデント調査では失敗した変更の試みも重要なため）。読み取りの
+    /// ツールも記録する（#55。誰が何を読んだかも分かるように）。呼び出し元と
+    /// 所要時間も記録する。引数（投稿の本文等）は記録しない。
+    async fn audit_tool_call(
+        &self,
+        tool_name: &str,
+        target_id: Option<&str>,
+        result: &Result<serde_json::Value, McpError>,
+        started: std::time::Instant,
+    ) {
+        // `Ok`でも、結果が`isError: true`なら失敗として記録する（#759。
+        // 例: サイトが503を返した`wordpress_health_check`）
+        let success = result
+            .as_ref()
+            .is_ok_and(|value| value.get("isError") != Some(&serde_json::Value::Bool(true)));
+        let level = if success {
+            AuditLevel::Info
+        } else {
+            AuditLevel::Error
+        };
+        let message = format!(
+            "WordPress tool call: {} - {}",
+            tool_name,
+            if success { "SUCCESS" } else { "FAILURE" }
+        );
+
+        let mut entry = AuditLogEntry::new(level, AuditCategory::DataAccess, message)
+            .with_action(self.base_url.clone(), tool_name.to_string())
+            .with_result(if success { "SUCCESS" } else { "FAILURE" }.to_string());
+
+        if let Some(target_id) = target_id {
+            entry = entry.add_metadata("target_id".to_string(), target_id.to_string());
+        }
+        if let Err(e) = result {
+            entry = entry.add_metadata("error".to_string(), e.to_string());
+        }
+        let entry = crate::mcp::audit_tool_call_context(entry, started);
+
+        if let Err(e) = self.audit_logger.log(entry).await {
+            warn!("Failed to write audit log entry for {}: {}", tool_name, e);
+        }
+    }
+}
+
+#[async_trait]
+impl McpHandler for WordPressHandler {
+    async fn initialize(&self, params: InitializeParams) -> Result<serde_json::Value, McpError> {
+        info!("WordPress MCP Handler initialized");
+        Ok(serde_json::json!({
+            "protocolVersion": crate::mcp::negotiate_protocol_version(&params.protocol_version),
+            "capabilities": {
+                "tools": {
+                    "listChanged": false
+                },
+                "resources": {
+                    "subscribe": false,
+                    "listChanged": false
+                }
+            },
+            "serverInfo": {
+                "name": "mcp-rs-wordpress",
+                "version": "0.1.0"
+            }
+        }))
+    }
+
+    async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
+        let tools = tool_definitions();
+        Ok(tools
+            .into_iter()
+            .map(|tool| {
+                let mut tool = Tool {
+                    annotations: Some(wordpress_tool_annotations(&tool.name)),
+                    ..tool
+                };
+                with_allowed_post_types(&mut tool, &self.allowed_post_types);
+                tool
+            })
+            .collect())
+    }
+
+    async fn call_tool(&self, params: ToolCallParams) -> Result<serde_json::Value, McpError> {
+        let started = std::time::Instant::now();
+        let tool_name = params.name.clone();
+        let target_id = extract_target_id(&params.name, &params.arguments);
+
+        if let Err(e) = self
+            .rate_limiter
+            .check_rate_limit(RATE_LIMIT_CLIENT_ID)
+            .await
+        {
+            warn!("WordPress tool call rate limited: {}", e);
+            let result = Err(McpError::Other(format!("Rate limit exceeded: {}", e)));
+            self.audit_tool_call(&tool_name, target_id.as_deref(), &result, started)
+                .await;
+            return result;
+        }
+
+        let result = self.dispatch_tool(params).await;
+        self.audit_tool_call(&tool_name, target_id.as_deref(), &result, started)
+            .await;
+        result
+    }
+
+    async fn status(&self) -> Option<String> {
+        Some(format!("WordPress site {}", self.base_url))
+    }
+
+    /// 各リソースは、同じデータを読めるツールと同じ扱いにする（#538）。
+    /// `wordpress://posts`は投稿の本文まで返すので、要約だけを返す
+    /// `get_posts`ではなく、本文を返す`get_post`に対応させる
+    fn prompts(&self) -> Vec<crate::mcp::PromptSpec> {
+        crate::handlers::prompts::wordpress_prompts()
+    }
+
+    async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &HashMap<String, String>,
+    ) -> Result<serde_json::Value, McpError> {
+        crate::handlers::prompts::wordpress_prompt(name, arguments)
+    }
+
+    fn resource_tool(&self, uri: &str) -> Option<String> {
+        let tool = match uri {
+            "wordpress://posts" => "get_post",
+            "wordpress://comments" => "get_comments",
+            "wordpress://categories" => "get_categories",
+            "wordpress://tags" => "get_tags",
+            // テンプレート（#644）。テンプレートの文字列と、作ったURIの両方
+            _ => match resource_template_target(uri)? {
+                (ResourceKind::Post | ResourceKind::Page, _) => "get_post",
+                (ResourceKind::Media, _) => "get_media_item",
+            },
+        };
+        Some(tool.to_string())
+    }
+
+    async fn list_resource_templates(&self) -> Result<Vec<crate::mcp::ResourceTemplate>, McpError> {
+        let template = |uri: &str, name: &str, description: &str| crate::mcp::ResourceTemplate {
+            uri_template: uri.to_string(),
+            name: name.to_string(),
+            description: Some(description.to_string()),
+            mime_type: Some("application/json".to_string()),
+        };
+        Ok(vec![
+            template(
+                "wordpress://post/{id}",
+                "WordPress Post",
+                "One post by ID, with its editable source when the credentials allow",
+            ),
+            template(
+                "wordpress://page/{id}",
+                "WordPress Page",
+                "One page by ID, with its editable source when the credentials allow",
+            ),
+            template(
+                "wordpress://media/{id}",
+                "WordPress Media Item",
+                "One media item by ID: URL, type, title, alt text and caption",
+            ),
+        ])
+    }
+
+    async fn list_resources(&self) -> Result<Vec<Resource>, McpError> {
+        Ok(vec![
+            Resource {
+                uri: "wordpress://posts".to_string(),
+                name: "WordPress Posts".to_string(),
+                description: Some("All WordPress posts".to_string()),
+                mime_type: Some("application/json".to_string()),
+            },
+            Resource {
+                uri: "wordpress://comments".to_string(),
+                name: "WordPress Comments".to_string(),
+                description: Some("All WordPress comments".to_string()),
+                mime_type: Some("application/json".to_string()),
+            },
+            Resource {
+                uri: "wordpress://categories".to_string(),
+                name: "WordPress Categories".to_string(),
+                description: Some("All WordPress categories".to_string()),
+                mime_type: Some("application/json".to_string()),
+            },
+            Resource {
+                uri: "wordpress://tags".to_string(),
+                name: "WordPress Tags".to_string(),
+                description: Some("All WordPress tags".to_string()),
+                mime_type: Some("application/json".to_string()),
+            },
+        ])
+    }
+
+    async fn read_resource(
+        &self,
+        params: ResourceReadParams,
+    ) -> Result<serde_json::Value, McpError> {
+        // ツールの呼び出しと同じレート制限を通す（#538）。`wordpress://posts`
+        // 等は全ページを取得するので、1回の読み取りでも重い
+        if let Err(e) = self
+            .rate_limiter
+            .check_rate_limit(RATE_LIMIT_CLIENT_ID)
+            .await
+        {
+            warn!("WordPress resource read rate limited: {}", e);
+            return Err(McpError::Other(format!("Rate limit exceeded: {}", e)));
+        }
+        match params.uri.as_str() {
+            "wordpress://posts" => {
+                let posts = self.get_posts(None).await?;
+                Ok(serde_json::json!({
+                    "contents": [{
+                        "uri": params.uri,
+                        "mimeType": "application/json",
+                        "text": serde_json::to_string_pretty(&posts)?
+                    }]
+                }))
+            }
+            "wordpress://comments" => {
+                let comments = self.get_comments(None, None).await?;
+                Ok(serde_json::json!({
+                    "contents": [{
+                        "uri": params.uri,
+                        "mimeType": "application/json",
+                        "text": serde_json::to_string_pretty(&comments)?
+                    }]
+                }))
+            }
+            "wordpress://categories" => {
+                let categories = self.get_categories().await?;
+                Ok(serde_json::json!({
+                    "contents": [{
+                        "uri": params.uri,
+                        "mimeType": "application/json",
+                        "text": serde_json::to_string_pretty(&categories)?
+                    }]
+                }))
+            }
+            "wordpress://tags" => {
+                let tags = self.get_tags().await?;
+                Ok(serde_json::json!({
+                    "contents": [{
+                        "uri": params.uri,
+                        "mimeType": "application/json",
+                        "text": serde_json::to_string_pretty(&tags)?
+                    }]
+                }))
+            }
+            uri => match resource_template_target(uri) {
+                Some((kind, ResourceId::Id(id))) => {
+                    let text = match kind {
+                        ResourceKind::Post | ResourceKind::Page => {
+                            let post_type = if kind == ResourceKind::Page {
+                                "page"
+                            } else {
+                                "post"
+                            };
+                            let post = self
+                                .get_post(id, post_type, true)
+                                .await
+                                .map_err(|e| not_found_as_resource(e, uri))?;
+                            serde_json::to_string_pretty(&post)?
+                        }
+                        ResourceKind::Media => {
+                            let media = self
+                                .get_media_item(id)
+                                .await
+                                .map_err(|e| not_found_as_resource(e, uri))?;
+                            serde_json::to_string_pretty(&media)?
+                        }
+                    };
+                    Ok(serde_json::json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": text
+                        }]
+                    }))
+                }
+                _ => Err(McpError::ResourceNotFound(params.uri)),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RateLimitConfig;
+
+    #[test]
+    fn test_https_enforcement() {
+        // HTTP URLは拒否される
+        let insecure_config = WordPressConfig {
+            url: "http://example.com".to_string(),
+            username: "test".to_string(),
+            password: "test".to_string(),
+            enabled: Some(true),
+            timeout_seconds: Some(30),
+            rate_limit: Some(RateLimitConfig::default()),
+            encrypted_credentials: None,
+            keyring: None,
+            upload_allowed_dirs: None,
+            post_types: None,
+            default_site: None,
+            sites: Default::default(),
+        };
+
+        let result = WordPressHandler::try_new(insecure_config);
+        assert!(result.is_err());
+        let error_msg = result.unwrap_err();
+        assert!(error_msg.contains("Insecure URL detected"));
+        assert!(error_msg.contains("Only HTTPS connections are allowed"));
+    }
+
+    /// URLのユーザー名・パスワードは断り、エラーにも出さない（#746）
+    #[test]
+    fn test_url_with_credentials_is_refused() {
+        for url in [
+            "https://alice:secret-pass@example.com",
+            "https://alice@example.com",
+            "http://alice:secret-pass@example.com",
+            // 読めないURL（PR #747のレビュー）
+            "https://alice:secret-pass@exa mple.com",
+            "https://alice:secret-pass@",
+        ] {
+            let config = WordPressConfig {
+                url: url.to_string(),
+                username: "test".to_string(),
+                password: "test".to_string(),
+                enabled: Some(true),
+                timeout_seconds: Some(30),
+                rate_limit: Some(RateLimitConfig::default()),
+                encrypted_credentials: None,
+                keyring: None,
+                upload_allowed_dirs: None,
+                post_types: None,
+                default_site: None,
+                sites: Default::default(),
+            };
+            let error = WordPressHandler::try_new(config).err().unwrap();
+            assert!(
+                error.contains("must not contain a user name or password")
+                    || error.contains("is not a valid URL"),
+                "{error}"
+            );
+            assert!(
+                !error.contains("secret-pass") && !error.contains("alice"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_https_allowed() {
+        // HTTPS URLは許可される
+        let secure_config = WordPressConfig {
+            url: "https://secure.example.com".to_string(),
+            username: "test".to_string(),
+            password: "test".to_string(),
+            enabled: Some(true),
+            timeout_seconds: Some(30),
+            rate_limit: Some(RateLimitConfig::default()),
+            encrypted_credentials: None,
+            keyring: None,
+            upload_allowed_dirs: None,
+            post_types: None,
+            default_site: None,
+            sites: Default::default(),
+        };
+
+        let result = WordPressHandler::try_new(secure_config);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_handler_debug_redacts_password() {
+        let config = WordPressConfig {
+            url: "https://secure.example.com".to_string(),
+            username: "wp-user".to_string(),
+            password: "super-secret-plaintext".to_string(),
+            enabled: Some(true),
+            timeout_seconds: Some(30),
+            rate_limit: Some(RateLimitConfig::default()),
+            encrypted_credentials: None,
+            keyring: None,
+            upload_allowed_dirs: None,
+            post_types: None,
+            default_site: None,
+            sites: Default::default(),
+        };
+        let handler = WordPressHandler::try_new(config).unwrap();
+
+        let debug_output = format!("{:?}", handler);
+        assert!(!debug_output.contains("super-secret-plaintext"));
+        assert!(debug_output.contains("[REDACTED]"));
+        // パスワード以外のフィールドは引き続き見えること
+        assert!(debug_output.contains("wp-user"));
+    }
+
+    #[test]
+    fn test_malformed_urls_rejected() {
+        let bad_urls = vec!["ftp://example.com", "ws://example.com", "", "not-a-url"];
+
+        for url in bad_urls {
+            let config = WordPressConfig {
+                url: url.to_string(),
+                username: "test".to_string(),
+                password: "test".to_string(),
+                enabled: Some(true),
+                timeout_seconds: Some(30),
+                rate_limit: Some(RateLimitConfig::default()),
+                encrypted_credentials: None,
+                keyring: None,
+                upload_allowed_dirs: None,
+                post_types: None,
+                default_site: None,
+                sites: Default::default(),
+            };
+
+            let result = WordPressHandler::try_new(config);
+            assert!(result.is_err(), "URL {} should be rejected", url);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_call_tool_rejects_when_rate_limit_exhausted() {
+        // burst_size: 0はトークンバケットが常に空であることを意味し、
+        // 最初のcheck_rate_limit呼び出しが（ネットワークI/Oより前に）
+        // 即座に失敗する。
+        let handler = rate_limited_handler(RateLimitConfig {
+            requests_per_second: 1,
+            burst_size: 0,
+            enabled: true,
+        });
+
+        let result = handler
+            .call_tool(ToolCallParams {
+                name: "get_posts".to_string(),
+                arguments: None,
+            })
+            .await;
+
+        assert!(
+            matches!(result, Err(McpError::Other(ref msg)) if msg.contains("Rate limit exceeded")),
+            "expected a rate-limit error, got: {:?}",
+            result
+        );
+    }
+
+    /// リソースの読み取りも、ツールと同じレート制限を通る（#538）
+    #[tokio::test]
+    async fn test_read_resource_rejects_when_rate_limit_exhausted() {
+        let handler = rate_limited_handler(RateLimitConfig {
+            requests_per_second: 1,
+            burst_size: 0,
+            enabled: true,
+        });
+
+        let result = handler
+            .read_resource(ResourceReadParams {
+                uri: "wordpress://posts".to_string(),
+            })
+            .await;
+
+        assert!(
+            matches!(result, Err(McpError::Other(ref msg)) if msg.contains("Rate limit exceeded")),
+            "expected a rate-limit error, got: {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_call_tool_audits_mutating_tool_rejected_by_rate_limit() {
+        // レート制限で拒否された変更系ツール呼び出しも、WordPress側の
+        // エラーによる失敗と同様に監査ログに残す必要がある（インシデント
+        // 調査では「誰がdelete_postを乱打して制限にかかったか」も重要な
+        // 情報のため）。
+        let handler = rate_limited_handler(RateLimitConfig {
+            requests_per_second: 1,
+            burst_size: 0,
+            enabled: true,
+        });
+
+        let result = handler
+            .call_tool(ToolCallParams {
+                name: "delete_post".to_string(),
+                arguments: None,
+            })
+            .await;
+        assert!(
+            matches!(result, Err(McpError::Other(ref msg)) if msg.contains("Rate limit exceeded"))
+        );
+
+        let entries = handler.audit_logger.get_all_entries().await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].level, AuditLevel::Error);
+        assert_eq!(entries[0].result, Some("FAILURE".to_string()));
+        assert_eq!(entries[0].action, Some("delete_post".to_string()));
+        assert!(entries[0]
+            .metadata
+            .get("error")
+            .is_some_and(|e| e.contains("Rate limit exceeded")));
+    }
+
+    #[tokio::test]
+    async fn test_call_tool_rate_limit_runs_before_tool_dispatch() {
+        // レート制限チェックはツール名のmatchより前に実行されるため、
+        // 存在しないツール名でもToolNotFoundではなくレート制限エラーに
+        // なる。
+        let handler = rate_limited_handler(RateLimitConfig {
+            requests_per_second: 1,
+            burst_size: 0,
+            enabled: true,
+        });
+
+        let result = handler
+            .call_tool(ToolCallParams {
+                name: "nonexistent_tool".to_string(),
+                arguments: None,
+            })
+            .await;
+
+        assert!(
+            matches!(result, Err(McpError::Other(ref msg)) if msg.contains("Rate limit exceeded"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_call_tool_passes_rate_limit_when_within_burst() {
+        // バースト許容量内であればレート制限チェック自体は通過し、
+        // 実際のツールディスパッチ（この場合は未知のツール名なので
+        // ToolNotFound）まで到達することを確認する。
+        let handler = rate_limited_handler(RateLimitConfig::default());
+
+        let result = handler
+            .call_tool(ToolCallParams {
+                name: "nonexistent_tool".to_string(),
+                arguments: None,
+            })
+            .await;
+
+        assert!(matches!(result, Err(McpError::ToolNotFound(_))));
+    }
+
+    #[test]
+    fn test_is_mutating_tool_detects_known_prefixes() {
+        for name in [
+            "create_post",
+            "create_advanced_post",
+            "update_post",
+            "delete_post",
+            "upload_media",
+            "update_media",
+            "delete_media",
+            "set_featured_image",
+            "set_front_page",
+        ] {
+            assert!(is_mutating_tool(name), "{} should be mutating", name);
+        }
+
+        for name in [
+            "wordpress_health_check",
+            "get_posts",
+            "get_pages",
+            "get_all_content",
+            "get_comments",
+            "get_settings",
+        ] {
+            assert!(!is_mutating_tool(name), "{} should not be mutating", name);
+        }
+    }
+
+    /// ツールの説明は、AIのクライアントがツールを選ぶ材料（#676）。どの
+    /// ツールにも、名前（title）と、何をするか・いつ使うか・何を返すかを
+    /// 書いた説明があり、引数にも説明がある。説明は英語で書き、ほかの
+    /// ツールの名前は、実在するものだけを挙げる
+    #[tokio::test]
+    async fn test_every_tool_is_described() {
+        let handler = rate_limited_handler(RateLimitConfig::default());
+        let tools = handler.list_tools().await.unwrap();
+        let names: std::collections::HashSet<&str> =
+            tools.iter().map(|t| t.name.as_str()).collect();
+        // ツールの名前と同じ形の、ツールではない言葉（設定の項目）
+        let not_tools = ["upload_allowed_dirs"];
+        for tool in &tools {
+            let name = &tool.name;
+            let title = tool.title.as_deref().unwrap_or_default();
+            assert!(
+                !title.is_empty() && title.len() <= 60,
+                "{name}: title {title:?}"
+            );
+            let description = &tool.description;
+            assert!(description.len() >= 140, "{name}: description too short");
+            assert!(description.ends_with('.'), "{name}: {description}");
+            assert!(description.is_ascii(), "{name}: {description}");
+            for word in description.split(|c: char| !(c.is_ascii_lowercase() || c == '_')) {
+                let looks_like_a_tool = [
+                    "get_", "create_", "update_", "delete_", "set_", "restore_", "upload_",
+                ]
+                .iter()
+                .any(|prefix| word.starts_with(prefix));
+                if looks_like_a_tool && !not_tools.contains(&word) {
+                    assert!(names.contains(word), "{name}: mentions unknown tool {word}");
+                }
+            }
+            let properties = tool.input_schema["properties"].as_object().unwrap();
+            for (argument, schema) in properties {
+                let text = schema["description"].as_str().unwrap_or_default();
+                assert!(!text.is_empty(), "{name}.{argument}: no description");
+                assert!(text.is_ascii(), "{name}.{argument}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_every_tool_has_annotations() {
+        let handler = rate_limited_handler(RateLimitConfig::default());
+        let tools = handler.list_tools().await.unwrap();
+        let annotations = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .and_then(|t| t.annotations.clone())
+                .unwrap_or_else(|| panic!("{} has no annotations", name))
+        };
+        for tool in &tools {
+            let a = annotations(&tool.name);
+            assert_eq!(a.open_world_hint, Some(false), "{}", tool.name);
+            assert_eq!(
+                a.read_only_hint,
+                Some(!is_mutating_tool(&tool.name)),
+                "{}",
+                tool.name
+            );
+        }
+
+        let get = annotations("get_posts");
+        assert_eq!(get.destructive_hint, None);
+
+        let create = annotations("create_post");
+        assert_eq!(create.destructive_hint, Some(false));
+        assert_eq!(create.idempotent_hint, Some(false));
+        assert_eq!(annotations("upload_media").destructive_hint, Some(false));
+
+        for name in [
+            "update_post",
+            "delete_post",
+            "set_front_page",
+            "update_settings",
+        ] {
+            let a = annotations(name);
+            assert_eq!(a.destructive_hint, Some(true), "{}", name);
+            assert_eq!(a.idempotent_hint, Some(true), "{}", name);
+        }
+    }
+
+    #[test]
+    fn test_extract_target_id_uses_the_key_of_the_tool() {
+        let args = |value: serde_json::Value| -> Option<HashMap<String, serde_json::Value>> {
+            Some(serde_json::from_value(value).unwrap())
+        };
+        assert_eq!(
+            extract_target_id("delete_post", &args(serde_json::json!({"post_id": 42}))),
+            Some("42".to_string())
+        );
+        // 知らない引数`id`ではなく、操作に使う`post_id`を記録する（#755）
+        assert_eq!(
+            extract_target_id(
+                "delete_post",
+                &args(serde_json::json!({"post_id": 42, "id": 7}))
+            ),
+            Some("42".to_string())
+        );
+        // 対象に使わないキー（set_featured_imageのmedia_id）も記録しない
+        assert_eq!(
+            extract_target_id(
+                "set_featured_image",
+                &args(serde_json::json!({"media_id": 7, "post_id": 3}))
+            ),
+            Some("3".to_string())
+        );
+        assert_eq!(
+            extract_target_id("delete_media", &args(serde_json::json!({"media_id": 7}))),
+            Some("7".to_string())
+        );
+        // set_front_page/set_front_page_to_postsが使うキー
+        assert_eq!(
+            extract_target_id("set_front_page", &args(serde_json::json!({"page_id": 99}))),
+            Some("99".to_string())
+        );
+        assert_eq!(
+            extract_target_id(
+                "set_front_page_to_posts",
+                &args(serde_json::json!({"posts_page_id": 5}))
+            ),
+            Some("5".to_string())
+        );
+        // 文字列はそのまま
+        assert_eq!(
+            extract_target_id("get_post", &args(serde_json::json!({"post_id": "abc"}))),
+            Some("abc".to_string())
+        );
+        // 対象のIDを持たないツール・知らないツールは記録しない
+        assert_eq!(
+            extract_target_id("create_post", &args(serde_json::json!({"id": 7}))),
+            None
+        );
+        assert_eq!(
+            extract_target_id("no_such_tool", &args(serde_json::json!({"post_id": 7}))),
+            None
+        );
+        assert_eq!(extract_target_id("delete_post", &None), None);
+        assert_eq!(
+            extract_target_id("delete_post", &Some(HashMap::new())),
+            None
+        );
+    }
+
+    /// 対象のIDを必須の引数に持つツールは、どれも`target_id_key`がその
+    /// キーを返す（ツールを足したときの記録漏れを防ぐ。#755）
+    #[tokio::test]
+    async fn test_target_id_key_covers_every_tool_with_a_target() {
+        const TARGET_KEYS: &[&str] = &[
+            "post_id",
+            "media_id",
+            "category_id",
+            "tag_id",
+            "comment_id",
+            "page_id",
+            "posts_page_id",
+        ];
+        let handler = rate_limited_handler(RateLimitConfig::default());
+        for tool in handler.list_tools().await.unwrap() {
+            let required: Vec<&str> = tool.input_schema["required"]
+                .as_array()
+                .map(|keys| keys.iter().filter_map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            // 一覧・作成で、`post_id`が絞り込み・関連先のツールは除く
+            let not_a_target = ["get_comments", "create_comment"].contains(&tool.name.as_str());
+            if !not_a_target && required.iter().any(|key| TARGET_KEYS.contains(key)) {
+                let key = target_id_key(&tool.name)
+                    .unwrap_or_else(|| panic!("{} has no target id key", tool.name));
+                assert!(required.contains(&key), "{}: {key}", tool.name);
+            }
+            // 対象のキーは、ツールの引数にある
+            if let Some(key) = target_id_key(&tool.name) {
+                assert!(
+                    tool.input_schema["properties"].get(key).is_some(),
+                    "{}: {key}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_call_tool_audits_mutating_tool_including_on_failure() {
+        // "delete_"接頭辞を持つツール名はmutatingと判定されるため、
+        // 存在しないツール名でcatch-allのToolNotFoundになる場合でも
+        // （ネットワークI/Oなしで）監査ログに失敗エントリが記録される
+        // ことを確認する。
+        let handler = rate_limited_handler(RateLimitConfig::default());
+        let mut args = HashMap::new();
+        args.insert("post_id".to_string(), serde_json::json!(7));
+
+        let result = handler
+            .call_tool(ToolCallParams {
+                name: "delete_fake_thing_for_test".to_string(),
+                arguments: Some(args),
+            })
+            .await;
+        assert!(matches!(result, Err(McpError::ToolNotFound(_))));
+
+        let entries = handler.audit_logger.get_all_entries().await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].level, AuditLevel::Error);
+        assert_eq!(entries[0].result, Some("FAILURE".to_string()));
+        assert_eq!(
+            entries[0].action,
+            Some("delete_fake_thing_for_test".to_string())
+        );
+        // 知らないツールは、操作の対象が分からないので記録しない（#755）
+        assert_eq!(entries[0].metadata.get("target_id"), None);
+        assert!(entries[0].metadata.contains_key("error"));
+
+        // 送る前に断った呼び出しも、操作に使うキーのIDで記録する。余分な
+        // `id`は使わない（#755）
+        let result = call_tool_with(
+            &handler,
+            "update_post_categories_tags",
+            serde_json::json!({"post_id": 42, "id": 7, "tags": [7.5]}),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(McpError::InvalidParams(_))),
+            "{result:?}"
+        );
+        let entries = handler.audit_logger.get_all_entries().await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[1].action,
+            Some("update_post_categories_tags".to_string())
+        );
+        assert_eq!(entries[1].result, Some("FAILURE".to_string()));
+        assert_eq!(
+            entries[1].metadata.get("target_id"),
+            Some(&"42".to_string())
+        );
+    }
+
+    /// 読み取りのツールも、呼び出し元・所要時間と一緒に記録する（#55）
+    #[tokio::test]
+    async fn test_call_tool_audits_read_tools_with_caller() {
+        let handler = rate_limited_handler(RateLimitConfig::default());
+        let call = || {
+            handler.call_tool(ToolCallParams {
+                name: "get_fake_thing_for_test".to_string(),
+                arguments: None,
+            })
+        };
+
+        let caller = crate::mcp::Caller::new("api_key:reader", crate::mcp::ToolAccess::All)
+            .with_subject(Some("user-1".to_string()))
+            .with_ip_address(Some("192.0.2.1".to_string()));
+        let result = crate::mcp::with_caller(caller, call()).await;
+        assert!(matches!(result, Err(McpError::ToolNotFound(_))));
+        // 呼び出し元が分からない（STDIO等）場合は`local`
+        let _ = call().await;
+
+        let entries = handler.audit_logger.get_all_entries().await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].user_id.as_deref(), Some("api_key:reader"));
+        assert_eq!(
+            entries[0].metadata.get("subject").map(String::as_str),
+            Some("user-1")
+        );
+        assert!(entries[0].metadata.contains_key("duration_ms"));
+        assert_eq!(entries[0].ip_address.as_deref(), Some("192.0.2.1"));
+        assert_eq!(entries[0].result.as_deref(), Some("FAILURE"));
+        assert_eq!(
+            entries[0].action.as_deref(),
+            Some("get_fake_thing_for_test")
+        );
+        assert_eq!(entries[1].user_id.as_deref(), Some("local"));
+        assert!(!entries[1].metadata.contains_key("subject"));
+    }
+
+    #[tokio::test]
+    async fn test_call_tool_audits_upload_rejected_by_validation() {
+        // アーム内の`?`で返る検証エラー（MIME偽装の試み等）も監査ログに
+        // 残ること
+        let handler = rate_limited_handler(RateLimitConfig::default());
+        use base64::{engine::general_purpose, Engine as _};
+        let mut args = HashMap::new();
+        args.insert(
+            "file_data".to_string(),
+            serde_json::json!(general_purpose::STANDARD.encode(b"<script>x</script>")),
+        );
+        args.insert("filename".to_string(), serde_json::json!("x.html"));
+        args.insert("mime_type".to_string(), serde_json::json!("image/png"));
+
+        let result = handler
+            .call_tool(ToolCallParams {
+                name: "upload_media".to_string(),
+                arguments: Some(args),
+            })
+            .await;
+        assert!(matches!(result, Err(McpError::InvalidParams(_))));
+
+        let entries = handler.audit_logger.get_all_entries().await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, Some("upload_media".to_string()));
+        assert_eq!(entries[0].result, Some("FAILURE".to_string()));
+    }
+
+    /// ツールの`post_type`には、許した型だけを見せる
+    #[tokio::test]
+    async fn test_tools_list_only_allowed_post_types() {
+        let handler = handler_for_local_server("http://127.0.0.1:9".to_string());
+        let tools = handler.list_tools().await.unwrap();
+        let enum_of = |name: &str| {
+            tools.iter().find(|t| t.name == name).unwrap().input_schema["properties"]["post_type"]
+                ["enum"]
+                .clone()
+        };
+        assert_eq!(
+            enum_of("get_post"),
+            serde_json::json!(["post", "page", "product"])
+        );
+        assert_eq!(
+            enum_of("update_post"),
+            serde_json::json!(["post", "page", "product"])
+        );
+        assert_eq!(enum_of("get_posts"), serde_json::json!(["post", "product"]));
+
+        // 許していなければ、今までと同じ（get_postsにpost_typeは無い）
+        let plain = rate_limited_handler(RateLimitConfig::default());
+        let tools = plain.list_tools().await.unwrap();
+        let get_posts = tools.iter().find(|t| t.name == "get_posts").unwrap();
+        assert!(get_posts.input_schema["properties"]
+            .get("post_type")
+            .is_none());
+        let get_post = tools.iter().find(|t| t.name == "get_post").unwrap();
+        assert_eq!(
+            get_post.input_schema["properties"]["post_type"]["enum"],
+            serde_json::json!(["post", "page"])
+        );
+    }
+
+    #[test]
+    fn test_try_new_rejects_bad_post_types() {
+        for post_type in ["Product", "page", "a/b"] {
+            let config: WordPressConfig = toml::from_str(&format!(
+                "url = \"https://example.com\"\nenabled = true\nusername = \"u\"\npassword = \"p\"\npost_types = [\"{post_type}\"]\n"
+            ))
+            .unwrap();
+            let err = WordPressHandler::try_new(config).unwrap_err();
+            assert!(
+                err.contains("is not a custom post type name"),
+                "{post_type}: {err}"
+            );
+        }
+    }
+
+    // ---- #644: リソースのテンプレート ----
+
+    /// サイトのURLの問い合わせ・フラグメントは断る。サブディレクトリはよい
+    /// （#759。REST APIのパスが問い合わせの一部になるため）
+    #[test]
+    fn test_try_new_rejects_query_and_fragment_in_url() {
+        let config = |url: &str| WordPressConfig {
+            url: url.to_string(),
+            username: "test".to_string(),
+            password: "test".to_string(),
+            enabled: Some(true),
+            timeout_seconds: Some(30),
+            rate_limit: Some(RateLimitConfig::default()),
+            encrypted_credentials: None,
+            keyring: None,
+            upload_allowed_dirs: None,
+            post_types: None,
+            default_site: None,
+            sites: Default::default(),
+        };
+        for url in [
+            "https://example.com/blog?lang=ja",
+            "https://example.com/?",
+            "https://example.com/blog#top",
+        ] {
+            let err = WordPressHandler::try_new(config(url)).unwrap_err();
+            assert!(err.contains("query"), "{url}: {err}");
+        }
+        let handler = WordPressHandler::try_new(config("https://example.com/blog")).unwrap();
+        assert_eq!(handler.base_url, "https://example.com/blog");
+    }
+
+    /// `isError: true`の結果は、`Ok`でも監査ログに失敗として残す（#759）
+    #[tokio::test]
+    async fn test_call_tool_audits_is_error_result_as_failure() {
+        let base = spawn_routing_server(vec![
+            (
+                "/wp-json/wp/v2/categories",
+                "200 OK\r\nX-WP-Total: 0\r\nX-WP-TotalPages: 1",
+                "[]".to_string(),
+            ),
+            ("/wp-json/", "503 Service Unavailable", "{}".to_string()),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(&handler, "wordpress_health_check", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["isError"], true);
+        let result = call_tool_with(&handler, "get_categories", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["isError"], false);
+
+        let entries = handler.audit_logger.get_all_entries().await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].result, Some("FAILURE".to_string()));
+        assert_eq!(entries[0].level, AuditLevel::Error);
+        assert_eq!(entries[1].result, Some("SUCCESS".to_string()));
+    }
+}
