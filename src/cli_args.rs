@@ -1,8 +1,8 @@
 //! `mcp-rs`の実行ファイルの引数（#431）
 //!
-//! `encrypt-wordpress-credentials`・`wordpress-keyring`・`database-keyring`・`check`・`init`
-//! サブコマンドは、別に`security::credential_tool`・`security::keyring_tool`・
-//! `database_keyring`・`check`・`init`が処理する。
+//! `encrypt-wordpress-credentials`・`wordpress-keyring`・`database-keyring`・`check`・`init`・
+//! `plugin`サブコマンドは、別に`security::credential_tool`・`security::keyring_tool`・
+//! `database_keyring`・`check`・`init`・`plugin_command`が処理する。
 
 /// 引数から決めた動作
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,9 +119,19 @@ Commands:
                    Keep the password of [database] in the OS credential
                    store, for `keyring = \"<name>\"` in [database] (run
                    with --help for details)
+  {plugin} list|enable|disable|remove|search|add|ui|keyring
+                   Manage the plugins ([[plugins]]) in the config file (also
+                   from a page in your browser), search the MCP Registry for
+                   servers to use as plugins, add them, and keep their API
+                   keys in the OS credential store (run with --help for
+                   details)
   {credentials}
                    Encrypt a WordPress Application Password for the config
                    file (run with --help for details)
+  {egress} --allow <host:port>...
+                   Relay HTTPS to the allowed hosts only. mcp-rs starts it
+                   in a container for plugins with network = \"allowlist\";
+                   it is not meant to be run by hand
 ",
         version = version_text(),
         check = crate::check::SUBCOMMAND,
@@ -130,6 +140,8 @@ Commands:
         credentials = crate::security::credential_tool::SUBCOMMAND,
         keyring = crate::security::keyring_tool::SUBCOMMAND,
         database_keyring = crate::database_keyring::SUBCOMMAND,
+        egress = crate::egress_proxy::SUBCOMMAND,
+        plugin = crate::plugin_command::SUBCOMMAND,
     )
 }
 

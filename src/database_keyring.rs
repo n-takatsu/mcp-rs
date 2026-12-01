@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 
 use crate::config::DatabaseSettings;
 use crate::init::{
-    append_to_config_file, ask_database, ask_database_password, ask_with_default, check_store,
-    check_unchanged, confirm, database_toml, make_backup, put_back_entry, write_atomically, Prompt,
-    Terminal,
+    append_to_config_file, ask_database_password, ask_database_unstored, ask_with_default,
+    check_store, check_unchanged, confirm, database_toml, lock_config, make_backup, put_back_entry,
+    write_atomically, Prompt, Terminal,
 };
 use crate::security::keyring_store::{
     database_entry, store_database_credentials, DatabaseEntry, DatabaseKeyringCredentials,
@@ -222,17 +222,23 @@ fn set(
                 "{} has no [database]. Answer a few questions to set it up.\n",
                 path.display()
             ));
-            // 書き足せなかったら、項目を前の中身に戻す（PR #782のレビュー）。
-            // 入れられなかったときは、`ask_database`が戻す
-            let (answers, previous) = ask_database(io, store, Some(name), &[])?;
+            // 書き足すかは、資格情報を入れる前に聞く。書き足すなら、確かめ・
+            // 入れる・書き足す・失敗したときの戻しを、設定ファイルの1つのロックの
+            // 中で行う（#861。同時に動いた別の`set`が入れた中身を、戻しで消さない）
+            let pending = ask_database_unstored(io, store, Some(name), &[])?;
             if let Some(content) = &content {
-                let added = add_section(io, path, content, &answers)
-                    .map_err(|e| put_back_entry(store, name, previous, e))?;
-                if let Some(backup) = added {
+                if confirm(io, &format!("Add [database] to {}?", path.display()), true)? {
+                    let section = database_toml(pending.answers())?;
+                    let lock = lock_config(path)?;
+                    check_unchanged(path, content, "database-keyring set")?;
+                    let (_, previous) = pending.store(io, store)?;
+                    let added = append_to_config_file(path, &section)
+                        .map_err(|e| put_back_entry(store, name, previous, e.into()));
+                    drop(lock);
                     io.say(&format!(
                         "Added [database] to {} (kept the previous file as {}).",
                         path.display(),
-                        backup.display()
+                        added?.display()
                     ));
                     return Ok(());
                 }
@@ -242,28 +248,33 @@ fn set(
                     path.display()
                 ));
             }
+            // 書き足さないときも、設定ファイルのロックの中で入れる（PR #864の
+            // レビュー。同じ設定ファイルに書き足している別の`set`が、失敗の
+            // 戻しで、ここで入れた中身を上書きしないように）。質問の間に設定
+            // ファイル・フォルダが作られることもあるので、無くてもロックする
+            // （`lock_config`がフォルダを作る）。ロックできなければ入れない
+            let lock = lock_config(path)?;
+            // 質問の間に、設定ファイルが変わった・作られたなら、入れない
+            // （PR #864のレビュー。別の`set`が書いた`[database]`と、資格情報の
+            // つなぐ先が食い違わないように）
+            match &content {
+                Some(content) => check_unchanged(path, content, "database-keyring set")?,
+                None if path.exists() => {
+                    return Err(format!(
+                        "{} was created while mcp-rs database-keyring set was asking. Run mcp-rs database-keyring set again",
+                        path.display()
+                    )
+                    .into())
+                }
+                None => {}
+            }
+            let (answers, _) = pending.store(io, store)?;
+            drop(lock);
             io.say("Add this to the config file:\n");
             io.say(&database_toml(&answers)?);
             Ok(())
         }
     }
-}
-
-/// `[database]`を書き足すかを聞き、書き足す。書き足したら控えのパス、
-/// 断られたら`None`
-fn add_section(
-    io: &mut dyn Prompt,
-    path: &Path,
-    content: &str,
-    answers: &crate::init::DatabaseAnswers,
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    if !confirm(io, &format!("Add [database] to {}?", path.display()), true)? {
-        return Ok(None);
-    }
-    // 質問の間に変わった設定ファイルには書き足さない（#779。
-    // `[database]`が足されていると、重複して壊れる）
-    check_unchanged(path, content, "database-keyring set")?;
-    Ok(Some(append_to_config_file(path, &database_toml(answers)?)?))
 }
 
 /// 設定ファイルの`[database]`。無ければ`None`
@@ -367,19 +378,7 @@ fn update(
         username: (username != expanded.username).then(|| username.clone()),
     };
     if changes.is_empty() {
-        // 設定ファイルは書かないが、質問の間に`[database]`のつなぐ先が
-        // 変わっていれば、古いつなぐ先で保存しない（PR #782のレビュー）
-        check_unchanged(path, content, "database-keyring set")?;
-        // 保存の直前に、別の種類の項目になっていないかをもう一度確かめる
-        // （#774）。書いた後の読み戻しに失敗したら、前の中身に戻す（ほかの
-        // 経路と同じ。PR #773の3回目のレビュー）
-        let previous = store.get(name.trim()).map_err(|e| e.to_string())?;
-        check_kind(store, name, existed)?;
-        store_database_credentials(store, name, &credentials)
-            .map_err(|e| put_back_entry(store, name, previous, e.into()))?;
-        io.say(&format!(
-            "Stored the password as '{name}' in the OS credential store."
-        ));
+        store_and_change(io, store, name, existed, path, content, &credentials, None)?;
         io.say(
             "[database] already uses it. mcp-rs reads the new password the next time it starts.",
         );
@@ -387,11 +386,10 @@ fn update(
     }
     let summary = changes.summary(name);
     // 設定が既にこの項目を指していて、つなぐ先が変わる: 項目だけを変えると、
-    // 設定と食い違い、起動で使えなくなる。保存の前に聞き、設定を書けな
-    // かったら項目を前の中身に戻す（#774）
+    // 設定と食い違い、起動で使えなくなる。保存の前に聞く（#774）
     let target_changes =
         changes.host.is_some() || changes.port.is_some() || changes.username.is_some();
-    if !changes.keyring && target_changes {
+    let change = if !changes.keyring && target_changes {
         if !confirm(
             io,
             &format!(
@@ -405,43 +403,68 @@ fn update(
             ));
             return Ok(());
         }
-        let previous = store.get(name.trim()).map_err(|e| e.to_string())?;
-        check_kind(store, name, existed)?;
-        // 書いた後の読み戻しの失敗でも、前の中身に戻す（PR #778のレビュー）
-        let result = store_database_credentials(store, name, &credentials)
-            .map_err(Into::into)
-            .and_then(|()| {
-                io.say(&format!(
-                    "Stored the password as '{name}' in the OS credential store."
-                ));
-                change_config(io, path, content, name, &changes)
-            });
-        return result.map_err(|e| put_back_entry(store, name, previous, e));
+        true
+    } else {
+        // 変えないと答えたら、項目だけを保存する（質問は、保存の前に聞く。
+        // #861。保存と設定の書き込みを、1つのロックの中で行うため）
+        confirm(
+            io,
+            &format!("Change [database] in {}: {summary}?", path.display()),
+            true,
+        )?
+    };
+    store_and_change(
+        io,
+        store,
+        name,
+        existed,
+        path,
+        content,
+        &credentials,
+        change.then_some(&changes),
+    )?;
+    if !change {
+        io.say(&format!(
+            "Kept the config file as it is. To use the stored password, change [database]: {summary}."
+        ));
     }
-    // 設定を変えると答えて書けなかったら、項目を前の中身に戻す（PR #782の
-    // レビュー）。変えないと答えたら、項目は残す
+    Ok(())
+}
+
+/// 資格情報を保存し、`changes`があれば`[database]`を書く（#861）。確かめ・
+/// 保存・書き込み・失敗したときの戻しを、設定ファイルの1つのロックの中で
+/// 行う。同時に動いた別の`set`が保存した中身を、失敗の戻しで消さないため。
+/// 質問の間に設定ファイルが変わっていれば、保存する前にやめる（#779）。
+/// 書けなければ、項目を前の中身に戻す（#774、PR #778・#782のレビュー）
+#[allow(clippy::too_many_arguments)]
+fn store_and_change(
+    io: &mut dyn Prompt,
+    store: &dyn SecretStore,
+    name: &str,
+    existed: bool,
+    path: &Path,
+    content: &str,
+    credentials: &DatabaseKeyringCredentials,
+    changes: Option<&Changes>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let lock = lock_config(path)?;
+    check_unchanged(path, content, "database-keyring set")?;
     let previous = store.get(name.trim()).map_err(|e| e.to_string())?;
     check_kind(store, name, existed)?;
-    let result = store_database_credentials(store, name, &credentials)
+    let result = store_database_credentials(store, name, credentials)
         .map_err(Into::into)
         .and_then(|()| {
             io.say(&format!(
                 "Stored the password as '{name}' in the OS credential store."
             ));
-            if confirm(
-                io,
-                &format!("Change [database] in {}: {summary}?", path.display()),
-                true,
-            )? {
-                change_config(io, path, content, name, &changes)
-            } else {
-                io.say(&format!(
-                    "Kept the config file as it is. To use the stored password, change [database]: {summary}."
-                ));
-                Ok(())
+            match changes {
+                Some(changes) => write_config(io, path, content, name, changes),
+                None => Ok(()),
             }
         });
-    result.map_err(|e| put_back_entry(store, name, previous, e))
+    let result = result.map_err(|e| put_back_entry(store, name, previous, e));
+    drop(lock);
+    result
 }
 
 /// 項目が別の種類（WordPressの資格情報等）なら、エラー（#774）。始めに
@@ -458,8 +481,10 @@ fn check_kind(store: &dyn SecretStore, name: &str, existed: bool) -> Result<(), 
     }
 }
 
-/// `[database]`に`changes`を加えて書く。前のファイルは控えに残す
-fn change_config(
+/// `[database]`に`changes`を加えて書く。前のファイルは控えに残す。設定
+/// ファイルのロックを持ち、変わっていないことを確かめてから呼ぶ
+/// （`store_and_change`）
+fn write_config(
     io: &mut dyn Prompt,
     path: &Path,
     content: &str,
@@ -467,9 +492,6 @@ fn change_config(
     changes: &Changes,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let updated = edit_database(content, name, changes)?;
-    // 質問の間に、ほかで設定ファイルが変わっていれば、古い中身から作った
-    // ものを書かない（#779。変わった分が失われる）
-    check_unchanged(path, content, "database-keyring set")?;
     let backup = make_backup(path, true)?;
     write_atomically(path, &updated, true)?;
     io.say(&format!(
@@ -814,8 +836,9 @@ ssl_mode = "verify-full"
         let store = crate::security::keyring_store::ReadBackFailingStore::default();
         old_entry(&store.inner);
         let (_dir, path) = config_in_temp(without);
-        // localhost（ssl_mode: prefer）、書き込みは許さない
-        let mut io = Script::new(&["", "", "", "app", "reader", "new-pass", "", ""]);
+        // localhost（ssl_mode: prefer）、書き込みは許さない。書き足すかは、
+        // 入れる前に聞く（#861）
+        let mut io = Script::new(&["", "", "", "app", "reader", "new-pass", "", "", ""]);
         let err = set(&mut io, &store, "app@db", &path)
             .unwrap_err()
             .to_string();
@@ -928,7 +951,7 @@ ssl_mode = "verify-full"
         let (_dir, path) = config_in_temp(without);
         let store = MemoryStore::default();
         let mut io = Creating {
-            script: Script::new(&["", "", "", "app", "reader", "new-pass", "", ""]),
+            script: Script::new(&["", "", "", "app", "reader", "new-pass", "", "", ""]),
             store: &store,
         };
         let err = set(&mut io, &store, "app@db", &path)
@@ -1164,7 +1187,7 @@ ssl_mode = "verify-full"
     }
 
     /// 質問の間に設定ファイルが変わったら、古い中身から作ったものを書かずに
-    /// 止め、項目を前の中身に戻す（#779）
+    /// 止める（#779）。項目も保存しない（#861。確かめてから保存する）
     #[test]
     fn test_set_stops_when_the_config_file_changed() {
         let config =
@@ -1187,7 +1210,7 @@ ssl_mode = "verify-full"
             ),
             "{err}"
         );
-        assert!(err.contains("put 'app@db' back as it was"), "{err}");
+        assert!(!err.contains("put 'app@db' back"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
         let stored =
             load_database_credentials(&store, "app@db", "db.example.com", 5432, "reader").unwrap();
@@ -1230,11 +1253,11 @@ ssl_mode = "verify-full"
             load_database_credentials(&store2, "app@db", "db.example.com", 5432, "reader").unwrap();
         assert_eq!(*stored.password, "old-pass");
 
-        // 新しく作った項目は消す（PR #782のレビュー）
-        assert!(err.contains("put 'shop@localhost' back as it was"), "{err}");
+        // 確かめてから入れるので、項目も作らない（#861）
+        assert!(!err.contains("put 'shop@localhost' back"), "{err}");
         assert_eq!(store.get("shop@localhost").unwrap(), None);
 
-        // 別の項目に変える経路でも、前の中身に戻す（PR #782のレビュー）
+        // 別の項目に変える経路でも、保存しない（#861）
         let (_dir, path) = config_in_temp(HAND_WRITTEN);
         let changed = format!(
             "{HAND_WRITTEN}# changed by hand
@@ -1249,7 +1272,7 @@ ssl_mode = "verify-full"
             .unwrap_err()
             .to_string();
         assert!(err.contains("the config file was changed"), "{err}");
-        assert!(err.contains("put 'app@db' back as it was"), "{err}");
+        assert!(!err.contains("put 'app@db' back"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
         let stored =
             load_database_credentials(&store, "app@db", "db.example.com", 5432, "reader").unwrap();

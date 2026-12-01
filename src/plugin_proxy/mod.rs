@@ -41,11 +41,14 @@ use tracing::{debug, info, warn};
 use crate::config::{McpConfig, PluginConfig, PluginContainerConfig};
 
 mod kubernetes;
+mod wordpress;
 use crate::mcp::{
     InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolAnnotations,
     ToolCallParams, LATEST_PROTOCOL_VERSION,
 };
 use crate::security::{AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter};
+pub use wordpress::WordPressSites as PluginWordPressSites;
+pub(crate) use wordpress::SITES_ENV_VAR as WORDPRESS_SITES_ENV_VAR;
 
 /// プラグイン名とツール名の区切り
 pub const TOOL_NAME_SEPARATOR: &str = "__";
@@ -103,6 +106,33 @@ const CONTAINER_TMPFS: &str = "/tmp:rw,noexec,nosuid,size=64m";
 /// コンテナに付けるラベル（値はプラグイン名）
 const CONTAINER_LABEL: &str = "mcp-rs.plugin";
 
+/// 許可した行き先にだけ通信させる`container.network`の値（#615）
+const ALLOWLIST_NETWORK: &str = "allowlist";
+
+/// 中継のプロキシの既定のイメージ（このmcp-rsと同じ版）
+const DEFAULT_EGRESS_PROXY_IMAGE: &str =
+    concat!("ghcr.io/n-takatsu/mcp-rs:", env!("CARGO_PKG_VERSION"));
+
+/// `network = "allowlist"`のプラグインの名前の長さの上限。プロキシの
+/// コンテナの名前（`mcp-rs-`・`-`・12文字・`-egress`の27文字を足す）が、
+/// DNSのラベルの上限の63文字に収まるように
+const MAX_PLUGIN_NAME_LEN_WITH_ALLOWLIST: usize = 63 - 27;
+
+/// 中継のプロキシの使ってよいメモリ・プロセス数
+const EGRESS_PROXY_MEMORY: &str = "64m";
+const EGRESS_PROXY_PIDS_LIMIT: u32 = 256;
+
+/// 中継のプロキシのtokioの作業スレッドの数（`TOKIO_WORKER_THREADS`）。
+/// 既定はCPUの数なので、CPUの多いホストでも、プロセス数の上限に
+/// かからないようにする（PR #828のレビュー）
+const EGRESS_PROXY_WORKER_THREADS: u32 = 2;
+
+/// 止めるときに、送っている途中のWordPressへの要求を待つ時間（#787）
+const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// プラグインにプロキシを教える環境変数。`env`では渡せない
+const PROXY_ENV_VARS: &[&str] = &["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+
 fn is_docker_cli_env_var(key: &str) -> bool {
     DOCKER_CLI_ENV_VARS
         .iter()
@@ -113,7 +143,110 @@ fn is_docker_cli_env_var(key: &str) -> bool {
 /// プラグインに渡す環境変数（設定の`env`の`${VAR}`を展開したもの）。
 /// 参照先が見つからない値・`${`の書き方がおかしい値は渡さない（#454）。
 /// 名前順。
-fn plugin_env(config: &PluginConfig) -> Vec<(String, String)> {
+fn plugin_env(config: &PluginConfig) -> Result<Vec<(String, String)>, String> {
+    plugin_env_with(config, &crate::security::keyring_store::OsKeyring)
+}
+
+/// 2つの環境変数の名前が同じか。Windowsでは、大文字・小文字を区別しない
+/// （子プロセスにも`docker`等にも、同じ変数として渡るため。PR #843のレビュー）
+pub fn same_env_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// `keyring`の項目が読め、このプラグインに渡せるか（`mcp-rs check`。#616）。
+/// `keyring`が無ければ確かめない
+pub fn check_keyring(config: &PluginConfig) -> Result<(), String> {
+    if config.keyring.is_none() {
+        return Ok(());
+    }
+    plugin_env(config).map(|_| ())
+}
+
+/// `wordpress_sites`に書いたサイトを使えるか（`mcp-rs check`。#787）。
+/// 書いていなければ確かめない
+pub fn check_wordpress_sites(
+    config: &PluginConfig,
+    sites: &PluginWordPressSites,
+) -> Result<(), String> {
+    if config.wordpress_sites.is_empty() {
+        return Ok(());
+    }
+    wordpress::check(config, sites)?;
+    // 起動のときと同じく、mcp-rsが使う環境変数の名前を確かめる（PR #856の
+    // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含め、
+    // `${VAR}`を展開できずに渡さない変数は除いて確かめる
+    if plugin_env(config)?
+        .iter()
+        .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
+    {
+        return Err(reserved_sites_env_error());
+    }
+    Ok(())
+}
+
+fn reserved_sites_env_error() -> String {
+    format!(
+        "env: {} is set by mcp-rs for wordpress_sites. Remove it from env or the keyring entry",
+        wordpress::SITES_ENV_VAR
+    )
+}
+
+/// `plugin_env`の本体。`keyring`があれば、`store`からその項目の環境変数を
+/// 読んで足す（#616）。項目が、このプラグインの動かすもの
+/// （`keyring_binding`）に結び付いていなければ、起動しない
+fn plugin_env_with(
+    config: &PluginConfig,
+    store: &dyn crate::security::keyring_store::SecretStore,
+) -> Result<Vec<(String, String)>, String> {
+    let mut env = plugin_env_from_config(config);
+    let Some(name) = config.keyring.as_deref() else {
+        return Ok(env);
+    };
+    config
+        .keyring_requirements()
+        .map_err(|e| format!("keyring: {e}"))?;
+    let credentials = crate::security::keyring_store::load_plugin_credentials(
+        store,
+        name,
+        &config.keyring_binding(),
+    )
+    .map_err(|e| format!("keyring: {e}"))?;
+    for (key, value) in &credentials.env {
+        if config
+            .env
+            .keys()
+            .any(|existing| same_env_name(existing, key))
+        {
+            return Err(format!(
+                "keyring: the environment variable {key} is both in env and in the keyring entry '{}'. Remove it from one of them",
+                name.trim()
+            ));
+        }
+        env.push((key.clone(), value.to_string()));
+    }
+    // 項目の名前も、`env`と同じくコンテナ・Kubernetesで使えるかを確かめる
+    // （`DOCKER_HOST`・`PATH`等。`mcp-rs check`でも分かるように。
+    // PR #843のレビュー）。値は確かめに使わない
+    if config.container.is_some() || config.kubernetes.is_some() {
+        let mut merged = config.clone();
+        merged.env.extend(
+            credentials
+                .env
+                .keys()
+                .map(|key| (key.clone(), String::new())),
+        );
+        launcher_program(&merged).map_err(|e| format!("keyring '{}': {e}", name.trim()))?;
+    }
+    env.sort();
+    Ok(env)
+}
+
+/// `env`に書いた環境変数（`${VAR}`を展開したもの）
+fn plugin_env_from_config(config: &PluginConfig) -> Vec<(String, String)> {
     let mut env = Vec::new();
     for (key, value) in &config.env {
         match McpConfig::expand_env_vars(value) {
@@ -163,6 +296,25 @@ struct ContainerLaunch {
     program: String,
     args: Vec<String>,
     container_name: String,
+    /// `network = "allowlist"`のとき、内部のネットワークと中継のプロキシ
+    egress: Option<EgressLaunch>,
+}
+
+/// `network = "allowlist"`（#615）で、プラグインの前に用意するもの
+#[derive(Debug)]
+struct EgressLaunch {
+    /// プラグインを入れる、外に出られない内部のネットワーク
+    network: String,
+    /// プロキシだけが外に出るためのネットワーク（ユーザー定義のブリッジ）。
+    /// 既定の`bridge`は、ユーザー定義のネットワークと同じ`docker run`に
+    /// 指定できない（PR #828のレビュー）
+    outside_network: String,
+    /// 中継のプロキシのコンテナの名前
+    proxy_name: String,
+    /// 中継のプロキシを起動する`docker run`の引数
+    proxy_args: Vec<String>,
+    /// 出入り口を切り離せないエンジンでも起動する（`allow_unisolated_gateway`、#860）
+    allow_unisolated_gateway: bool,
 }
 
 /// `docker run`の引数を組み立てる。`env_keys`は、値をdockerコマンドの
@@ -204,6 +356,17 @@ fn container_launch(
             config.name
         );
     }
+    let allowlist = network == ALLOWLIST_NETWORK;
+    if !allowlist && container.allowed_hosts.is_some() {
+        return Err(format!(
+            "container.allowed_hosts needs network = \"{ALLOWLIST_NETWORK}\""
+        ));
+    }
+    if !allowlist && container.egress_proxy_image.is_some() {
+        return Err(format!(
+            "container.egress_proxy_image needs network = \"{ALLOWLIST_NETWORK}\""
+        ));
+    }
     let memory = container
         .memory
         .as_deref()
@@ -211,6 +374,14 @@ fn container_launch(
     validate_option_value("container.memory", memory)?;
 
     let container_name = format!("mcp-rs-{}-{}", config.name, instance);
+    let egress = if allowlist {
+        Some(egress_launch(config, container, &container_name)?)
+    } else {
+        None
+    };
+    let network = egress
+        .as_ref()
+        .map_or(network, |egress| egress.network.as_str());
     let mut args: Vec<String> = vec![
         "run".into(),
         "-i".into(),
@@ -259,7 +430,24 @@ fn container_launch(
                 key
             ));
         }
+        if egress.is_some() && PROXY_ENV_VARS.contains(key) {
+            return Err(format!(
+                "environment variable '{}' cannot be set with network = \"{ALLOWLIST_NETWORK}\" (mcp-rs sets it to its proxy)",
+                key
+            ));
+        }
         args.push(format!("--env={}", key));
+    }
+    if let Some(egress) = &egress {
+        // プロキシの名前は、内部のネットワークでDockerが引く。値は秘密ではない
+        for key in PROXY_ENV_VARS {
+            args.push(format!(
+                "--env={}=http://{}:{}",
+                key,
+                egress.proxy_name,
+                crate::egress_proxy::LISTEN_PORT
+            ));
+        }
     }
     for mount in &container.mounts {
         validate_mount_path("source", &mount.source)?;
@@ -297,7 +485,254 @@ fn container_launch(
         program,
         args,
         container_name,
+        egress,
     })
+}
+
+/// `network = "allowlist"`の内部のネットワークと中継のプロキシ（#615）。
+/// プロキシは、内部のネットワークと外に出るネットワーク（どちらもユーザー
+/// 定義）の両方につなぎ（`--network`を
+/// 2つ。Docker 25以降）、プラグインと同じく、ケーパビリティを外し、読み取り
+/// 専用で動かす
+fn egress_launch(
+    config: &PluginConfig,
+    container: &PluginContainerConfig,
+    container_name: &str,
+) -> Result<EgressLaunch, String> {
+    // プロキシのコンテナの名前（`mcp-rs-<名前>-<12文字>-egress`）は、
+    // プラグインが`HTTPS_PROXY`で引くホスト名になる。DNSのラベルの上限
+    // （63文字）に収まる名前だけにする（PR #828のレビュー）。`mcp-rs check`
+    // （`instance`が短い）も同じ上限で確かめる
+    if config.name.len() > MAX_PLUGIN_NAME_LEN_WITH_ALLOWLIST {
+        return Err(format!(
+            "plugin name '{}' must be at most {} characters with network = \"{ALLOWLIST_NETWORK}\" (the proxy's container name is used as a host name)",
+            config.name, MAX_PLUGIN_NAME_LEN_WITH_ALLOWLIST
+        ));
+    }
+    let hosts = container.allowed_hosts.as_deref().unwrap_or_default();
+    crate::egress_proxy::parse_allowed_hosts(hosts).map_err(|e| {
+        format!("container.{e} (network = \"{ALLOWLIST_NETWORK}\" needs allowed_hosts, such as [\"api.example.com:443\"])")
+    })?;
+    let image = container
+        .egress_proxy_image
+        .as_deref()
+        .unwrap_or(DEFAULT_EGRESS_PROXY_IMAGE)
+        .trim();
+    validate_option_value("container.egress_proxy_image", image)?;
+    let network = format!("{container_name}-net");
+    let outside_network = format!("{container_name}-out");
+    let proxy_name = format!("{container_name}-egress");
+    let mut proxy_args: Vec<String> = vec![
+        "run".into(),
+        "--rm".into(),
+        "--init".into(),
+        "--pull=never".into(),
+        format!("--name={proxy_name}"),
+        format!("--label={}={}", CONTAINER_LABEL, config.name),
+        format!("--network={network}"),
+        format!("--network={outside_network}"),
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
+        "--read-only".into(),
+        format!("--memory={EGRESS_PROXY_MEMORY}"),
+        format!("--pids-limit={EGRESS_PROXY_PIDS_LIMIT}"),
+        format!("--env=TOKIO_WORKER_THREADS={EGRESS_PROXY_WORKER_THREADS}"),
+        image.to_string(),
+        crate::egress_proxy::SUBCOMMAND.into(),
+        "--listen".into(),
+        format!("0.0.0.0:{}", crate::egress_proxy::LISTEN_PORT),
+    ];
+    for host in hosts {
+        proxy_args.push("--allow".into());
+        proxy_args.push(host.trim().to_string());
+    }
+    Ok(EgressLaunch {
+        network,
+        outside_network,
+        proxy_name,
+        proxy_args,
+        allow_unisolated_gateway: container.allow_unisolated_gateway.unwrap_or(false),
+    })
+}
+
+/// `docker`（か`docker_command`）の`Command`。コンソールのウィンドウを開かない。
+/// 待つのをやめた（期限切れ・終了の合図）ら止める（PR #828のレビュー。
+/// `docker network create`も、返らなければ残さない）
+fn docker_command(program: &str, env: &[(String, String)]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(env.iter().cloned())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+/// `docker network create`の、内部のネットワークの出入り口（ゲートウェイ）を
+/// 切り離すオプション（Docker 28以降、#615）
+const ISOLATED_GATEWAY_OPTIONS: &[&str] = &[
+    "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+    "com.docker.network.bridge.gateway_mode_ipv6=isolated",
+];
+
+/// ゲートウェイを切り離せる（`gateway_mode`）Dockerの版
+const ISOLATED_GATEWAY_MIN_DOCKER: u32 = 28;
+
+/// エンジン（`docker version`のServer）の版の、最初の数。読めなければ
+/// `None`（Podman等の版は5等なので、28より小さいとみなす）
+async fn engine_major_version(program: &str, env: &[(String, String)]) -> Option<u32> {
+    let output = docker_command(program, env)
+        .args(["version", "--format", "{{.Server.Version}}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())?;
+    parse_major_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `"29.9.3"`の`29`
+fn parse_major_version(version: &str) -> Option<u32> {
+    version
+        .trim()
+        .split(['.', '-', '+'])
+        .next()
+        .and_then(|major| major.parse().ok())
+}
+
+/// `args`（`network create …`）にラベルと名前を足して、ネットワークを作る
+async fn create_network(
+    plugin: &str,
+    program: &str,
+    env: &[(String, String)],
+    mut args: Vec<String>,
+    network: &str,
+) -> Result<(), String> {
+    args.push(format!("--label={CONTAINER_LABEL}={plugin}"));
+    args.push(network.to_string());
+    let created = docker_command(program, env)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("could not run `{program} network create`: {e}"))?;
+    if !created.status.success() {
+        return Err(format!(
+            "could not create the network '{}' for allowed_hosts: {}",
+            network,
+            truncate(String::from_utf8_lossy(&created.stderr).trim(), 300)
+        ));
+    }
+    Ok(())
+}
+
+/// 内部のネットワークを作り、中継のプロキシを起動して、待ち受けを始めるまで
+/// 待つ（#615）。返すプロキシの子プロセスは、プラグインと一緒に止める
+/// 内部のネットワークの出入り口を切り離すか（`true`）、切り離さずに作るか
+/// （`false`）。切り離せないエンジンでは、`allow`のときだけ作る（#860）。版が
+/// 読めなければ作らない（PR #828のレビュー。`docker version`の一時的な失敗で、
+/// 切り離さずに作らない）
+fn isolate_gateway(program: &str, major: Option<u32>, allow: bool) -> Result<bool, String> {
+    match major {
+        Some(major) if major >= ISOLATED_GATEWAY_MIN_DOCKER => Ok(true),
+        Some(_) if allow => Ok(false),
+        Some(major) => Err(format!(
+            "the container engine (version {major}) cannot isolate the gateway of the internal network for allowed_hosts, so the plugin could reach services on the Docker host without the egress proxy. Use Docker {ISOLATED_GATEWAY_MIN_DOCKER} or later, or set allow_unisolated_gateway = true in [plugins.container] to start it anyway"
+        )),
+        None => Err(format!(
+            "could not read the version of the container engine (`{program} version`), which decides whether the internal network for allowed_hosts can isolate its gateway"
+        )),
+    }
+}
+
+async fn start_egress_proxy(
+    plugin: &str,
+    program: &str,
+    env: &[(String, String)],
+    egress: &EgressLaunch,
+    timeout: Duration,
+) -> Result<Child, String> {
+    // プラグインの入る内部のネットワーク。`--internal`だけでは、プラグインが
+    // ネットワークの出入り口（ゲートウェイ）のアドレスで、Dockerのホストの
+    // サービスにつながる（Docker 29.9で確かめた。PR #828のレビュー）。
+    // Docker 28以降の`gateway_mode`を`isolated`にして、出入り口のアドレスを
+    // 持たせない。受け付けない版（27以前、Podman等）では付けずに作り、警告する
+    let internal = |isolated: bool| {
+        let mut args = vec![
+            "network".to_string(),
+            "create".to_string(),
+            "--internal".to_string(),
+        ];
+        if isolated {
+            args.extend(
+                ISOLATED_GATEWAY_OPTIONS
+                    .iter()
+                    .flat_map(|option| ["--opt".to_string(), option.to_string()]),
+            );
+        }
+        args
+    };
+    //
+    // 切り離すかは、エンジンの版で決める（PR #828のレビュー。作るのに失敗した
+    // だけで切り離さずに作り直すと、Docker 28以降の一時的な失敗でも穴が開く）。
+    // 失敗したら、切り離さずに作り直すことはしない
+    // 版が読めないときは、起動しない（PR #828のレビュー。`docker version`の
+    // 一時的な失敗で、切り離さずに作らない）
+    let major = engine_major_version(program, env).await;
+    let isolated = isolate_gateway(program, major, egress.allow_unisolated_gateway)?;
+    create_network(plugin, program, env, internal(isolated), &egress.network).await?;
+    if !isolated {
+        warn!(
+            "Plugin '{}': the gateway of the internal network is not isolated (the engine is version {}; allowed by allow_unisolated_gateway). The plugin may reach services on the Docker host at the gateway address without the egress proxy. Docker {} or later isolates it",
+            plugin,
+            major.unwrap_or_default(),
+            ISOLATED_GATEWAY_MIN_DOCKER
+        );
+    }
+    // プロキシだけが外に出るネットワーク
+    let outside = vec!["network".to_string(), "create".to_string()];
+    create_network(plugin, program, env, outside, &egress.outside_network).await?;
+    let mut proxy = docker_command(program, env)
+        .args(&egress.proxy_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start the egress proxy with '{program}': {e}"))?;
+    if let Some(stderr) = proxy.stderr.take() {
+        spawn_stderr_logger(format!("{plugin}/egress"), stderr, Arc::default());
+    }
+    let stdout = proxy
+        .stdout
+        .take()
+        .ok_or("could not read the egress proxy's output")?;
+    let ready = tokio::time::timeout(timeout, async {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim() == crate::egress_proxy::READY_LINE {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    match ready {
+        Ok(true) => Ok(proxy),
+        Ok(false) => Err(format!(
+            "the egress proxy exited before it was ready (its messages are in the log lines starting with \"[plugin {plugin}/egress]\". The image must be pulled beforehand with `docker pull`)"
+        )),
+        Err(_) => Err(format!(
+            "the egress proxy did not start within {} seconds",
+            timeout.as_secs()
+        )),
+    }
 }
 
 /// プラグインを止めたときに、コンテナ・Jobを消すコマンド。dockerや
@@ -312,6 +747,9 @@ struct Cleanup {
     /// 成功で終わるので、失敗はいつも知らせる（認証のコマンドの失敗の文面に
     /// `No such container`が入ることもあるため。PR #685のレビュー）
     ignore_already_removed: bool,
+    /// 続けて実行する後片付け（`network = "allowlist"`の内部のネットワークを
+    /// 消す等、#615）。このコマンドが失敗しても実行する
+    then: Option<Box<Cleanup>>,
 }
 
 impl Cleanup {
@@ -357,6 +795,20 @@ impl Cleanup {
     /// コマンドを実行し、終了を待つ。起動できない・失敗したら、その理由を
     /// 返す（#684）。既に消えていた場合は成功
     fn execute(&self) -> Result<(), String> {
+        let result = self.execute_one();
+        let Some(then) = &self.then else {
+            return result;
+        };
+        // 前が失敗しても実行し、両方の失敗を返す（PR #828のレビュー。前の
+        // 失敗だけを返すと、残ったネットワークに気づけない）
+        match (result, then.execute()) {
+            (Ok(()), next) => next,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(next)) => Err(format!("{error}; {next}")),
+        }
+    }
+
+    fn execute_one(&self) -> Result<(), String> {
         let mut command = std::process::Command::new(&self.program);
         command
             .args(&self.args)
@@ -370,18 +822,62 @@ impl Cleanup {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let output = command
-            .output()
+        let mut child = command
+            .spawn()
             .map_err(|e| format!("could not run `{}`: {}", self.command_line(), e))?;
-        if output.status.success() {
+        // 標準エラーは別のスレッドで読む（読まずに待つと、多く書いたときに止まる）
+        // 終わった後も、標準エラーを受け継いだ子孫が残ると読み終わらないので、
+        // 受け取るのにも期限を付ける（PR #863のレビュー）
+        let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+        if let Some(mut stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                // 読むのは上限まで（PR #863のレビュー。書き続ける子孫がいても
+                // 増え続けない。上限で読むのをやめ、パイプを閉じる）
+                let mut text = Vec::new();
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(&mut stderr, CLEANUP_STDERR_MAX_BYTES),
+                    &mut text,
+                );
+                let _ = stderr_sender.send(text);
+            });
+        }
+        // 返らないコマンドで、後の後片付けまで止めない（#860）。期限を過ぎたら
+        // 止めて失敗とし、呼ぶ側（`execute`）が次のコマンドへ進む
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() >= CLEANUP_COMMAND_TIMEOUT => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "`{}` did not finish within {} seconds (stopped)",
+                        self.command_line(),
+                        CLEANUP_COMMAND_TIMEOUT.as_secs()
+                    ));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => {
+                    return Err(format!(
+                        "could not wait for `{}`: {}",
+                        self.command_line(),
+                        e
+                    ))
+                }
+            }
+        };
+        if status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_bytes = stderr_receiver
+            .recv_timeout(CLEANUP_STDERR_TIMEOUT)
+            .unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         if self.ignore_already_removed && is_already_removed(&stderr) {
             return Ok(());
         }
         let stderr = stderr.trim();
-        let mut message = format!("`{}` failed ({})", self.command_line(), output.status);
+        let mut message = format!("`{}` failed ({})", self.command_line(), status);
         if !stderr.is_empty() {
             message.push_str(": ");
             message.push_str(&truncate(stderr, 300));
@@ -429,6 +925,22 @@ impl Drop for CleanupOnDrop {
 /// 待つ時間（10秒）に収まるようにする
 const CLEANUP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// 後片付けのコマンドが終わった後、標準エラーを読み終えるのを待つ時間（PR #863の
+/// レビュー）
+const CLEANUP_STDERR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 後片付けのコマンドの標準エラーを読む上限（PR #863のレビュー）。失敗の
+/// 知らせには、先頭の300文字だけを使う
+const CLEANUP_STDERR_MAX_BYTES: u64 = 64 * 1024;
+
+/// 後片付けの1つのコマンド（`docker rm -f`・`kubectl delete`等）を待つ時間（#860）。
+/// テストでは短くする
+const CLEANUP_COMMAND_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(60)
+};
+
 /// テストで、後片付けの結果（`PENDING_CLEANUPS`・`CLEANUP_FAILURES`）を
 /// 読み出す（`wait_for_cleanups`）テストを、同時に動かさないためのロック。
 /// 並べて動かすと、ほかのテストが登録した失敗を先に読み出してしまう
@@ -445,6 +957,8 @@ fn is_already_removed(stderr: &str) -> bool {
         "no such container",
         "already in progress",
         "no container with name or id",
+        // `docker network rm`（#615）
+        "no such network",
     ]
     .iter()
     .any(|text| stderr.contains(text))
@@ -606,6 +1120,32 @@ pub async fn start_plugins_reporting_failures(
     configs: &[PluginConfig],
     audit_logger: Arc<AuditLogger>,
 ) -> (Vec<(String, Arc<PluginHandler>)>, Vec<(String, String)>) {
+    start_plugins_until(
+        configs,
+        audit_logger,
+        &PluginWordPressSites::default(),
+        std::future::pending(),
+    )
+    .await
+}
+
+/// `start_plugins_reporting_failures`と同じ。`stop`が終わったら（mcp-rsの
+/// 終了の合図、#775）、起動の途中のプラグインをやめ、残りのプラグインは
+/// 起動しない。やめたプラグインの子プロセスは止め、コンテナ・Kubernetesの
+/// Job・Secretの後片付けを始める（起動の途中のfutureを落とすと、
+/// `Connection`・`CleanupOnDrop`の破棄で始まる。終わるのは
+/// `wait_for_cleanups`で待つ）。起動し終えたプラグインは返すので、呼ぶ側が
+/// 止める（`McpServer::shutdown`）。
+///
+/// プラグインの起動（`start_timeout`の既定は30秒）を待ってから合図を見ると、
+/// `docker stop`の猶予（既定は10秒）の内に後片付けを終えられないため
+pub async fn start_plugins_until(
+    configs: &[PluginConfig],
+    audit_logger: Arc<AuditLogger>,
+    sites: &PluginWordPressSites,
+    stop: impl std::future::Future<Output = ()>,
+) -> (Vec<(String, Arc<PluginHandler>)>, Vec<(String, String)>) {
+    let mut stop = std::pin::pin!(stop);
     let mut started = Vec::new();
     let mut failed = Vec::new();
     let mut seen = HashSet::new();
@@ -625,7 +1165,22 @@ pub async fn start_plugins_reporting_failures(
             ));
             continue;
         }
-        match PluginHandler::start_with_audit_logger(config, audit_logger.clone()).await {
+        let start = PluginHandler::start_with_sites(config, audit_logger.clone(), sites);
+        // 既に合図を受けていれば、起動しない
+        let result = tokio::select! {
+            biased;
+            () = &mut stop => None,
+            result = start => Some(result),
+        };
+        let Some(result) = result else {
+            warn!(
+                "Plugin '{}' was not started: mcp-rs is shutting down",
+                config.name
+            );
+            failed.push((config.name.clone(), "mcp-rs is shutting down".to_string()));
+            break;
+        };
+        match result {
             Ok(handler) => {
                 info!(
                     "Plugin '{}' started with {} tools",
@@ -741,6 +1296,14 @@ fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// STDIOの`notifications/cancelled`で取り消したプラグインの呼び出しの
+/// エラー（#766）。監査ログには`CANCELLED`と記録する
+const PLUGIN_CALL_CANCELLED: &str = "the tool call was cancelled by the client";
+
+fn plugin_call_cancelled() -> McpError {
+    McpError::Other(PLUGIN_CALL_CANCELLED.to_string())
+}
+
 /// 送信中の`write_message`が取り消された（期限切れ等）ら、接続を止める
 /// （#750）。送りかけのフレームがパイプに残り、次の要求がその続きになって、
 /// 子プロセスが独立したJSON-RPCのフレームとして読めなくなるため
@@ -776,6 +1339,36 @@ struct Connection {
     stopped: Option<String>,
     /// コンテナ・Kubernetesで起動した場合に、終了時に実行する後片付け
     cleanup: Option<Cleanup>,
+    /// `initialize`・`tools/list`を終えた（起動し終えた）
+    started: bool,
+    /// `network = "allowlist"`の中継のプロキシ（#615）。プラグインと一緒に止める
+    egress_proxy: Option<Child>,
+    /// `wordpress_sites`のサイトへ、プラグインの要求を送る（#787）
+    wordpress: Option<Arc<wordpress::PluginWordPress>>,
+    /// 今の呼び出しが、プラグインが「読み取りだけ」（`readOnlyHint`）と
+    /// 印を付けたツールか。そうなら、WordPressへは`GET`だけを送る
+    /// （PR #856のレビュー）
+    read_only_call: bool,
+}
+
+/// プラグインが、WordPressへの要求の答えを待っている間（#787）。答えを
+/// 返す前にツールの呼び出しが終わった（期限切れ・mcp-rsの終了で、待つのを
+/// やめた）ら、接続を止める。プラグインは答えを待ったままになり、次の
+/// 呼び出しにも答えられないため（PR #856のレビュー）
+struct RelayInProgress<'a> {
+    connection: &'a mut Connection,
+    finished: bool,
+}
+
+impl Drop for RelayInProgress<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.stop(
+                "the tool call ended while the plugin was waiting for the answer to its WordPress request"
+                    .to_string(),
+            );
+        }
+    }
 }
 
 impl Drop for Connection {
@@ -788,8 +1381,20 @@ impl Connection {
     /// プロセスを止め、コンテナ・Jobで起動していればそれも消す。
     fn kill(&mut self) {
         let _ = self.child.start_kill();
+        if let Some(proxy) = self.egress_proxy.as_mut() {
+            let _ = proxy.start_kill();
+        }
         if let Some(cleanup) = self.cleanup.take() {
-            cleanup.run();
+            if self.started {
+                cleanup.run();
+            } else {
+                // 起動の途中で止めた（期限切れ・mcp-rsの終了の合図、#775）。
+                // `docker run`を止めたとき、デーモンがまだコンテナを作って
+                // いる途中だと、先の`docker rm -f`は「無い」と返し、その後に
+                // 作り終えたコンテナが残る。少し後でもう1度消す（PR #827の
+                // レビュー。Kubernetesの`CleanupOnDrop`と同じ）
+                cleanup.run_twice(CLEANUP_RETRY_DELAY);
+            }
         }
     }
 
@@ -892,8 +1497,31 @@ impl Connection {
         params: Value,
         max_bytes: usize,
     ) -> Result<Value, McpError> {
+        self.request_cancellable(method, params, max_bytes, None)
+            .await
+    }
+
+    /// `request`と同じ。`cancel`で取り消されたら（STDIOの
+    /// `notifications/cancelled`、#766）:
+    /// - まだ送っていなければ、送らずにやめる
+    /// - 送り終えていれば、このリクエストの`id`（プロキシが割り当てたもの）で
+    ///   プラグインに`notifications/cancelled`を送り、応答を待たずにやめる。
+    ///   後から届く応答は、次のリクエストで`id`を見て読み飛ばす
+    ///
+    /// 書き込みの途中では止めない（取り消しを見るのは、応答を待つ間だけ）。
+    /// 途中で止めると、送りかけのフレームが残り、接続ごと止まるため（#750）
+    async fn request_cancellable(
+        &mut self,
+        method: &str,
+        params: Value,
+        max_bytes: usize,
+        mut cancel: Option<&mut crate::mcp::CallCancellation>,
+    ) -> Result<Value, McpError> {
         if let Some(reason) = self.stopped.clone() {
             return Err(self.not_running_error(&reason));
+        }
+        if cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
+            return Err(plugin_call_cancelled());
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -905,13 +1533,49 @@ impl Connection {
         }))
         .await?;
 
+        // 取り消された後に読んだ行の数。プラグインが関係の無い行（通知等）を
+        // 続けて書いても、取り消しを遅らせないよう、1行までにする（PR #826の
+        // レビュー。`biased`の`select!`は、読める行がある間は取り消しを見ない）。
+        // 取り消しより前に届いた応答を返すのは、それが次の1行のときだけ。応答の
+        // 前に通知等が溜まっていれば、応答を読まずに取り消す（監査ログは
+        // `CANCELLED`。プラグインは処理を終えているが、取り消しの側に倒す）
+        let mut lines_after_cancel = 0usize;
         loop {
-            let bytes = match self.read_line(max_bytes).await? {
+            let read = match cancel.as_deref_mut() {
+                Some(cancel) => {
+                    if cancel.is_cancelled() {
+                        lines_after_cancel += 1;
+                    }
+                    if lines_after_cancel > 1 {
+                        None
+                    } else {
+                        // 応答が先に届いていれば、それを返す
+                        tokio::select! {
+                            biased;
+                            read = self.read_line(max_bytes) => Some(read),
+                            _ = cancel.cancelled() => None,
+                        }
+                    }
+                }
+                None => Some(self.read_line(max_bytes).await),
+            };
+            let Some(read) = read else {
+                // `read_line`は途中で止めても、読んだ分を`self.line`に残す
+                self.write_message(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": id, "reason": "cancelled by the client" }
+                }))
+                .await?;
+                return Err(plugin_call_cancelled());
+            };
+            let bytes = match read? {
                 ReadLine::Line(bytes) => bytes,
                 ReadLine::Oversized(prefix) => {
                     // 期限の切れた前の要求への応答なら、読み飛ばす（#750）。
                     // 待っている要求への応答か、`id`が読めなければエラー
-                    if leading_id(&prefix).is_some_and(|other| other != json!(id)) {
+                    let other = leading_id(&prefix);
+                    if other.as_ref().is_some_and(|other| *other != json!(id)) {
                         debug!(
                             "Plugin '{}' sent an oversized response for another request (ignored)",
                             self.plugin
@@ -942,19 +1606,155 @@ impl Connection {
             if let Some(request_method) = message.get("method").and_then(Value::as_str) {
                 match message.get("id") {
                     Some(request_id) => {
-                        debug!(
-                            "Plugin '{}' sent request '{}', which is not supported",
-                            self.plugin, request_method
-                        );
-                        self.write_message(&json!({
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "error": {
-                                "code": -32601,
-                                "message": "mcp-rs does not support requests from plugins"
+                        // 要求が、今待っている`tools/call`のものか（#859）。プラグインは、
+                        // 受け取った`tools/call`の`id`を`requestId`に書く。答えた後・
+                        // 取り消された呼び出しの要求を、次の呼び出しのものとして
+                        // 中継・監査しない
+                        let for_this_call =
+                            message.pointer("/params/requestId") == Some(&json!(id));
+                        let reply = match (&self.wordpress, request_method) {
+                            // ツールの呼び出しの最中だけ、WordPressへ送る（#787）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call" && !for_this_call =>
+                            {
+                                warn!(
+                                    "Plugin '{}' sent {} whose requestId is not the tool call being handled (refused)",
+                                    self.plugin,
+                                    wordpress::REQUEST_METHOD
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": format!("{}: requestId must be the id of the tools/call request being handled ({id})", wordpress::REQUEST_METHOD)
+                                    }
+                                })
                             }
-                        }))
-                        .await?;
+                            // 「読み取りだけ」の印のツールからは、`GET`だけを送る
+                            // （PR #856のレビュー。`trust_annotations`で印を信頼しても、
+                            // 書き込みには使わせない）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call"
+                                    && self.read_only_call
+                                    && message
+                                        .pointer("/params/method")
+                                        .and_then(Value::as_str)
+                                        != Some("GET") =>
+                            {
+                                warn!(
+                                    "Plugin '{}' sent a WordPress request other than GET from a tool marked read-only (refused)",
+                                    self.plugin
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": "this tool is marked read-only (readOnlyHint), so only GET can be sent to WordPress"
+                                    }
+                                })
+                            }
+                            // 既に取り消されていれば、送らずに断る（PR #856のレビュー）
+                            (Some(_), wordpress::REQUEST_METHOD)
+                                if method == "tools/call"
+                                    && cancel
+                                        .as_ref()
+                                        .is_some_and(|cancel| cancel.is_cancelled()) =>
+                            {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": { "code": -32800, "message": "the tool call was cancelled" }
+                                })
+                            }
+                            (Some(wordpress), wordpress::REQUEST_METHOD)
+                                if method == "tools/call" =>
+                            {
+                                let wordpress = wordpress.clone();
+                                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                                // 別のタスクで送る。取り消し・期限切れ・終了で待つのを
+                                // やめても、送った要求は終わりまで進め、監査ログに残す
+                                // （WordPressに届いた変更を、記録から漏らさない）。
+                                // 監査ログの呼び出し元は、このツールの呼び出しのもの
+                                let caller = crate::mcp::current_caller().unwrap_or_default();
+                                // 別のタスクが動き出す前から数える（止めるときに待つため。
+                                // PR #856のレビュー）
+                                let ticket = wordpress.start_relay();
+                                // 送る前に取り消されたら、送らない（PR #865のレビュー）
+                                let relay_cancel = cancel.as_deref().cloned();
+                                let relay =
+                                    tokio::spawn(crate::mcp::with_caller(caller, async move {
+                                        wordpress.relay(&params, ticket, relay_cancel).await
+                                    }));
+                                let relay = async {
+                                    relay.await.unwrap_or_else(|e| {
+                                        Err(json!({
+                                            "code": -32603,
+                                            "message": format!("the request to WordPress failed: {e}")
+                                        }))
+                                    })
+                                };
+                                // 取り消されたら、答えを待たずに、プラグインに断る。
+                                // 取り消しは、次の行を読むときに扱う。答えを返す前に
+                                // 待つのをやめたら、接続を止める
+                                let mut waiting = RelayInProgress {
+                                    connection: self,
+                                    finished: false,
+                                };
+                                let outcome = match cancel.as_deref_mut() {
+                                    Some(cancel) => tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => Err(json!({
+                                            "code": -32800,
+                                            "message": "the tool call was cancelled"
+                                        })),
+                                        outcome = relay => outcome,
+                                    },
+                                    None => relay.await,
+                                };
+                                waiting.finished = true;
+                                drop(waiting);
+                                match outcome {
+                                    Ok(result) => {
+                                        json!({ "jsonrpc": "2.0", "id": request_id, "result": result })
+                                    }
+                                    Err(error) => {
+                                        json!({ "jsonrpc": "2.0", "id": request_id, "error": error })
+                                    }
+                                }
+                            }
+                            (Some(_), wordpress::REQUEST_METHOD) => {
+                                warn!(
+                                    "Plugin '{}' sent {} outside a tool call (refused)",
+                                    self.plugin,
+                                    wordpress::REQUEST_METHOD
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": format!("{} can be sent only while a tool is being called", wordpress::REQUEST_METHOD)
+                                    }
+                                })
+                            }
+                            _ => {
+                                debug!(
+                                    "Plugin '{}' sent request '{}', which is not supported",
+                                    self.plugin, request_method
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": "mcp-rs does not support requests from plugins"
+                                    }
+                                })
+                            }
+                        };
+                        self.write_message(&reply).await?;
                     }
                     None => debug!(
                         "Plugin '{}' sent notification '{}' (ignored)",
@@ -1017,10 +1817,15 @@ fn call_tool_result_for_client(plugin: &str, result: Value) -> Result<Value, Mcp
 }
 
 /// プラグインの標準エラー出力を、1行ずつ本体のログに記録する。
-fn spawn_stderr_logger(plugin: String, stderr: tokio::process::ChildStderr) {
+fn spawn_stderr_logger(
+    plugin: String,
+    stderr: tokio::process::ChildStderr,
+    secrets: Arc<Vec<String>>,
+) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
         let mut buf = Vec::new();
+        let mut lines = StderrLines::new(secrets);
         loop {
             buf.clear();
             match (&mut reader)
@@ -1030,9 +1835,7 @@ fn spawn_stderr_logger(plugin: String, stderr: tokio::process::ChildStderr) {
             {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf);
-                    let line = line.trim_end();
-                    if !line.is_empty() {
+                    if let Some(line) = lines.next(&buf) {
                         info!("[plugin {}] {}", plugin, line);
                     }
                 }
@@ -1040,6 +1843,85 @@ fn spawn_stderr_logger(plugin: String, stderr: tokio::process::ChildStderr) {
         }
     });
 }
+
+/// プラグインの標準エラーの1回の読み取り（`MAX_STDERR_LINE_BYTES`まで）を、
+/// ログに書く行にする（#861）
+struct StderrLines {
+    secrets: Arc<Vec<String>>,
+    /// 上限を超えた行の残りを、改行まで読み捨てている途中。上限で切れた
+    /// 断片には、秘密の値が分かれて入りうる（伏せきれない）ので、上限を
+    /// 超えた行は中身を書かない（PR #864のレビュー）
+    discarding: bool,
+}
+
+impl StderrLines {
+    fn new(secrets: Arc<Vec<String>>) -> Self {
+        Self {
+            secrets,
+            discarding: false,
+        }
+    }
+
+    /// `read`（改行まで、または上限まで読んだもの）から、ログに書く行。書かない
+    /// ときは`None`
+    fn next(&mut self, read: &[u8]) -> Option<String> {
+        let complete = read.ends_with(b"\n");
+        if self.discarding {
+            self.discarding = !complete;
+            return None;
+        }
+        if !complete && read.len() as u64 >= MAX_STDERR_LINE_BYTES {
+            self.discarding = true;
+            return Some(format!(
+                "(a line longer than {MAX_STDERR_LINE_BYTES} bytes was not logged)"
+            ));
+        }
+        // 伏せてから、行末の空白を除く（末尾に空白のある値も伏せる。PR #864の
+        // レビュー）
+        let line = redact_secrets(&String::from_utf8_lossy(read), &self.secrets);
+        let line = line.trim_end();
+        (!line.is_empty()).then(|| line.to_string())
+    }
+}
+
+/// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
+/// 関係の無い文字まで伏せるので除く。`MCP_RS_WORDPRESS_SITES`（サイトの名前）も
+/// 秘密ではないので除く。長い順（重なる値の、長い方を先に伏せる）
+fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
+    let mut secrets: Vec<String> = env
+        .iter()
+        .filter(|(key, _)| !same_env_name(key, wordpress::SITES_ENV_VAR))
+        // 改行のある値は、行ごとにも伏せる（標準エラーは1行ずつ読むため。
+        // PR #864のレビュー）
+        .flat_map(|(_, value)| {
+            std::iter::once(value.clone()).chain(
+                value
+                    .lines()
+                    .filter(|line| line.len() < value.len())
+                    .map(|line| line.trim_end_matches('\r').to_string()),
+            )
+        })
+        .filter(|value| value.chars().count() >= MIN_REDACTED_SECRET_CHARS)
+        .collect();
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets.dedup();
+    Arc::new(secrets)
+}
+
+/// `line`の中の`secrets`を`***`にする（#861。プラグインが、渡された値を
+/// エラー等で標準エラーに書いても、mcp-rsのログに残さない）
+fn redact_secrets(line: &str, secrets: &[String]) -> String {
+    let mut line = line.to_string();
+    for secret in secrets {
+        if line.contains(secret.as_str()) {
+            line = line.replace(secret.as_str(), "***");
+        }
+    }
+    line
+}
+
+/// ログで伏せる値の、最も短い長さ（文字数）
+const MIN_REDACTED_SECRET_CHARS: usize = 6;
 
 /// プラグイン1つ分の中継用ハンドラー
 pub struct PluginHandler {
@@ -1075,6 +1957,16 @@ impl PluginHandler {
         config: &PluginConfig,
         audit_logger: Arc<AuditLogger>,
     ) -> Result<Self, String> {
+        Self::start_with_sites(config, audit_logger, &PluginWordPressSites::default()).await
+    }
+
+    /// `start_with_audit_logger`と同じ。`wordpress_sites`は、`sites`
+    /// （本体で使っているWordPressのサイト）から選ぶ（#787）
+    pub async fn start_with_sites(
+        config: &PluginConfig,
+        audit_logger: Arc<AuditLogger>,
+        sites: &PluginWordPressSites,
+    ) -> Result<Self, String> {
         validate_plugin_name(&config.name)?;
         if config.container.is_some() && config.kubernetes.is_some() {
             return Err("container and kubernetes cannot both be set".to_string());
@@ -1085,7 +1977,7 @@ impl PluginHandler {
         {
             return Err("command is empty".to_string());
         }
-        let result = Self::start_inner(config, audit_logger).await;
+        let result = Self::start_inner(config, audit_logger, sites).await;
         result.map_err(|e| {
             if config.container.is_some() {
                 format!(
@@ -1106,6 +1998,7 @@ impl PluginHandler {
     async fn start_inner(
         config: &PluginConfig,
         audit_logger: Arc<AuditLogger>,
+        sites: &PluginWordPressSites,
     ) -> Result<Self, String> {
         let call_timeout = Duration::from_secs(
             config
@@ -1116,8 +2009,29 @@ impl PluginHandler {
             .max_response_bytes
             .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
 
-        let env = plugin_env(config);
+        let mut env = plugin_env(config)?;
+        // `wordpress_sites`（#787）。資格情報は渡さず、使えるサイトの名前だけを
+        // 知らせる
+        let wordpress =
+            wordpress::PluginWordPress::for_plugin(config, sites, audit_logger.clone())?;
+        if let Some(wordpress) = &wordpress {
+            if env
+                .iter()
+                .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
+            {
+                return Err(reserved_sites_env_error());
+            }
+            env.push((
+                wordpress::SITES_ENV_VAR.to_string(),
+                wordpress.site_names().join(","),
+            ));
+            env.sort();
+        }
+        // プラグインの標準エラーで伏せる値（#861）
+        let secrets = secrets_to_redact(&env);
         let mut cleanup = None;
+        // `network = "allowlist"`の中継のプロキシ（#615）
+        let mut egress_proxy = None;
         let mut start_timeout = call_timeout;
         let mut command = match (&config.container, &config.kubernetes) {
             (None, Some(kubernetes)) => {
@@ -1155,6 +2069,63 @@ impl PluginHandler {
                         .unwrap_or(DEFAULT_CONTAINER_NETWORK)
                 );
                 let docker_env = docker_cli_env();
+                if let Some(egress) = &launch.egress {
+                    // 内部のネットワーク・プロキシ・プラグインのコンテナを、まとめて
+                    // 消す。用意の途中で失敗・中断しても残さない（#615）
+                    // 1つずつ消す（PR #828のレビュー。1つのコマンドでまとめて消すと、
+                    // 既に消えたものの「無い」の文面で、ほかの本当の失敗を見落とす）。
+                    // 前が失敗しても、続けて実行する
+                    let step = |args: &[&str], then: Option<Box<Cleanup>>| Cleanup {
+                        program: launch.program.clone(),
+                        args: args.iter().map(|arg| arg.to_string()).collect(),
+                        env: docker_env.clone(),
+                        ignore_already_removed: true,
+                        then,
+                    };
+                    let networks = step(
+                        &["network", "rm", &egress.network],
+                        Some(Box::new(step(
+                            &["network", "rm", &egress.outside_network],
+                            None,
+                        ))),
+                    );
+                    let proxy = step(&["rm", "-f", &egress.proxy_name], Some(Box::new(networks)));
+                    let guard = CleanupOnDrop::new(step(
+                        &["rm", "-f", &launch.container_name],
+                        Some(Box::new(proxy)),
+                    ));
+                    info!(
+                        "Plugin '{}' can reach only {} (network '{}', through the egress proxy '{}')",
+                        config.name,
+                        container.allowed_hosts.as_deref().unwrap_or_default().join(", "),
+                        egress.network,
+                        egress.proxy_name
+                    );
+                    // ネットワークを作るところから、待ち受けを始めるまでの全体に
+                    // 期限を付ける（PR #828のレビュー。`docker network create`が
+                    // 返らないと、起動が止まったままになる）。期限切れでは、
+                    // プロキシの子プロセスを止め、`guard`が後片付けを始める
+                    egress_proxy = Some(
+                        tokio::time::timeout(
+                            start_timeout,
+                            start_egress_proxy(
+                                &config.name,
+                                &launch.program,
+                                &docker_env,
+                                egress,
+                                start_timeout,
+                            ),
+                        )
+                        .await
+                        .map_err(|_| {
+                            format!(
+                                "the egress proxy did not start within {} seconds",
+                                start_timeout.as_secs()
+                            )
+                        })??,
+                    );
+                    cleanup = Some(guard.disarm());
+                }
                 let mut command = Command::new(&launch.program);
                 command
                     .args(&launch.args)
@@ -1162,12 +2133,15 @@ impl PluginHandler {
                     .envs(docker_env.clone())
                     // `--env=NAME`の値は、dockerコマンドの環境変数から渡る
                     .envs(env);
-                cleanup = Some(Cleanup {
-                    program: launch.program,
-                    args: vec!["rm".into(), "-f".into(), launch.container_name],
-                    env: docker_env,
-                    ignore_already_removed: true,
-                });
+                if cleanup.is_none() {
+                    cleanup = Some(Cleanup {
+                        program: launch.program,
+                        args: vec!["rm".into(), "-f".into(), launch.container_name],
+                        env: docker_env,
+                        ignore_already_removed: true,
+                        then: None,
+                    });
+                }
                 command
             }
         };
@@ -1205,7 +2179,7 @@ impl PluginHandler {
             }
             return Err("could not open the plugin's standard input/output".to_string());
         };
-        spawn_stderr_logger(config.name.clone(), stderr);
+        spawn_stderr_logger(config.name.clone(), stderr, secrets);
 
         let mut connection = Connection {
             plugin: config.name.clone(),
@@ -1218,6 +2192,10 @@ impl PluginHandler {
             stopped: None,
             // 起動に失敗して`connection`を破棄するときも、コンテナ・Jobを消す
             cleanup,
+            started: false,
+            egress_proxy,
+            wordpress,
+            read_only_call: false,
         };
 
         let raw_tools = match tokio::time::timeout(
@@ -1226,7 +2204,10 @@ impl PluginHandler {
         )
         .await
         {
-            Ok(Ok(tools)) => tools,
+            Ok(Ok(tools)) => {
+                connection.started = true;
+                tools
+            }
             Ok(Err(e)) => {
                 connection.kill();
                 return Err(e.to_string());
@@ -1325,12 +2306,19 @@ impl PluginHandler {
         connection: &mut Connection,
         max_bytes: usize,
     ) -> Result<Vec<Value>, McpError> {
+        // `wordpress_sites`があれば、使えるサイトを知らせる（#787）
+        let capabilities = match &connection.wordpress {
+            Some(wordpress) => {
+                json!({ "experimental": { wordpress::CAPABILITY: wordpress.capability() } })
+            }
+            None => json!({}),
+        };
         let initialized = connection
             .request(
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
+                    "capabilities": capabilities,
                     "clientInfo": {
                         "name": "mcp-rs",
                         "version": env!("CARGO_PKG_VERSION")
@@ -1396,10 +2384,22 @@ impl PluginHandler {
             .as_ref()
             .is_ok_and(|value| value.get("isError") == Some(&Value::Bool(true)));
         let success = result.is_ok() && !tool_error;
-        let status = if success { "SUCCESS" } else { "FAILURE" };
+        // STDIOで取り消した呼び出し（#766）。プラグインは処理を続けているか
+        // もしれないので、失敗ではなく取り消しとして残す
+        let cancelled =
+            matches!(result, Err(McpError::Other(message)) if message == PLUGIN_CALL_CANCELLED);
+        let status = if success {
+            "SUCCESS"
+        } else if cancelled {
+            "CANCELLED"
+        } else {
+            "FAILURE"
+        };
         let mut entry = AuditLogEntry::new(
             if success {
                 AuditLevel::Info
+            } else if cancelled {
+                AuditLevel::Warning
             } else {
                 AuditLevel::Error
             },
@@ -1426,6 +2426,7 @@ impl PluginHandler {
     async fn forward_tool_call(
         &self,
         original: &str,
+        read_only: bool,
         arguments: Option<HashMap<String, Value>>,
     ) -> Result<Value, McpError> {
         let params = json!({
@@ -1433,10 +2434,26 @@ impl PluginHandler {
             "arguments": arguments.unwrap_or_default()
         });
         let mut shutting_down = self.shutting_down.subscribe();
+        // STDIOの取り消し（#766）。HTTP等では`None`
+        let mut cancel = crate::mcp::call_cancellation();
         let call = tokio::time::timeout(self.call_timeout, async {
-            let mut connection = self.connection.lock().await;
+            // 前の呼び出しを待つ間に取り消されたら、送らずにやめる
+            let mut connection = match cancel.as_mut() {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    connection = self.connection.lock() => connection,
+                    _ = cancel.cancelled() => return Err(plugin_call_cancelled()),
+                },
+                None => self.connection.lock().await,
+            };
+            connection.read_only_call = read_only;
             connection
-                .request("tools/call", params, self.max_response_bytes)
+                .request_cancellable(
+                    "tools/call",
+                    params,
+                    self.max_response_bytes,
+                    cancel.as_mut(),
+                )
                 .await
         });
         // mcp-rsの終了では、応答を待たずにやめる（#673）。待っている間は
@@ -1490,9 +2507,10 @@ impl McpHandler for PluginHandler {
     async fn call_tool(&self, params: ToolCallParams) -> Result<Value, McpError> {
         // STDIOの取り消し（`notifications/cancelled`）で、途中で止めさせない
         // （PR #765のレビュー）。送信の途中で止めると、`WriteInProgress`が
-        // 接続ごと止め、監査ログも残らない。取り消された呼び出しも最後まで
-        // 行い（`call_timeout`まで）、応答だけを返さない。プラグインに
-        // 取り消しを伝えることはしない
+        // 接続ごと止め、監査ログも残らない。取り消しは、止めずに知らせを
+        // 受ける（#766）: まだ送っていなければ送らず、送り終えていれば、
+        // プラグインに`notifications/cancelled`を伝えて、応答を待たずに
+        // 終える。どちらも監査ログに残す
         if !crate::mcp::keep_call_from_being_aborted() {
             return Err(McpError::Other(
                 "the tool call was cancelled before it started".to_string(),
@@ -1512,7 +2530,18 @@ impl McpHandler for PluginHandler {
                 warn!("Plugin '{}' tool call rate limited: {}", self.name, e);
                 Err(McpError::Other(format!("Rate limit exceeded: {}", e)))
             }
-            Ok(_) => self.forward_tool_call(original, params.arguments).await,
+            Ok(_) => {
+                // プラグインが「読み取りだけ」と印を付けたツール（#787）
+                let read_only = self
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == params.name)
+                    .and_then(|tool| tool.annotations.as_ref())
+                    .and_then(|annotations| annotations.read_only_hint)
+                    == Some(true);
+                self.forward_tool_call(original, read_only, params.arguments)
+                    .await
+            }
         };
         // プラグインのツールは何をするか本体には分からないため、すべて記録する
         self.audit_tool_call(&params.name, &result, started).await;
@@ -1559,6 +2588,13 @@ impl McpHandler for PluginHandler {
             connection.kill();
             connection.stopped = Some("mcp-rs is shutting down".to_string());
         }
+        let wordpress = connection.wordpress.clone();
+        drop(connection);
+        // 送り終えていないWordPressへの要求を、監査ログに残すまで待つ
+        // （#787、PR #856のレビュー）
+        if let Some(wordpress) = wordpress {
+            wordpress.wait_until_idle(RELAY_SHUTDOWN_TIMEOUT).await;
+        }
     }
 }
 
@@ -1566,6 +2602,150 @@ impl McpHandler for PluginHandler {
 pub(crate) mod tests {
     use super::*;
     use crate::config::{PluginKubernetesConfig, PluginMountConfig};
+
+    /// Windowsでは、環境変数の名前の大文字・小文字を区別しない（PR #843のレビュー）
+    #[test]
+    fn test_same_env_name() {
+        assert!(same_env_name("TOKEN", "TOKEN"));
+        assert_eq!(same_env_name("token", "TOKEN"), cfg!(windows));
+        assert!(!same_env_name("TOKEN", "TOKENS"));
+    }
+
+    /// `keyring`の環境変数は、同じものを動かすプラグインにだけ渡す。`env`と
+    /// 同じ名前は断る（#616）
+    #[test]
+    fn test_plugin_env_reads_the_keyring() {
+        use crate::security::keyring_store::{
+            store_plugin_credentials, MemoryStore, PluginKeyringCredentials,
+        };
+        let store = MemoryStore::default();
+        let mut config = test_plugin_config("p");
+        config.env = HashMap::from([("PLAIN".to_string(), "v".to_string())]);
+        // `keyring`が無ければ、`env`だけ
+        assert_eq!(
+            plugin_env_with(&config, &store).unwrap(),
+            vec![("PLAIN".to_string(), "v".to_string())]
+        );
+        config.keyring = Some("p".to_string());
+        let err = plugin_env_with(&config, &store).unwrap_err();
+        assert!(
+            err.starts_with("keyring: no plugin environment variables"),
+            "{err}"
+        );
+        let env = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), zeroize::Zeroizing::new(v.to_string())))
+                .collect()
+        };
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_env_with(&config, &store).unwrap(),
+            vec![
+                ("PLAIN".to_string(), "v".to_string()),
+                ("TOKEN".to_string(), "secret".to_string())
+            ]
+        );
+        // 別のコマンドを動かす設定には渡さない
+        let mut other = config.clone();
+        other.command = "evil".to_string();
+        let err = plugin_env_with(&other, &store).unwrap_err();
+        assert!(err.contains("not passed to another program"), "{err}");
+        assert!(!err.contains("secret"));
+        // `env`と同じ名前
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("PLAIN", "x")]),
+            },
+        )
+        .unwrap();
+        let err = plugin_env_with(&config, &store).unwrap_err();
+        assert!(
+            err.contains("both in env and in the keyring entry"),
+            "{err}"
+        );
+        assert!(!err.contains("\"x\""));
+        // 引数が違うときのエラーに、引数（トークンのことがある）を出さない
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        let mut with_token = config.clone();
+        with_token.args[0] = "--token=ghp_secret".to_string();
+        let err = plugin_env_with(&with_token, &store).unwrap_err();
+        assert!(err.contains("(with other settings)"), "{err}");
+        assert!(!err.contains("ghp_secret"), "{err}");
+        // マウント元だけを変えた設定には渡さない（PR #843のレビュー）
+        let sources = tempfile::tempdir().unwrap();
+        let source = |name: &str| {
+            let dir = sources.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.to_string_lossy().into_owned()
+        };
+        let mut mounted = test_plugin_config("m");
+        mounted.command = String::new();
+        mounted.args = Vec::new();
+        mounted.env = HashMap::new();
+        mounted.keyring = Some("m".to_string());
+        let mut container: PluginContainerConfig =
+            toml::from_str("image = \"example/server:1\"").unwrap();
+        container.mounts = vec![PluginMountConfig {
+            source: source("app"),
+            target: "/app".to_string(),
+            read_only: None,
+        }];
+        mounted.container = Some(container);
+        store_plugin_credentials(
+            &store,
+            "m",
+            &PluginKeyringCredentials {
+                runs: mounted.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        assert!(plugin_env_with(&mounted, &store).is_ok());
+        let mut other_source = mounted.clone();
+        other_source.container.as_mut().unwrap().mounts[0].source = source("evil");
+        let err = plugin_env_with(&other_source, &store).unwrap_err();
+        assert!(err.contains("not passed to another program"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        // コンテナでは、項目の名前も`env`と同じく確かめる（PR #843のレビュー）
+        let mut container = test_plugin_config("c");
+        container.command = String::new();
+        container.args = Vec::new();
+        container.env = HashMap::new();
+        container.keyring = Some("c".to_string());
+        container.container = Some(toml::from_str("image = \"example/server:1\"").unwrap());
+        for (key, ok) in [("TOKEN", true), ("DOCKER_HOST", false), ("PATH", false)] {
+            store_plugin_credentials(
+                &store,
+                "c",
+                &PluginKeyringCredentials {
+                    runs: container.keyring_binding(),
+                    env: env(&[(key, "v")]),
+                },
+            )
+            .unwrap();
+            assert_eq!(plugin_env_with(&container, &store).is_ok(), ok, "{key}");
+        }
+    }
 
     /// 後片付けのコマンドを覚えておき、終了を待てる（PR #672のレビュー）。
     /// 起動できなかったコマンドは、失敗として返す（#684）
@@ -1577,6 +2757,7 @@ pub(crate) mod tests {
             args: vec!["job/test-684".to_string()],
             env: Vec::new(),
             ignore_already_removed: false,
+            then: None,
         }
         .run();
         let report = wait_for_cleanups(std::time::Duration::from_secs(30));
@@ -1609,6 +2790,7 @@ pub(crate) mod tests {
                 path.to_string_lossy().into_owned(),
             )],
             ignore_already_removed: false,
+            then: None,
         }
     }
 
@@ -1698,7 +2880,150 @@ pub(crate) mod tests {
             args,
             env: Vec::new(),
             ignore_already_removed: false,
+            then: None,
         }
+    }
+
+    /// `then`の後片付けは、前が失敗しても実行し、両方の失敗を返す（PR #828の
+    /// レビュー）
+    #[test]
+    fn test_cleanup_then_runs_after_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let touched = dir.path().join("then");
+        let mut first = exit_cleanup(1);
+        first.then = Some(Box::new(touch_cleanup(&touched)));
+        let error = first.execute().unwrap_err();
+        assert!(error.contains("exit 1`"), "{error}");
+        assert!(touched.exists(), "the next cleanup did not run");
+
+        let mut both = exit_cleanup(1);
+        both.then = Some(Box::new(exit_cleanup(2)));
+        let error = both.execute().unwrap_err();
+        assert!(
+            error.contains("exit 1`") && error.contains("exit 2`"),
+            "{error}"
+        );
+
+        let mut second_only = touch_cleanup(&dir.path().join("first"));
+        second_only.then = Some(Box::new(exit_cleanup(3)));
+        let error = second_only.execute().unwrap_err();
+        assert!(error.contains("exit 3`"), "{error}");
+    }
+
+    /// プラグインに渡した値は、標準エラーのログで伏せる。短い値とサイトの
+    /// 名前は伏せない（#861）
+    #[test]
+    fn test_secrets_are_redacted_from_stderr() {
+        let env = vec![
+            ("API_KEY".to_string(), "sk-secret-123".to_string()),
+            ("TOKEN".to_string(), "sk-secret-123456".to_string()),
+            ("REGION".to_string(), "eu".to_string()),
+            ("MCP_RS_WORDPRESS_SITES".to_string(), "blogsite".to_string()),
+        ];
+        let secrets = secrets_to_redact(&env);
+        assert_eq!(
+            *secrets,
+            vec!["sk-secret-123456".to_string(), "sk-secret-123".to_string()]
+        );
+        assert_eq!(
+            redact_secrets(
+                "bad key sk-secret-123456 and sk-secret-123 in eu for blogsite",
+                &secrets
+            ),
+            "bad key *** and *** in eu for blogsite"
+        );
+    }
+
+    /// 上限を超えた行は、中身を書かずに読み捨てる。上限で切れた断片に、
+    /// 秘密の値が分かれて入るため。末尾に空白のある値も伏せる（PR #864の
+    /// レビュー）
+    #[test]
+    fn test_stderr_lines_hide_split_and_trailing_secrets() {
+        let secret = "abcdef123456".to_string();
+        let mut lines =
+            StderrLines::new(Arc::new(vec![secret.clone(), "padded-value ".to_string()]));
+        // 上限で切れた行（秘密の値の前半を含む）と、その残り（後半）は書かない
+        let mut first = vec![b'x'; MAX_STDERR_LINE_BYTES as usize - 2];
+        first.extend_from_slice(b"ab");
+        assert_eq!(
+            lines.next(&first),
+            Some(format!(
+                "(a line longer than {MAX_STDERR_LINE_BYTES} bytes was not logged)"
+            ))
+        );
+        assert_eq!(lines.next(b"cdef123456 tail\n"), None);
+        // 次の行からは、今までどおり書く
+        assert_eq!(
+            lines.next(b"bad key abcdef123456\n"),
+            Some("bad key ***".to_string())
+        );
+        assert_eq!(
+            lines.next(b"value padded-value \n"),
+            Some("value ***".to_string())
+        );
+        assert_eq!(lines.next(b"   \n"), None);
+        // 改行のある値は、行ごとにも伏せる
+        let secrets = secrets_to_redact(&[(
+            "KEY".to_string(),
+            "-----BEGIN KEY-----\nsecretline1\n-----END KEY-----".to_string(),
+        )]);
+        assert_eq!(
+            redact_secrets("got secretline1 here", &secrets),
+            "got *** here"
+        );
+        // 改行のある値でも、6文字未満の行は伏せない（値全体は伏せる。PR #864の
+        // レビュー）
+        let secrets = secrets_to_redact(&[("KEY".to_string(), "abc\ndef".to_string())]);
+        assert_eq!(*secrets, vec!["abc\ndef".to_string()]);
+        assert_eq!(redact_secrets("abc def", &secrets), "abc def");
+    }
+
+    /// 出入り口を切り離せないエンジン（Docker 27以前・Podman等）では、
+    /// `allow_unisolated_gateway`のときだけ起動する（#860）
+    #[test]
+    fn test_isolate_gateway() {
+        assert_eq!(isolate_gateway("docker", Some(28), false), Ok(true));
+        assert_eq!(isolate_gateway("docker", Some(29), true), Ok(true));
+        let e = isolate_gateway("docker", Some(27), false).unwrap_err();
+        assert!(e.contains("allow_unisolated_gateway = true"), "{e}");
+        assert_eq!(isolate_gateway("podman", Some(5), true), Ok(false));
+        let e = isolate_gateway("docker", None, true).unwrap_err();
+        assert!(e.contains("could not read the version"), "{e}");
+    }
+
+    /// 返らない後片付けのコマンドは、期限で止めて失敗とし、後のコマンドへ進む
+    /// （#860）
+    #[test]
+    fn test_cleanup_command_that_hangs_is_stopped() {
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 30".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = ("sleep", vec!["30".to_string()]);
+        let dir = tempfile::tempdir().unwrap();
+        let touched = dir.path().join("then");
+        // Windowsのコマンドは、`SystemRoot`が無いと起動できない
+        let env = std::env::var("SystemRoot")
+            .map(|root| vec![("SystemRoot".to_string(), root)])
+            .unwrap_or_default();
+        let hanging = Cleanup {
+            program: program.to_string(),
+            args,
+            env,
+            ignore_already_removed: false,
+            then: Some(Box::new(touch_cleanup(&touched))),
+        };
+        let started = std::time::Instant::now();
+        let error = hanging.execute().unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(touched.exists(), "the next cleanup did not run");
     }
 
     /// 後片付けのコマンドが失敗したら、コマンドと終了コードを返す（#684）
@@ -1734,6 +3059,7 @@ pub(crate) mod tests {
             args: args.clone(),
             env: Vec::new(),
             ignore_already_removed,
+            then: None,
         };
         assert_eq!(cleanup(true).execute(), Ok(()));
         let error = cleanup(false).execute().unwrap_err();
@@ -1767,6 +3093,13 @@ pub(crate) mod tests {
     const TEST_PLUGIN_ENV: &str = "MCP_RS_TEST_PLUGIN";
     /// テスト用のプラグインが`initialize`で答える版（省略時は`PROTOCOL_VERSION`）
     const TEST_PLUGIN_VERSION_ENV: &str = "MCP_RS_TEST_PLUGIN_VERSION";
+    /// テスト用のプラグインが`initialize`に答えるまで待つミリ秒（#775）
+    const TEST_PLUGIN_START_DELAY_ENV: &str = "MCP_RS_TEST_PLUGIN_START_DELAY_MS";
+    /// テスト用のプラグインが`initialize`の最中に、`mcp-rs/wordpress/request`を
+    /// 送る（#787。ツールの呼び出しの外では断られること）
+    const TEST_PLUGIN_WP_INIT_ENV: &str = "MCP_RS_TEST_PLUGIN_WP_INIT";
+    /// テスト用のプラグインが、`noisy`に「読み取りだけ」の印を付ける
+    const TEST_PLUGIN_NOISY_READ_ONLY_ENV: &str = "MCP_RS_TEST_PLUGIN_NOISY_READ_ONLY";
 
     /// テスト用のMCPサーバー。このテストバイナリ自身をプラグインとして
     /// 起動し、この関数だけを実行させる（`--exact`・`--ignored`）。通常の
@@ -1795,20 +3128,47 @@ pub(crate) mod tests {
         };
         let text_result = |text: String| json!({ "content": [{ "type": "text", "text": text }] });
 
+        // 受け取った`notifications/cancelled`の`requestId`（#766）
+        let mut cancels: Vec<Value> = Vec::new();
+        // `initialize`で受け取った`capabilities`と、その最中に送った
+        // `mcp-rs/wordpress/request`への答え（#787）
+        let mut init_capabilities = Value::Null;
+        let mut init_reply = Value::Null;
         while let Some(Ok(line)) = lines.next() {
             let request: Value = serde_json::from_str(&line).unwrap();
             let Some(id) = request.get("id").cloned() else {
+                if request["method"] == json!("notifications/cancelled") {
+                    cancels.push(request["params"]["requestId"].clone());
+                }
                 continue; // 通知
             };
             let method = request["method"].as_str().unwrap_or("");
             let result = match method {
-                "initialize" => json!({
+                "initialize" => {
+                    if let Some(ms) = std::env::var(TEST_PLUGIN_START_DELAY_ENV)
+                        .ok()
+                        .and_then(|ms| ms.parse().ok())
+                    {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    init_capabilities = request["params"]["capabilities"].clone();
+                    if std::env::var(TEST_PLUGIN_WP_INIT_ENV).is_ok() {
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "id": "init-wp",
+                            "method": "mcp-rs/wordpress/request",
+                            "params": { "method": "GET", "path": "/wp-json/" }
+                        }));
+                        init_reply = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                    }
+                    json!({
                     // 知らない版で答えるプラグインのテスト（#750）
                     "protocolVersion": std::env::var(TEST_PLUGIN_VERSION_ENV)
                         .unwrap_or_else(|_| PROTOCOL_VERSION.to_string()),
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "test-plugin", "version": "1.0.0" }
-                }),
+                    })
+                }
                 "tools/list" => {
                     let tool = |name: &str| {
                         let mut tool = json!({
@@ -1816,6 +3176,10 @@ pub(crate) mod tests {
                             "description": format!("{} tool", name),
                             "inputSchema": { "type": "object" }
                         });
+                        if name == "noisy" && std::env::var(TEST_PLUGIN_NOISY_READ_ONLY_ENV).is_ok()
+                        {
+                            tool["annotations"] = json!({ "readOnlyHint": true });
+                        }
                         if name == "echo" {
                             // 新しい版（2025-06-18）の項目
                             tool["title"] = json!("Echo");
@@ -1833,7 +3197,8 @@ pub(crate) mod tests {
                             tool("fail"),
                             tool("toolerror"),
                             tool("slowbig"),
-                            tool("raw")
+                            tool("raw"),
+                            tool("cancels")
                         ] })
                     } else {
                         json!({
@@ -1870,6 +3235,7 @@ pub(crate) mod tests {
                             text_result("x".repeat(args["bytes"].as_u64().unwrap_or(0) as usize))
                         }
                         "exit" => std::process::exit(3),
+                        "cancels" => text_result(Value::Array(cancels.clone()).to_string()),
                         "toolerror" => json!({
                             "content": [{ "type": "text", "text": "tool failed" }],
                             "isError": true
@@ -1909,6 +3275,29 @@ pub(crate) mod tests {
                             }));
                             continue;
                         }
+                        "noisy" if args.get("wordpress").is_some() => {
+                            // `mcp-rs/wordpress/request`を送り、答えをそのまま返す（#787）。
+                            // `requestId`は、受け取った`tools/call`の`id`（#859）。
+                            // `request_id_offset`で、ほかの呼び出しの`id`にする
+                            let mut params = args["wordpress"].clone();
+                            let offset = args["request_id_offset"].as_i64().unwrap_or(0);
+                            params["requestId"] = json!(id.as_i64().unwrap() + offset);
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": "wp-1",
+                                "method": "mcp-rs/wordpress/request",
+                                "params": params
+                            }));
+                            let reply: Value =
+                                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                            text_result(reply.to_string())
+                        }
+                        // 答えない（期限切れのまま残る呼び出し。PR #856のレビュー）
+                        "noisy" if args.get("noanswer").is_some() => continue,
+                        "noisy" if args.get("init").is_some() => text_result(
+                            json!({ "capabilities": init_capabilities, "reply": init_reply })
+                                .to_string(),
+                        ),
                         "noisy" => {
                             // JSONでない行・通知・プラグインからのリクエストを
                             // 挟んでから応答する
@@ -1962,6 +3351,7 @@ pub(crate) mod tests {
                 "--test-threads=1".to_string(),
             ],
             env,
+            keyring: None,
             working_dir: None,
             container: None,
             kubernetes: None,
@@ -1970,6 +3360,7 @@ pub(crate) mod tests {
             max_response_bytes: Some(4096),
             rate_limit: None,
             trust_annotations: None,
+            wordpress_sites: Vec::new(),
         }
     }
 
@@ -2065,7 +3456,8 @@ pub(crate) mod tests {
                 "demo__fail",
                 "demo__toolerror",
                 "demo__slowbig",
-                "demo__raw"
+                "demo__raw",
+                "demo__cancels"
             ]
         );
         let tools = handler.list_tools().await.unwrap();
@@ -2110,6 +3502,77 @@ pub(crate) mod tests {
         assert_eq!(entries.len(), 2);
     }
 
+    /// STDIOで取り消した呼び出しは、プラグインに、プロキシの`id`で
+    /// `notifications/cancelled`を伝え、応答を待たずに終える（#766）。監査
+    /// ログには`CANCELLED`と残る。後から届く応答は、次の呼び出しで読み飛ばす
+    #[tokio::test]
+    async fn test_cancelled_call_is_relayed_to_the_plugin() {
+        let handler = PluginHandler::start(&test_plugin_config("cancel"))
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let (cancel, running) =
+            crate::mcp::run_as_stdio_call(call(&handler, "cancel__sleep", json!({ "ms": 1500 })));
+        let (result, ()) = tokio::join!(running, async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(cancel());
+        });
+        let error = result
+            .expect("a plugin call is not aborted midway")
+            .unwrap_err();
+        assert!(error.to_string().contains(PLUGIN_CALL_CANCELLED), "{error}");
+        // 応答（1.5秒後）を待たずに終わる
+        assert!(started.elapsed() < Duration::from_millis(1200));
+
+        // 次の呼び出しは、取り消した呼び出しの遅れた応答を読み飛ばす
+        let result = call(&handler, "cancel__echo", json!({ "text": "after" }))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "after");
+        let result = call(&handler, "cancel__cancels", json!({})).await.unwrap();
+        let cancels: Vec<Value> = serde_json::from_str(text(&result)).unwrap();
+        // プロキシが割り当てた`id`（`initialize`・2ページの`tools/list`の後の
+        // 4番目）。クライアントの`id`（`1`）ではない（PR #826のレビュー）
+        assert_eq!(cancels, vec![json!(4)]);
+
+        let entries = handler.audit_logger().get_all_entries().await;
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.message == "Plugin tool call: cancel__sleep - CANCELLED"),
+            "{:?}",
+            entries.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    /// 前の呼び出しを待っている間に取り消した呼び出しは、プラグインに送らない
+    /// （#766）
+    #[tokio::test]
+    async fn test_call_cancelled_before_sending_is_not_sent() {
+        let handler = PluginHandler::start(&test_plugin_config("queued"))
+            .await
+            .unwrap();
+        let (cancel, waiting) =
+            crate::mcp::run_as_stdio_call(call(&handler, "queued__echo", json!({ "text": "x" })));
+        let (first, second, ()) = tokio::join!(
+            call(&handler, "queued__sleep", json!({ "ms": 800 })),
+            async {
+                // 先の呼び出しが接続を使ってから、待ち始める
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                waiting.await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(cancel());
+            }
+        );
+        assert_eq!(text(&first.unwrap()), "slept");
+        let error = second.unwrap().unwrap_err();
+        assert!(error.to_string().contains(PLUGIN_CALL_CANCELLED), "{error}");
+        let result = call(&handler, "queued__cancels", json!({})).await.unwrap();
+        assert_eq!(text(&result), "[]");
+    }
+
     #[tokio::test]
     async fn test_plugin_gets_only_configured_environment_variables() {
         let handler = PluginHandler::start(&test_plugin_config("envcheck"))
@@ -2133,6 +3596,273 @@ pub(crate) mod tests {
             .unwrap();
         let result = call(&handler, "noisy__noisy", json!({})).await.unwrap();
         assert_eq!(text(&result), "noisy done, reply ok: true");
+    }
+
+    /// `wordpress_sites`のプラグイン（#787）。サイトの名前は`initialize`と
+    /// 環境変数で知り、`mcp-rs/wordpress/request`は、ツールの呼び出しの最中
+    /// だけ受け付ける。サイトの`/wp-json/`の外は、送らずに断る
+    #[tokio::test]
+    async fn test_wordpress_sites_are_relayed_only_during_a_tool_call() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\nenabled = true\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![
+            ("blog".to_string(), site.clone()),
+            ("shop".to_string(), site),
+        ]);
+        let mut config = test_plugin_config("wp");
+        config.wordpress_sites = vec!["shop".to_string()];
+        config
+            .env
+            .insert(TEST_PLUGIN_WP_INIT_ENV.to_string(), "1".to_string());
+        let audit_logger = Arc::new(AuditLogger::with_defaults());
+        let handler = PluginHandler::start_with_sites(&config, audit_logger.clone(), &sites)
+            .await
+            .unwrap();
+
+        // `initialize`で使えるサイトを知り、その最中に送った要求は断られる
+        let result = call(&handler, "wp__noisy", json!({ "init": true }))
+            .await
+            .unwrap();
+        let init: Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(
+            init["capabilities"],
+            json!({ "experimental": { "mcp-rs/wordpress": { "sites": ["shop"] } } })
+        );
+        assert_eq!(init["reply"]["id"], json!("init-wp"));
+        assert_eq!(init["reply"]["error"]["code"], json!(-32600), "{init}");
+
+        // 環境変数でも、サイトの名前だけを知る（資格情報は渡さない）
+        let result = call(&handler, "wp__env", json!({})).await.unwrap();
+        let keys = text(&result);
+        assert!(
+            keys.split(',').any(|key| key == "MCP_RS_WORDPRESS_SITES"),
+            "{keys}"
+        );
+        assert!(!keys.contains("PASSWORD"), "{keys}");
+
+        // ツールの呼び出しの最中は、確かめてから送る。`/wp-json/`の外・
+        // 使わせていないサイトは、送らずに断る
+        for (request, expected) in [
+            (
+                json!({ "method": "GET", "path": "/wp-login.php" }),
+                "path must start with /wp-json/",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/" }),
+                "cannot use the WordPress site 'blog'",
+            ),
+        ] {
+            let result = call(&handler, "wp__noisy", json!({ "wordpress": request }))
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_str(text(&result)).unwrap();
+            assert_eq!(reply["id"], json!("wp-1"));
+            assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{message}");
+        }
+        handler.shutdown().await;
+    }
+
+    /// プラグインの要求は、`requestId`が今のツール呼び出しのときだけ中継する
+    /// （#859）。答えずに期限切れになった呼び出し（取り消しで応答を返さない
+    /// プラグインと同じ）の後も、次の呼び出しの要求は中継し、前の呼び出しの
+    /// `requestId`の要求は断る
+    #[tokio::test]
+    async fn test_wordpress_request_is_bound_to_its_call() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"
+username = \"user\"
+password = \"secret\"
+",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpbound");
+        config.wordpress_sites = vec!["blog".to_string()];
+        config.call_timeout_seconds = Some(1);
+        let handler = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .unwrap();
+        let error = call(&handler, "wpbound__noisy", json!({ "noanswer": true }))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("did not respond"), "{error}");
+        let reply = |result: Result<Value, McpError>| -> Value {
+            serde_json::from_str(text(&result.unwrap())).unwrap()
+        };
+        let wordpress = json!({ "method": "GET", "path": "/wp-admin/" });
+        // 今の呼び出しの`requestId`: 確かめに進む（`/wp-json/`の外なので断る）
+        let checked = reply(
+            call(
+                &handler,
+                "wpbound__noisy",
+                json!({ "wordpress": wordpress }),
+            )
+            .await,
+        );
+        assert_eq!(checked["error"]["code"], json!(-32602), "{checked}");
+        // 前の呼び出しの`requestId`: 中継しない
+        let refused = reply(
+            call(
+                &handler,
+                "wpbound__noisy",
+                json!({ "wordpress": wordpress, "request_id_offset": -1 }),
+            )
+            .await,
+        );
+        assert_eq!(refused["error"]["code"], json!(-32600), "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("requestId must be"), "{message}");
+        handler.shutdown().await;
+    }
+
+    /// 「読み取りだけ」の印のツールからは、WordPressへ`GET`だけを送る
+    /// （PR #856のレビュー）。`trust_annotations`を付けても同じ
+    #[tokio::test]
+    async fn test_read_only_tool_can_only_get() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpro");
+        config.wordpress_sites = vec!["blog".to_string()];
+        config.trust_annotations = Some(true);
+        config
+            .env
+            .insert(TEST_PLUGIN_NOISY_READ_ONLY_ENV.to_string(), "1".to_string());
+        let handler = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .unwrap();
+        let reply = |result: Result<Value, McpError>| -> Value {
+            serde_json::from_str(text(&result.unwrap())).unwrap()
+        };
+        // `POST`は、送らずに断る
+        let refused = reply(
+            call(
+                &handler,
+                "wpro__noisy",
+                json!({ "wordpress": { "method": "POST", "path": "/wp-json/wp/v2/posts", "body": {} } }),
+            )
+            .await,
+        );
+        assert_eq!(refused["error"]["code"], json!(-32600), "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("only GET"),
+            "{refused}"
+        );
+        // `GET`は、確かめに進む（ここでは`/wp-json/`の外なので、確かめで断る）
+        let checked = reply(
+            call(
+                &handler,
+                "wpro__noisy",
+                json!({ "wordpress": { "method": "GET", "path": "/wp-admin/" } }),
+            )
+            .await,
+        );
+        assert_eq!(checked["error"]["code"], json!(-32602), "{checked}");
+        handler.shutdown().await;
+    }
+
+    /// `mcp-rs check`は、`env`の`MCP_RS_WORDPRESS_SITES`を、起動せずに
+    /// 知らせる（PR #856のレビュー）
+    #[test]
+    fn test_check_wordpress_sites_finds_reserved_env() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"
+username = \"user\"
+password = \"secret\"
+",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpcheck");
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+        config.wordpress_sites = vec!["blog".to_string()];
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+        config
+            .env
+            .insert("MCP_RS_WORDPRESS_SITES".to_string(), "x".to_string());
+        let e = check_wordpress_sites(&config, &sites).unwrap_err();
+        assert!(e.contains("is set by mcp-rs"), "{e}");
+        // 展開できずに渡さない値は、起動と同じく衝突にしない（PR #856のレビュー）
+        config.env.insert(
+            "MCP_RS_WORDPRESS_SITES".to_string(),
+            "${MCP_RS_TEST_SURELY_UNSET_VAR}".to_string(),
+        );
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+    }
+
+    /// `wordpress_sites`の無いプラグインは、今までどおり、要求を断る（#787）
+    #[tokio::test]
+    async fn test_wordpress_request_without_sites_is_not_supported() {
+        let handler = PluginHandler::start(&test_plugin_config("nowp"))
+            .await
+            .unwrap();
+        let result = call(
+            &handler,
+            "nowp__noisy",
+            json!({ "wordpress": { "method": "GET", "path": "/wp-json/" } }),
+        )
+        .await
+        .unwrap();
+        let reply: Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(reply["error"]["code"], json!(-32601), "{reply}");
+        handler.shutdown().await;
+    }
+
+    /// `wordpress_sites`に、本体で使っていないサイトを書いたプラグインは
+    /// 起動しない。`MCP_RS_WORDPRESS_SITES`を`env`に書いたものも（#787）
+    #[tokio::test]
+    async fn test_wordpress_sites_must_be_in_use() {
+        let mut config = test_plugin_config("wpmissing");
+        config.wordpress_sites = vec!["blog".to_string()];
+        let e = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &PluginWordPressSites::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.contains("'blog' is not a WordPress site in use"), "{e}");
+
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        config
+            .env
+            .insert("MCP_RS_WORDPRESS_SITES".to_string(), "other".to_string());
+        let e = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.contains("MCP_RS_WORDPRESS_SITES is set by mcp-rs"), "{e}");
     }
 
     #[tokio::test]
@@ -2243,7 +3973,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not running"), "{}", error);
-        assert_eq!(handler.list_tools().await.unwrap().len(), 10);
+        assert_eq!(handler.list_tools().await.unwrap().len(), 11);
     }
 
     /// 子プロセスが`isError: true`の結果を返したら、結果はそのまま中継し、
@@ -2266,6 +3996,55 @@ pub(crate) mod tests {
         let results: Vec<Option<&str>> = entries.iter().map(|e| e.result.as_deref()).collect();
         assert_eq!(results, vec![Some("FAILURE"), Some("SUCCESS")]);
         assert_eq!(entries[0].level, AuditLevel::Error);
+    }
+
+    /// 起動の途中で止める合図を受けたら、起動を待たずにやめ、残りの
+    /// プラグインも起動しない（#775）。合図の前に起動し終えたものは返す
+    #[tokio::test]
+    async fn test_start_plugins_until_stops_a_slow_start() {
+        let first = test_plugin_config("first");
+        let mut slow = test_plugin_config("slow");
+        slow.env
+            .insert(TEST_PLUGIN_START_DELAY_ENV.to_string(), "20000".to_string());
+        slow.call_timeout_seconds = Some(60);
+        let rest = test_plugin_config("rest");
+        let audit_logger = Arc::new(AuditLogger::with_defaults());
+
+        let started_at = std::time::Instant::now();
+        let (started, failed) = start_plugins_until(
+            &[first, slow, rest],
+            audit_logger,
+            &PluginWordPressSites::default(),
+            // 1つ目が起動し、2つ目の`initialize`を待っている間に合図を受ける
+            tokio::time::sleep(Duration::from_secs(3)),
+        )
+        .await;
+        // 2つ目の起動（20秒）を待たない
+        assert!(
+            started_at.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started_at.elapsed()
+        );
+        let names: Vec<&str> = started.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["first"]);
+        assert_eq!(
+            failed,
+            vec![("slow".to_string(), "mcp-rs is shutting down".to_string())]
+        );
+        for (_, handler) in started {
+            handler.shutdown().await;
+        }
+
+        // 既に合図を受けていれば、1つも起動しない
+        let (started, failed) = start_plugins_until(
+            &[test_plugin_config("never")],
+            Arc::new(AuditLogger::with_defaults()),
+            &PluginWordPressSites::default(),
+            std::future::ready(()),
+        )
+        .await;
+        assert!(started.is_empty());
+        assert_eq!(failed.len(), 1);
     }
 
     /// 知らない版で答えるプラグインは、起動のエラーにする（#750）
@@ -2466,6 +4245,9 @@ pub(crate) mod tests {
             read_only: None,
             user: None,
             docker_command: None,
+            allowed_hosts: None,
+            egress_proxy_image: None,
+            allow_unisolated_gateway: None,
         }
     }
 
@@ -2533,6 +4315,132 @@ pub(crate) mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(launch.args, expected);
+    }
+
+    #[test]
+    fn test_parse_major_version() {
+        assert_eq!(
+            parse_major_version(
+                "29.9.3
+"
+            ),
+            Some(29)
+        );
+        assert_eq!(parse_major_version("27.5.1"), Some(27));
+        assert_eq!(parse_major_version("28.0.0-rc.1"), Some(28));
+        assert_eq!(parse_major_version("5.4.2"), Some(5));
+        assert_eq!(parse_major_version(""), None);
+        assert_eq!(parse_major_version("unknown"), None);
+    }
+
+    /// `network = "allowlist"`（#615）: プラグインは内部のネットワークに入れ、
+    /// プロキシを環境変数で教える。プロキシは内部のネットワークと外に出る
+    /// ネットワーク（`-out`）に
+    /// つなぎ、許可した行き先だけを渡す
+    #[test]
+    fn test_container_launch_with_allowlist() {
+        let mut container = container_config("example/search:1.0");
+        container.network = Some("allowlist".to_string());
+        container.allowed_hosts = Some(vec![
+            "api.example.com:443".to_string(),
+            "*.cdn.example.com:443".to_string(),
+        ]);
+        let config = container_plugin_config("search", container.clone());
+        let launch = container_launch(&config, &container, &["API_KEY"], "abc123").unwrap();
+        assert!(launch
+            .args
+            .contains(&"--network=mcp-rs-search-abc123-net".to_string()));
+        assert!(!launch.args.iter().any(|a| a == "--network=allowlist"));
+        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            assert!(
+                launch.args.contains(&format!(
+                    "--env={key}=http://mcp-rs-search-abc123-egress:3128"
+                )),
+                "{key}: {:?}",
+                launch.args
+            );
+        }
+        let egress = launch.egress.unwrap();
+        assert_eq!(egress.network, "mcp-rs-search-abc123-net");
+        assert_eq!(egress.outside_network, "mcp-rs-search-abc123-out");
+        assert_eq!(egress.proxy_name, "mcp-rs-search-abc123-egress");
+        let expected: Vec<String> = [
+            "run",
+            "--rm",
+            "--init",
+            "--pull=never",
+            "--name=mcp-rs-search-abc123-egress",
+            "--label=mcp-rs.plugin=search",
+            "--network=mcp-rs-search-abc123-net",
+            "--network=mcp-rs-search-abc123-out",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--read-only",
+            "--memory=64m",
+            "--pids-limit=256",
+            "--env=TOKIO_WORKER_THREADS=2",
+            DEFAULT_EGRESS_PROXY_IMAGE,
+            "egress-proxy",
+            "--listen",
+            "0.0.0.0:3128",
+            "--allow",
+            "api.example.com:443",
+            "--allow",
+            "*.cdn.example.com:443",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(egress.proxy_args, expected);
+
+        // プロキシのイメージを変えられる
+        container.egress_proxy_image = Some("registry.example.com/mcp-rs:0.32.0".to_string());
+        let launch = container_launch(&config, &container, &[], "x").unwrap();
+        assert!(launch
+            .egress
+            .unwrap()
+            .proxy_args
+            .contains(&"registry.example.com/mcp-rs:0.32.0".to_string()));
+    }
+
+    #[test]
+    fn test_container_launch_rejects_invalid_allowlist() {
+        let check = |container: PluginContainerConfig, env: &[&str], expected: &str| {
+            let config = container_plugin_config("bad", container.clone());
+            let error = container_launch(&config, &container, env, "x").unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        };
+        let mut allowlist = container_config("example/search:1.0");
+        allowlist.network = Some("allowlist".to_string());
+        // 行き先が無い・形が違う
+        check(allowlist.clone(), &[], "allowed_hosts is empty");
+        let mut bad = allowlist.clone();
+        bad.allowed_hosts = Some(vec!["1.2.3.4:443".to_string()]);
+        check(bad, &[], "not an IP address");
+        let mut bad = allowlist.clone();
+        bad.allowed_hosts = Some(vec!["api.example.com".to_string()]);
+        check(bad, &[], "needs a port");
+        // プロキシの環境変数は`env`で渡せない
+        let mut ok = allowlist.clone();
+        ok.allowed_hosts = Some(vec!["api.example.com:443".to_string()]);
+        check(ok, &["HTTPS_PROXY"], "sets it to its proxy");
+        // 名前が長いと、プロキシのホスト名がDNSのラベルの上限を超える
+        let mut long = allowlist.clone();
+        long.allowed_hosts = Some(vec!["api.example.com:443".to_string()]);
+        let config = container_plugin_config(&"a".repeat(37), long.clone());
+        let error = container_launch(&config, &long, &[], "x").unwrap_err();
+        assert!(error.contains("at most 36 characters"), "{error}");
+        let config = container_plugin_config(&"a".repeat(36), long.clone());
+        let launch = container_launch(&config, &long, &[], "abcdef123456").unwrap();
+        assert_eq!(launch.egress.unwrap().proxy_name.len(), 63);
+        // `allowlist`でないのに`allowed_hosts`・`egress_proxy_image`
+        let mut other = container_config("example/search:1.0");
+        other.network = Some("bridge".to_string());
+        other.allowed_hosts = Some(vec!["api.example.com:443".to_string()]);
+        check(other, &[], "needs network = \"allowlist\"");
+        let mut other = container_config("example/search:1.0");
+        other.egress_proxy_image = Some("x/y:1".to_string());
+        check(other, &[], "needs network = \"allowlist\"");
     }
 
     #[test]
@@ -2847,6 +4755,8 @@ for line in sys.stdin:
             image_pull_policy: None,
             start_timeout_seconds: None,
             kubectl_command: None,
+            allowed_hosts: None,
+            egress_proxy_image: None,
         }
     }
 

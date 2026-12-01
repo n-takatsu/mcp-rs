@@ -253,7 +253,8 @@ pub async fn check_file(config_path: Option<&str>, offline: bool) -> Report {
     check_version(&config, offline, &mut report).await;
     check_wordpress(&config, credentials_ok, offline, &mut report).await;
     check_database(&config, offline, &mut report).await;
-    check_plugins(&config.plugins, offline, &mut report).await;
+    let sites = crate::plugin_proxy::PluginWordPressSites::from_config(&config);
+    check_plugins(&config.plugins, &sites, offline, &mut report).await;
     check_logs(&config, &mut report);
     check_audit_log(&config, &mut report).await;
     note_unchecked(&config, &mut report);
@@ -692,7 +693,12 @@ async fn connect_database(_settings: &crate::config::DatabaseSettings) -> Result
 
 /// `[[plugins]]`: 1つずつ、起動に使うコマンドが見つかるかと、起動して
 /// MCPの`initialize`・`tools/list`に答えるか（#589）。確かめたら止める
-async fn check_plugins(plugins: &[PluginConfig], offline: bool, report: &mut Report) {
+async fn check_plugins(
+    plugins: &[PluginConfig],
+    sites: &crate::plugin_proxy::PluginWordPressSites,
+    offline: bool,
+    report: &mut Report,
+) {
     let mut seen = std::collections::HashSet::new();
     for plugin in plugins {
         let item = format!("plugin '{}'", plugin.name);
@@ -719,6 +725,17 @@ async fn check_plugins(plugins: &[PluginConfig], offline: bool, report: &mut Rep
             report.push(Status::Error, &item, e);
             continue;
         }
+        // `keyring`の環境変数（#616）。起動せずに確かめられるので、
+        // `--offline`でも確かめる
+        if let Err(e) = crate::plugin_proxy::check_keyring(plugin) {
+            report.push(Status::Error, &item, e);
+            continue;
+        }
+        // `wordpress_sites`（#787）。本体で使っているサイトか
+        if let Err(e) = crate::plugin_proxy::check_wordpress_sites(plugin, sites) {
+            report.push(Status::Error, &item, e);
+            continue;
+        }
         if offline {
             report.push(
                 Status::Skip,
@@ -727,7 +744,7 @@ async fn check_plugins(plugins: &[PluginConfig], offline: bool, report: &mut Rep
             );
             continue;
         }
-        report_plugin_start(plugin, &item, report).await;
+        report_plugin_start(plugin, sites, &item, report).await;
     }
     if !offline {
         wait_for_plugin_cleanups(report).await;
@@ -755,7 +772,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 知らせる
 fn report_plugin_cleanups(cleanups: &crate::plugin_proxy::CleanupReport, report: &mut Report) {
     const ITEM: &str = "plugin cleanup";
-    const HOW: &str = "check for any left over with docker ps -a --filter label=mcp-rs.plugin / kubectl get jobs,secrets -l mcp-rs.plugin (with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)";
+    const HOW: &str = "check for any left over with docker ps -a --filter label=mcp-rs.plugin / kubectl get jobs,pods,secrets,networkpolicies -l mcp-rs.plugin (with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)";
     for failure in &cleanups.failures {
         report.push(Status::Warn, ITEM, format!("{failure}; {HOW}"));
     }
@@ -773,11 +790,20 @@ fn report_plugin_cleanups(cleanups: &crate::plugin_proxy::CleanupReport, report:
 
 /// プラグインを起動して、ツールの一覧まで受け取り、止める。監査ログは
 /// メモリにだけ残す（ツールは呼ばない）
-async fn report_plugin_start(plugin: &PluginConfig, item: &str, report: &mut Report) {
+async fn report_plugin_start(
+    plugin: &PluginConfig,
+    sites: &crate::plugin_proxy::PluginWordPressSites,
+    item: &str,
+    report: &mut Report,
+) {
     use crate::mcp::McpHandler as _;
     let started = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        crate::plugin_proxy::PluginHandler::start(plugin),
+        crate::plugin_proxy::PluginHandler::start_with_sites(
+            plugin,
+            std::sync::Arc::new(crate::security::AuditLogger::with_defaults()),
+            sites,
+        ),
     )
     .await;
     match started {
@@ -1224,7 +1250,13 @@ mod tests {
              [[plugins]]\nname = \"bad name\"\ncommand = \"{exe}\"\n"
         ));
         let mut report = Report::default();
-        check_plugins(&config.plugins, true, &mut report).await;
+        check_plugins(
+            &config.plugins,
+            &crate::plugin_proxy::PluginWordPressSites::default(),
+            true,
+            &mut report,
+        )
+        .await;
 
         let (status, detail) = report.find("plugin 'found'").unwrap();
         assert_eq!(status, Status::Skip);
@@ -1257,7 +1289,13 @@ mod tests {
         let _registry = crate::plugin_proxy::CLEANUP_REGISTRY_TEST_LOCK.lock().await;
         let plugin = crate::plugin_proxy::tests::test_plugin_config("echo");
         let mut report = Report::default();
-        check_plugins(&[plugin], false, &mut report).await;
+        check_plugins(
+            &[plugin],
+            &crate::plugin_proxy::PluginWordPressSites::default(),
+            false,
+            &mut report,
+        )
+        .await;
         let (status, detail) = report.find("plugin 'echo'").unwrap();
         assert_eq!(status, Status::Ok, "{detail}");
         assert!(detail.starts_with("started and answered with"), "{detail}");
@@ -1295,7 +1333,7 @@ mod tests {
             "{shown}"
         );
         assert!(
-            shown.contains("kubectl get jobs,secrets -l mcp-rs.plugin"),
+            shown.contains("kubectl get jobs,pods,secrets,networkpolicies -l mcp-rs.plugin"),
             "{shown}"
         );
         // 既定と違う接続先のJobを見落とさない（#774）

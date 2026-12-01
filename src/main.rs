@@ -33,6 +33,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // `network = "allowlist"`のプラグインの中継のプロキシ（#615）。mcp-rsの
+    // Dockerイメージの中で、mcp-rsが起動する。設定ファイル・ログには触れない
+    if args.get(1).map(String::as_str) == Some(mcp_rs::egress_proxy::SUBCOMMAND) {
+        if let Err(e) = mcp_rs::egress_proxy::run(&args[2..]).await {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // mcp-rsの登録を外す（#636）
     if args.get(1).map(String::as_str) == Some(mcp_rs::uninstall::SUBCOMMAND) {
         match mcp_rs::uninstall::run(&args[2..]) {
@@ -48,6 +58,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // データベースのパスワードを資格情報ストアに入れる等（#628）
     if args.get(1).map(String::as_str) == Some(mcp_rs::database_keyring::SUBCOMMAND) {
         if let Err(e) = mcp_rs::database_keyring::run(&args[2..]) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // 設定ファイルのプラグインを管理する・レジストリから探す（#616）。
+    // サーバーは起動しない
+    if args.get(1).map(String::as_str) == Some(mcp_rs::plugin_command::SUBCOMMAND) {
+        if let Err(e) = mcp_rs::plugin_command::run(&args[2..]).await {
             eprintln!("Error: {e}");
             std::process::exit(1);
         }
@@ -227,10 +247,18 @@ async fn load_config_from_file(path: &str) -> Result<McpConfig, Box<dyn std::err
 }
 
 /// 設定に従ってハンドラー（WordPress・プラグイン）を登録したMCPサーバーを作る
+/// サーバーと、設定ファイルの`[[plugins]]`の変更を反映するもの（#849。
+/// 設定ファイルを使っていない・`[server] reload_plugins = false`ならNone）
+type BuiltServer = (
+    mcp_rs::mcp::McpServer,
+    Option<mcp_rs::plugin_reload::PluginReloader>,
+);
+
 async fn build_server(
     config: &McpConfig,
     http_mode: bool,
-) -> Result<mcp_rs::mcp::McpServer, Box<dyn std::error::Error>> {
+    shutdown: &mut ShutdownSignal,
+) -> Result<BuiltServer, Box<dyn std::error::Error>> {
     let mut server = mcp_rs::mcp::McpServer::new();
 
     // 監査ログ（#416）。WordPressとプラグインで同じものを使う。HTTPモードで
@@ -345,20 +373,46 @@ async fn build_server(
         }
     }
 
-    // プラグイン（#394）。起動できなかったプラグインは警告を出して飛ばす
-    let (plugins, plugin_failures) = mcp_rs::plugin_proxy::start_plugins_reporting_failures(
+    // プラグイン（#394）。起動できなかったプラグインは警告を出して飛ばす。
+    // 起動の途中で終了の合図を受けたら、起動を待たずにやめ、後片付けを
+    // 始める（#775。起動し終えたプラグインは、呼ぶ側が止める）
+    // `wordpress_sites`で使えるサイト（#787）
+    let wordpress_sites = mcp_rs::plugin_proxy::PluginWordPressSites::from_config(config);
+    let (plugins, plugin_failures) = mcp_rs::plugin_proxy::start_plugins_until(
         &config.plugins,
         audit_logger.clone(),
+        &wordpress_sites,
+        async {
+            shutdown.wait().await;
+        },
     )
     .await;
-    if http_mode {
-        warn_untrusted_read_only_plugins(config, &plugins).await;
+    let warn_read_only = http_mode && uses_read_only_preset(config);
+    if warn_read_only {
+        mcp_rs::plugin_reload::warn_untrusted_read_only_plugins(&plugins).await;
     }
     for (name, handler) in plugins {
         server.add_handler(format!("plugin:{}", name), handler);
     }
-    startup_failures.extend(plugin_failures);
     startup_failures.extend(config.startup_notes.iter().cloned());
+    // 設定ファイルの`[[plugins]]`の変更を、動いている間に反映する（#849）
+    let reloader = config
+        .config_file
+        .clone()
+        .filter(|_| config.server.reload_plugins != Some(false))
+        .map(|path| {
+            mcp_rs::plugin_reload::PluginReloader::new(
+                server.registry(),
+                path,
+                audit_logger.clone(),
+                &config.plugins,
+                plugin_failures.clone(),
+                startup_failures.clone(),
+                warn_read_only,
+            )
+            .with_wordpress_sites(wordpress_sites.clone())
+        });
+    startup_failures.extend(plugin_failures);
 
     // mcp_rs_statusツール（#434）に出す情報
     server.set_status_info(mcp_rs::mcp::StatusInfo {
@@ -371,52 +425,40 @@ async fn build_server(
         check_updates: !http_mode && config.server.check_updates != Some(false),
     });
 
-    Ok(server)
+    Ok((server, reloader))
 }
 
-/// `@read_only`の制限を書いたのに、`trust_annotations`の無いプラグインが
-/// 「読み取りだけ」の印のツールを持つとき、ログに書く（PR #604のレビュー）。
-/// v0.27.0から、そのツールは`@read_only`に含めないので、気づかずに
-/// ツールが見えなくならないように
-async fn warn_untrusted_read_only_plugins(
-    config: &McpConfig,
-    plugins: &[(String, Arc<mcp_rs::plugin_proxy::PluginHandler>)],
+/// HTTPモードのAPIキー・OAuthのスコープが`@read_only`を使うか（PR #604の
+/// レビュー。使うなら、`trust_annotations`の無いプラグインをログに書く）
+fn uses_read_only_preset(config: &McpConfig) -> bool {
+    config
+        .transport
+        .http
+        .as_ref()
+        .is_some_and(|http| http.uses_tool_preset(mcp_rs::mcp::READ_ONLY_PRESET))
+}
+
+/// `[[plugins]]`の変更の反映を始める（#849）。止めるのは、プラグインを
+/// 止める前（`stop_reloading`）
+fn start_reloading(
+    reloader: Option<mcp_rs::plugin_reload::PluginReloader>,
+) -> Option<mcp_rs::plugin_reload::ReloadTask> {
+    reloader.map(|reloader| {
+        info!("Watching the config file: changes to [[plugins]] take effect without restarting");
+        reloader.spawn()
+    })
+}
+
+/// 反映をやめてから（止めた後にプラグインを起動しないように）、プラグインを
+/// 止める
+async fn stop_reloading_then_plugins(
+    reloading: Option<mcp_rs::plugin_reload::ReloadTask>,
+    server: mcp_rs::mcp::McpServer,
 ) {
-    use mcp_rs::mcp::McpHandler;
-    let Some(http) = &config.transport.http else {
-        return;
-    };
-    if !http.uses_tool_preset(mcp_rs::mcp::READ_ONLY_PRESET) {
-        return;
+    if let Some(reloading) = reloading {
+        reloading.stop().await;
     }
-    for (name, handler) in plugins {
-        if handler.trusts_read_only_hints() {
-            continue;
-        }
-        let marked = handler
-            .list_tools()
-            .await
-            .map(|tools| {
-                tools
-                    .iter()
-                    .filter(|tool| {
-                        tool.annotations
-                            .as_ref()
-                            .and_then(|a| a.read_only_hint)
-                            .unwrap_or(false)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if marked > 0 {
-            tracing::warn!(
-                "Plugin '{}' marks {} tool(s) as read-only, but API keys and OAuth scopes limited to {} do not get them, because trust_annotations is not set for this plugin (v0.27.0 and later). After checking its tools, set trust_annotations = true in its [[plugins]] section, or allow them by name",
-                name,
-                marked,
-                mcp_rs::mcp::READ_ONLY_PRESET
-            );
-        }
-    }
+    stop_plugins(server).await;
 }
 
 /// `[database]`のハンドラーを登録する（#453）。失敗の理由を返す
@@ -452,7 +494,8 @@ async fn run_stdio_server(
     config: &McpConfig,
     mut shutdown: ShutdownSignal,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let server = build_server(config, false).await?;
+    let (server, reloader) = build_server(config, false, &mut shutdown).await?;
+    let reloading = start_reloading(reloader);
     info!("🔌 STDIOモードで待機中");
     // 標準入出力の失敗（クライアントが去った等）で終わっても、プラグインを
     // 止める（#684）
@@ -475,7 +518,7 @@ async fn run_stdio_server(
             };
             Ok(interrupted)
         },
-        stop_plugins,
+        async |server| stop_reloading_then_plugins(reloading, server).await,
     )
     .await
 }
@@ -489,7 +532,8 @@ async fn run_http_server(
     http_config: mcp_rs::transport::HttpConfig,
     mut shutdown: ShutdownSignal,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server = build_server(config, true).await?;
+    let (server, reloader) = build_server(config, true, &mut shutdown).await?;
+    let reloading = start_reloading(reloader);
 
     // TLSを有効にしたら、起動のログのURLもhttps://にする（#750）
     let scheme = if http_config.tls_enabled {
@@ -521,7 +565,7 @@ async fn run_http_server(
             serve_until_shutdown(&transport, &mut shutdown).await;
             Ok(())
         },
-        stop_plugins,
+        async |server| stop_reloading_then_plugins(reloading, server).await,
     )
     .await
 }
@@ -696,13 +740,13 @@ async fn wait_for_plugin_cleanups() {
             });
     for failure in &report.failures {
         tracing::warn!(
-            "Could not remove a plugin container or Kubernetes job: {}. Run the command again by hand, or check for any left over (docker ps -a --filter label=mcp-rs.plugin / kubectl get jobs,secrets -l mcp-rs.plugin, with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)",
+            "Could not remove a plugin container, network or Kubernetes job: {}. Run the command again by hand, or check for any left over (docker ps -a --filter label=mcp-rs.plugin / docker network ls --filter label=mcp-rs.plugin / kubectl get jobs,pods,secrets,networkpolicies -l mcp-rs.plugin, with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)",
             failure
         );
     }
     if report.timed_out {
         tracing::warn!(
-            "Stopping plugin containers or Kubernetes jobs did not finish within {} seconds: remove any left over by hand (docker ps -a --filter label=mcp-rs.plugin / kubectl get jobs,secrets -l mcp-rs.plugin, with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)",
+            "Stopping plugin containers, networks or Kubernetes jobs did not finish within {} seconds: remove any left over by hand (docker ps -a --filter label=mcp-rs.plugin / docker network ls --filter label=mcp-rs.plugin / kubectl get jobs,pods,secrets,networkpolicies -l mcp-rs.plugin, with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)",
             timeout.as_secs()
         );
     }

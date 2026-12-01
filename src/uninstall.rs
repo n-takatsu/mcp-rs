@@ -303,9 +303,15 @@ impl Uninstall<'_> {
             .filter_map(|kind| match kind {
                 EntryKind::WordPress => Some(crate::security::keyring_tool::SUBCOMMAND),
                 EntryKind::Database => Some(crate::database_keyring::SUBCOMMAND),
+                EntryKind::Plugin => Some(crate::plugin_keyring::SUBCOMMAND),
                 EntryKind::Other => None,
             })
             .map(|subcommand| match &argument {
+                // `plugin keyring`は、`-`で始まる名前を`--`の後に書く（PR #865の
+                // レビュー）
+                Some(argument) if subcommand == crate::plugin_keyring::SUBCOMMAND => {
+                    format!("`mcp-rs {subcommand} delete -- {argument}`")
+                }
                 Some(argument) => format!("`mcp-rs {subcommand} delete {argument}`"),
                 None => {
                     format!("`mcp-rs {subcommand} delete <name>` (quote the name for your shell)")
@@ -454,6 +460,7 @@ fn describe_kind(kind: EntryKind) -> &'static str {
     match kind {
         EntryKind::WordPress => "WordPress credentials",
         EntryKind::Database => "database credentials",
+        EntryKind::Plugin => "plugin environment variables",
         EntryKind::Other => "an entry that is not mcp-rs credentials",
     }
 }
@@ -520,6 +527,17 @@ fn keyring_entries(path: &Path) -> Vec<(String, EntryKind)> {
     }
     if let Some(name) = keyring(table.get("database")) {
         entries.push((name, EntryKind::Database));
+    }
+    // プラグインの環境変数（#616）
+    if let Some(plugins) = table.get("plugins").and_then(toml::Value::as_array) {
+        for plugin in plugins {
+            if let Some(name) = keyring(Some(plugin)) {
+                let entry = (name, EntryKind::Plugin);
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+        }
     }
     entries
 }
@@ -726,6 +744,33 @@ mod tests {
             ]
         );
         assert!(keyring_entries(&dir.path().join("missing.toml")).is_empty());
+        // プラグインの環境変数（#616）。同じ名前でも種類が違えば別に数える
+        let plugins = dir.path().join("plugins.toml");
+        std::fs::write(
+            &plugins,
+            "[database]
+keyring = \"shared\"
+
+[[plugins]]
+name = \"a\"
+keyring = \"shared\"
+
+[[plugins]]
+name = \"b\"
+keyring = \"shared\"
+
+[[plugins]]
+name = \"c\"
+",
+        )
+        .unwrap();
+        assert_eq!(
+            keyring_entries(&plugins),
+            vec![
+                ("shared".to_string(), EntryKind::Database),
+                ("shared".to_string(), EntryKind::Plugin)
+            ]
+        );
         let paths = dedup_paths(vec![
             PathBuf::from("C:/a/config.toml"),
             PathBuf::from(r"C:\a\config.toml"),

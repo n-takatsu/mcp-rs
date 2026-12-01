@@ -11,8 +11,6 @@
 ├── EPIC_ISSUE_TEMPLATE.md          # Epic Issueの本文のひな形
 ├── ROADMAP_UPDATE_TEMPLATE.md      # ROADMAP.md更新のチェックリスト
 ├── FILE_MANAGEMENT.md              # ファイル配置のガイドライン
-├── PR_MANAGEMENT.md                # PRの運用ルール
-├── PULL_REQUEST_TEMPLATE.md        # PR作成時のテンプレート
 ├── README.ja.md                    # 日本語キーワード・SEO用
 ├── topics.txt                      # リポジトリのトピック
 ├── ISSUE_TEMPLATE/
@@ -41,7 +39,7 @@
 
 ### 新しいPRを作成する場合
 
-`develop`へ出す。`PULL_REQUEST_TEMPLATE.md`が自動で使われる。ルールは`PR_MANAGEMENT.md`を参照。
+`develop`へ出す。PRに書くこと（何を、なぜ、どう確かめたか、確かめていないこと）は[CONTRIBUTING.md](../CONTRIBUTING.md)を参照。
 
 ### 自動化を確認する場合
 

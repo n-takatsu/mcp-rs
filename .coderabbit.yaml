@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit の設定（#833）。PR の出し方は .claude/CLAUDE.md に書いてある
+language: "ja-JP"
+reviews:
+  profile: "chill"
+  auto_review:
+    enabled: true
+    # ドラフトの PR はレビューしない（Ready にしたときに 1 回レビューする）
+    drafts: false
+  path_filters:
+    - "!**/Cargo.lock"
+  path_instructions:
+    - path: "src/**/*.rs"
+      instructions: |
+        clippy と rustfmt は CI で確かめているので、同じ指摘は出さないでください。
+        次を重点に見てください。
+        - 資格情報や秘密の値が、ログ・エラー文・監査ログに出ていないか
+        - 外への通信が、行き先の検査（SSRF 対策）を通っているか
+        - SQL を組み立てる箇所が、検査と上限を通っているか
+        - 非同期処理の取り消しとデッドロック
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      # .claude/CLAUDE.md は、置いたフォルダ（.claude/）の配下にしか効かないので、
+      # 全体に効かせる
+      - files: ".claude/CLAUDE.md"
+        applyTo: "**"

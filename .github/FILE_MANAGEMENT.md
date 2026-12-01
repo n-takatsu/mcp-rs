@@ -42,14 +42,6 @@ reports/
 
 ## Issue テンプレート
 
-├── PR_MANAGEMENT.md                 
-
-## PR管理ルール
-
-├── PULL_REQUEST_TEMPLATE.md         
-
-## PRテンプレート
-
 ├── FILE_MANAGEMENT.md              
 
 ## このファイル

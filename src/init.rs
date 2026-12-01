@@ -539,6 +539,9 @@ impl Setup<'_> {
             // 書く間はCtrl+Cで消さず、書けたら消すものから外す（#774）。
             // ここまでに作った項目（WordPressとデータベース。#779）は、
             // すべてこの設定ファイルが指す
+            // ファイルのロックは、Ctrl+Cが使う`unwritten_entries`より先に取る
+            // （待つ間も、Ctrl+Cで片付けられるように。PR #832のレビュー）
+            let lock = lock_config(&self.config_path)?;
             let backup = {
                 let mut unwritten = self.unwritten_entries.lock();
                 let backup =
@@ -546,6 +549,7 @@ impl Setup<'_> {
                 unwritten.clear();
                 backup
             };
+            drop(lock);
             if let Some(backup) = backup {
                 self.io.say(&format!(
                     "Kept the previous config file as {}",
@@ -1297,6 +1301,9 @@ impl Setup<'_> {
         // 間に、ほかで設定ファイルが変わっていれば（`[database]`が足された
         // 等）、書き足さない（重複した`[database]`で壊さない）
         let backup = {
+            // ファイルのロックは、Ctrl+Cが使う`unwritten_entries`より先に取る
+            // （待つ間も、Ctrl+Cで片付けられるように。PR #832のレビュー）
+            let _lock = lock_config(&self.config_path)?;
             let mut unwritten = self.unwritten_entries.lock();
             check_unchanged(&self.config_path, &content, "init")?;
             let backup = append_to_config_file(&self.config_path, &section)?;
@@ -1416,8 +1423,17 @@ impl Setup<'_> {
                 }
             };
             // 質問の間に、ほかで設定ファイルが変わっていれば、上書きしない
-            // （PR #671のレビュー）
+            // （PR #671のレビュー）。確かめてから書き終わるまでロックする
+            // （PR #832のレビュー）
+            let lock = match lock_config(&self.config_path) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    self.could_not_add(&format!("cannot write the config file ({e})"), &entry)?;
+                    return Ok(added);
+                }
+            };
             if std::fs::read_to_string(&self.config_path).ok().as_deref() != Some(&original) {
+                drop(lock);
                 self.could_not_add(
                     "the config file was changed while mcp-rs init was asking. Run mcp-rs init again",
                     &entry,
@@ -1433,6 +1449,7 @@ impl Setup<'_> {
                 }
                 written
             };
+            drop(lock);
             let backup = match written {
                 Ok(backup) => backup,
                 Err(e) => {
@@ -3006,24 +3023,57 @@ impl Uses {
 /// 資格情報の項目の名前（WordPressのサイト等。PR #671のレビュー）。
 /// 入れる前の項目の中身も返す（無ければ・入れなければ`None`）。入れて
 /// 読み戻せなかったら、前の中身に戻す（PR #782のレビュー）
+#[cfg(test)]
 pub(crate) fn ask_database(
     io: &mut dyn Prompt,
     store: &dyn SecretStore,
     entry: Option<&str>,
     reserved: &[String],
 ) -> Result<(DatabaseAnswers, PreviousEntry), Box<dyn std::error::Error>> {
-    let questions = ask_database_questions(io, store, entry, reserved)?;
-    let mut previous = None;
-    if let Some(entry) = &questions.answers.keyring {
-        check_database_entry(store, entry, questions.new_name)?;
-        previous = store.get(entry.trim()).map_err(|e| e.to_string())?;
-        if let Err(e) =
-            store_database_password(io, store, &questions.answers, entry, questions.password)
-        {
-            return Err(put_back_entry(store, entry, previous, e));
-        }
+    ask_database_unstored(io, store, entry, reserved)?.store(io, store)
+}
+
+/// `ask_database`と同じく聞くが、まだ資格情報ストアに入れない（#861）。
+/// 呼ぶ側が、設定ファイルのロックの中で`store`を呼ぶため
+pub(crate) fn ask_database_unstored(
+    io: &mut dyn Prompt,
+    store: &dyn SecretStore,
+    entry: Option<&str>,
+    reserved: &[String],
+) -> Result<PendingDatabase, Box<dyn std::error::Error>> {
+    Ok(PendingDatabase(ask_database_questions(
+        io, store, entry, reserved,
+    )?))
+}
+
+/// 聞き終えて、まだ資格情報ストアに入れていない`[database]`の答え（#861）
+pub(crate) struct PendingDatabase(DatabaseQuestions);
+
+impl PendingDatabase {
+    pub(crate) fn answers(&self) -> &DatabaseAnswers {
+        &self.0.answers
     }
-    Ok((questions.answers, previous))
+
+    /// パスワードを資格情報ストアに入れる。入れる前の項目の中身も返す。入れて
+    /// 読み戻せなかったら、前の中身に戻す（PR #782のレビュー）
+    pub(crate) fn store(
+        self,
+        io: &mut dyn Prompt,
+        store: &dyn SecretStore,
+    ) -> Result<(DatabaseAnswers, PreviousEntry), Box<dyn std::error::Error>> {
+        let questions = self.0;
+        let mut previous = None;
+        if let Some(entry) = &questions.answers.keyring {
+            check_database_entry(store, entry, questions.new_name)?;
+            previous = store.get(entry.trim()).map_err(|e| e.to_string())?;
+            if let Err(e) =
+                store_database_password(io, store, &questions.answers, entry, questions.password)
+            {
+                return Err(put_back_entry(store, entry, previous, e));
+            }
+        }
+        Ok((questions.answers, previous))
+    }
 }
 
 /// 資格情報の項目の、入れる前の中身（無ければ`None`）
@@ -3411,6 +3461,72 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// `lock_config`が、ほかの実行のロックが外れるのを待つ長さ
+const CONFIG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 設定ファイルを確かめてから置き換え終わるまで、ほかのmcp-rsのコマンドを
+/// 待たせるロック（PR #832のレビュー）。返したファイルを捨てると外れる。
+/// `check_unchanged`の後、置き換えの前に、ほかの実行が書くと、その変更が
+/// 消えるため。ロックは、設定ファイルの隣の`.<名前>.mcp-rs-lock`に掛ける
+/// （設定ファイルは名前の付け替えで置き換わり、Windowsではロックしたファイルを
+/// 別に開いて読めないため）。シンボリックリンクは、リンク先の隣に置く。
+/// ロック用のファイルは消さない（消すと、待っていた実行と次の実行が別の
+/// ファイルをロックする）
+pub(crate) fn lock_config(path: &Path) -> io::Result<std::fs::File> {
+    lock_config_within(path, CONFIG_LOCK_TIMEOUT)
+}
+
+/// `lock_config`。ほかの実行のロックを`timeout`まで待つ
+fn lock_config_within(path: &Path, timeout: std::time::Duration) -> io::Result<std::fs::File> {
+    let resolved = symlink_target(path)?;
+    let path = resolved.as_deref().unwrap_or(path);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_dir_all(parent)?;
+    }
+    let lock_path = path.with_file_name(format!(".{name}.mcp-rs-lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot open the lock file {}: {e}", lock_path.display()),
+            )
+        })?;
+    // 止まった実行がロックを持ち続けても、待ち続けない（Ctrl+Cでの片付けを
+    // 止めない。PR #832のレビュー）
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "another mcp-rs command is changing the config file (it holds {}). Try again when it has finished",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot lock {}: {e}", lock_path.display()),
+                ));
+            }
+        }
+    }
+}
+
 /// 質問の間に、ほかで設定ファイルが変わっていないかを確かめる（#779）。
 /// `original`は、質問の前に読んだ中身。変わっていれば（読めなくなった
 /// ときも）、`mcp-rs <command>`をやり直すように知らせるエラー
@@ -3450,7 +3566,8 @@ fn read_config_state(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// `before`（質問の前の`read_config_state`）から変わっていなければ、
 /// `write_config_file`で書く（#785）。質問の間に編集・作成・削除されて
-/// いれば、書かずにエラー（編集を黙って置き換えない）
+/// いれば、書かずにエラー（編集を黙って置き換えない）。呼ぶ側が
+/// `lock_config`のロックを持つ（PR #832のレビュー）
 fn write_config_file_if_unchanged(
     path: &Path,
     content: &str,
@@ -4626,6 +4743,44 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "a");
         crate::private_file::assert_private_on_windows(&path);
         crate::private_file::assert_private_on_windows(&backup);
+    }
+
+    /// 設定ファイルのロックは、外れるまでほかのロックを待たせる。リンクと
+    /// リンク先は同じロック（PR #832のレビュー）
+    #[test]
+    fn test_lock_config_excludes_other_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("config.toml");
+        let lock = lock_config(&path).unwrap();
+        let lock_path = dir.path().join("new").join(".config.toml.mcp-rs-lock");
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        // 外れなければ、待ち続けずにエラー
+        let err = lock_config_within(&path, std::time::Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("another mcp-rs command"));
+        drop(lock);
+        other.try_lock().unwrap();
+        drop(other);
+        assert!(!path.exists());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.toml");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let held = lock_config(&link).unwrap();
+            let other = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            assert!(other.try_lock().is_err());
+            drop(held);
+        }
     }
 
     /// 書き換えは、一時ファイルを残さない（#599）

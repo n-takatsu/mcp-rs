@@ -14,6 +14,38 @@ A plugin is a separate MCP server that mcp-rs starts as a child process, inside 
 
 Plugins work in both STDIO mode (for example, Claude Desktop and Claude Code) and HTTP mode (v0.18.4 and later; in v0.18.3, `[[plugins]]` was ignored in HTTP mode). In HTTP mode, everyone who can reach the HTTP listener can call the plugin's tools, so turn on API key authentication when the listener is not limited to your own machine.
 
+## Why add MCP servers through mcp-rs
+
+An MCP client can also start an MCP server on its own (for example, an entry in Claude Desktop's `claude_desktop_config.json`, or an extension). Added as a plugin of mcp-rs instead, the same server gets what mcp-rs does for every tool call (see [What mcp-rs enforces](#what-mcp-rs-enforces)):
+
+- Every call is in the [audit log](../security/#audit-log), with the WordPress and database calls
+- Calls are rate limited, time out, and have a size limit on answers
+- It can run in a container or on Kubernetes, with no network, or with only [the hosts you allow](#reaching-only-some-hosts)
+- In HTTP mode, the same API keys and tokens decide which tools each user may call
+- Its API keys can stay in the OS credential store, tied to what the plugin runs ([`keyring`](#keeping-api-keys-in-the-os-credential-store))
+
+It also means one entry in each MCP client (mcp-rs) instead of one per server.
+
+How it fits with other ways to add MCP servers:
+
+- **Claude Desktop extensions (`.mcpb`)**: mcp-rs itself can be installed as one (each release has an `.mcpb` file). Its plugins are then set in mcp-rs's config file, as on this page. Other extensions run as their own servers in Claude Desktop, outside mcp-rs, so what mcp-rs enforces does not apply to them
+- **Docker Desktop's MCP Toolkit**: its gateway (`docker mcp gateway run`) is itself an MCP server over standard input/output, so it can be added as a plugin (as a child process; it starts the Toolkit's servers in Docker). mcp-rs does not pass its own environment variables to plugins, so set `command` to the full path of `docker`, and put the variables it needs in `env` (such as `HOME`, or `USERPROFILE`, `APPDATA` and `LOCALAPPDATA` on Windows). The calls to the gateway's tools are then in mcp-rs's audit log and rate limited, but which servers run and how they are isolated is decided by the Toolkit, not by mcp-rs. To have mcp-rs isolate a server, add the server itself as a plugin with [`[plugins.container]`](#running-a-plugin-in-a-container)
+- **The MCP Registry**: [`mcp-rs plugin search` and `add`](#adding-a-server-from-the-registry) (or [the page](#managing-plugins-in-your-browser)) find servers there and add them as plugins
+
+## Plugins you do not know
+
+Anyone can publish an MCP server, and mcp-rs does not review plugins. What a plugin can do:
+
+- **Change what the AI does.** Its tool descriptions and results reach the AI, and can contain instructions (prompt injection, tool poisoning): for example, to call another tool, or to put your data into a request. Limiting the network narrows where the plugin itself can send data: in a container, `network = "none"` leaves it no network, and `"allowlist"` limits the traffic through its proxy to the allowed hosts (which still receive whatever it sends them). For the exceptions, such as services on the Docker host on Docker older than 28, see [Reaching only some hosts](#reaching-only-some-hosts). On Kubernetes, this depends on the cluster enforcing NetworkPolicy (see [Reaching only some hosts on Kubernetes](#reaching-only-some-hosts-on-kubernetes)). Either way, it does not stop the plugin from asking the AI to send your data with other tools
+- **Run with your permissions**, when it runs as a child process. Prefer a container (`mcp-rs plugin add` does this when the server has a Docker image)
+
+So:
+
+- Keep a plugin you do not trust out of the conversations where tools that change things are available (WordPress, `[database]` with `allow_write`, other plugins that write). Check what such a tool is about to do before you approve it
+- Run it in a container with `network = "none"`, or with only the hosts it needs
+- In HTTP mode, give each API key only the tools it needs; a key limited to `@read_only` does not get plugin tools unless you allow them ([`trust_annotations`](#what-mcp-rs-enforces))
+- Read its tool descriptions after adding it (the MCP client shows them, or ask it to list the tools)
+
 ## Before you add a plugin
 
 - **Edit the config file your MCP client actually uses.** That is the file passed with `--config` in your client's MCP settings (for Claude Desktop, the `args` of the mcp-rs entry in `claude_desktop_config.json`). If you keep more than one mcp-rs config file, changes to the others have no effect. When a plugin is configured and `[server] log_level` is `info` (the default) or more detailed, the mcp-rs log has one line for each `[[plugins]]` entry: `Plugin '<name>' started with N tools`, `Plugin '<name>' is not available: ...` (it failed to start), `Plugin '<name>' is disabled` (`enabled = false`), or `Plugin '<name>' is not started: another plugin has the same name`. With `warn`, only the second and the last appear, and with `error`, none do, so check `log_level` first. If none of them appears at `info`, mcp-rs did not read your `[[plugins]]`
@@ -40,8 +72,122 @@ env = { EXAMPLE_API_KEY = "${EXAMPLE_API_KEY}" }
 ```
 
 - `name`: 1 to 64 characters: lowercase letters, digits, `_` and `-` (not `__`, and not starting or ending with `_`, v0.24.0 and later). Each name must be unique
-- `command`: The executable to start. For a script, give the interpreter as `command` and the script in `args` (for example, `command = "node"`, `args = ["server.js"]`). A name without a folder (such as `node`) is looked up in `PATH`. A relative path with a folder (such as `./server` or `bin/server.exe`) is relative to the folder of the config file (v0.29.0 and later; up to v0.28.0, to the folder mcp-rs was started in, which in Claude Code is the folder you opened). `working_dir` works the same way. In a container or on Kubernetes, both are paths inside the container and are not changed
+- `command`: The executable to start. For a script, give the interpreter as `command` and the script in `args` (for example, `command = "node"`, `args = ["server.js"]`). A name without a folder (such as `node`) is looked up in `PATH`. A relative path with a folder (such as `./server` or `bin/server.exe`) is relative to the folder of the config file (v0.29.0 and later; up to v0.28.0, to the folder mcp-rs was started in, which in Claude Code is the folder you opened). `working_dir` works the same way. In a container or on Kubernetes, both are paths inside the container and are not changed; `docker_command` and `kubectl_command`, which run on your computer, are relative to the folder of the config file in the same way (v0.32.0 and later)
 - `env`: The only environment variables the plugin receives. `${VAR}` is replaced with mcp-rs's own environment variable. If `VAR` is not set, that entry is not passed at all
+
+- `keyring`: The name of an entry in the OS credential store that holds more environment variables for the plugin, such as API keys (v0.32.0 and later). See [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)
+
+## Keeping API keys in the OS credential store
+
+From v0.32.0, a plugin's API keys and tokens can be kept in the OS credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux) instead of the config file or environment variables. This also works when the MCP client (such as Claude Desktop) does not pass your environment variables to mcp-rs.
+
+```sh
+mcp-rs plugin keyring set example   # asks for the names and values of the variables (values are not shown)
+mcp-rs plugin keyring show example  # what the entry is for and the variable names (not the values)
+mcp-rs plugin keyring delete example
+```
+
+`set` takes the plugin name. It stores the variables in the entry named by `keyring` in the plugin's `[[plugins]]`; without `keyring`, the entry is named after the plugin, and `set` offers to add `keyring = "example"` (keeping a backup copy and the comments). Running `set` again keeps the stored variables and adds or replaces the ones you enter. `show` and `delete` take the entry name. `--config <path>` works as for the other `mcp-rs plugin` commands.
+
+```toml
+[[plugins]]
+name = "example"
+keyring = "example"
+env = { EXAMPLE_REGION = "eu" }   # variables in env and in the entry are both passed
+```
+
+- The entry is tied to the plugin's settings as they were when you ran `set`: everything in its `[[plugins]]` that decides what runs, where, and with what (`command`, `args`, `env`, `working_dir`, and all of `[plugins.container]` or `[plugins.kubernetes]`, such as `mounts`, `network`, `docker_command`, `context` and `namespace`), compared exactly as written. mcp-rs passes the variables only to a plugin whose settings still match, so a config file someone else wrote cannot hand them to another program
+- Not tied: `name`, `enabled`, `keyring`, `call_timeout_seconds`, `max_response_bytes`, `rate_limit`, `trust_annotations`, `wordpress_sites`, the resource limits (`memory`, `cpus`, `cpu`, `pids_limit`), `start_timeout_seconds`, `image_pull_policy`, and the image's tag and digest (so updating the image needs nothing). After changing anything else, run `set` again
+- Without `working_dir`, a child-process plugin with `keyring` runs in the folder of the config file (not the folder mcp-rs was started in, so a relative path in the arguments always means the same file). A plugin on Kubernetes with `keyring` must set both `context` and `namespace`
+- `show` and the error messages show the image or the command and the number of arguments, not the arguments or the values of `env`
+- A variable may be either in `env` or in the entry, not in both: if both have it, the plugin does not start (on Windows, names that differ only in case are the same variable). In a container or on Kubernetes, the names in the entry follow the same rules as `env` there: in a container, not `PATH` or `DOCKER_*`; on Kubernetes, only letters, digits, `-`, `.` and `_`, and not the proxy variables with `network = "allowlist"`. `set` refuses such a name before asking for its value
+- If the entry cannot be read, the plugin does not start, and the message says why. `mcp-rs check` checks the entry, also with `--offline`
+- `mcp-rs uninstall` offers to delete the entries named by `keyring` in `[[plugins]]` too. An entry that no `keyring` names (for example when you did not let `set` add `keyring`, or writing the config file failed) is not found this way: delete it with `mcp-rs plugin keyring delete <entry>`
+- The entry does not check which Docker daemon or Kubernetes cluster the variables go to. `docker` and `kubectl` choose it from the environment mcp-rs runs in (such as `DOCKER_HOST`, `DOCKER_CONTEXT` and `KUBECONFIG`), so keep that environment under your own control
+
+## Using a WordPress site registered in mcp-rs
+
+From v0.32.0, a plugin can use the WordPress sites that mcp-rs itself uses ([handlers.wordpress]), without being given their passwords. This is for plugins that add tools for WordPress plugins (such as WooCommerce, Redirection or ACF) that mcp-rs does not have.
+
+```toml
+[[plugins]]
+name = "shop"
+wordpress_sites = ["shop"]   # the <name> of [handlers.wordpress.sites.<name>] (even with one site there); when url is written directly in [handlers.wordpress], the name is "default"
+
+[plugins.container]
+image = "ghcr.io/example/woocommerce-mcp@sha256:..."
+# network stays "none": the plugin does not connect to the site itself
+```
+
+mcp-rs does not pass the site's URL, user name or application password to the plugin (the site's answers can still show its URL, for example in the `link` header or in the links in the body). Instead, while one of the plugin's tools is being called, the plugin sends mcp-rs a JSON-RPC request over the same connection (its standard input and output), and mcp-rs sends it to the site with the credentials:
+
+```json
+{"jsonrpc": "2.0", "id": "1", "method": "mcp-rs/wordpress/request",
+ "params": {"requestId": 7, "site": "shop", "method": "GET",
+            "path": "/wp-json/wc/v3/products", "query": {"per_page": 10}}}
+```
+
+- `requestId`: the `id` of the `tools/call` request that the plugin is handling (as the plugin received it; `7` above). mcp-rs relays the request only when it names the tool call mcp-rs is waiting for, so a request that names a call that was cancelled or answered already is refused, and a request is not sent if the call is cancelled before mcp-rs sends it. mcp-rs cannot check that the plugin names the right call: a plugin that names the current call for work of an earlier one is recorded under the current call
+- `site`: one of the plugin's `wordpress_sites` (can be left out when it has only one). `method`: `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. `path`: under `/wp-json/` (the site's REST API), without `?`, `#`, `.` or `..` segments. `query`: an object of strings, numbers, booleans, or arrays of them (an array is sent as `name[]=a&name[]=b`, so that WordPress gets all of the values); not `_method`, `_envelope`, `_jsonp` or `rest_route` (also written as PHP reads them, such as `.method`, ` _method` or `_method[]`; names with control characters are refused too), which make WordPress change how it handles the request (for example, `_method=DELETE` would turn a `GET` into a deletion, and `rest_route` would send the request to another route than `path`). So that a plugin cannot get its own way to sign in to the site without mcp-rs, these are refused too: paths with an `application-passwords` part (they make a new password), the batch API (`/wp-json/batch/v1`, which could carry such requests), and requests other than `GET` to `/wp-json/wp/v2/users` (they can change a user's password). mcp-rs compares the path as WordPress reads it (with `%`-encoded characters decoded, in any case). `body`: any JSON, sent as `application/json` (not with `GET`)
+- The answer is `{"status": 200, "headers": {...}, "body": ...}`, with the status of the site's answer (also for errors such as 404), the headers `content-type`, `link`, `x-wp-total` and `x-wp-totalpages`, and the body as JSON (or as a string, if it is not JSON). A request that mcp-rs refuses, or that cannot reach the site, gets a JSON-RPC error
+- A plugin learns which sites it can use from `initialize` (`capabilities.experimental["mcp-rs/wordpress"].sites`) and from the environment variable `MCP_RS_WORDPRESS_SITES` (the names, separated by `,`)
+
+What mcp-rs enforces:
+
+- **Only the sites you name**, and only sites that mcp-rs uses: a site with `enabled = false`, or any site when `[handlers.wordpress]` is not enabled, cannot be named, and the plugin does not start. `mcp-rs check` reports it, also with `--offline`
+- **Only the REST API of that site**, over HTTPS. mcp-rs does not follow redirects, so the credentials are never sent to another address
+- **Only during the tool call it belongs to**: a request sent at any other time (for example while the plugin starts), or whose `requestId` is another call (for example one that was cancelled or answered already), is refused. The request belongs to the call: when the call is cancelled or reaches `call_timeout_seconds`, mcp-rs stops waiting for the site, but a request already sent to the site runs to the end and is recorded in the audit log. If the call ends before the plugin gets the answer, mcp-rs stops the plugin, because it would keep waiting for that answer. When the plugin stops (mcp-rs ends, or the plugin is removed or changed), mcp-rs waits up to 10 seconds for requests still being sent, so that they are recorded. A request that takes longer (a site's `timeout_seconds` is 30 seconds by default) may not be recorded; the log then says so
+- **Audit log and rate limit**: each request that passes the checks above is recorded in the audit log (plugin, site, method, the status, and who called the tool). A request refused by the checks (for example, a path outside `/wp-json/`) is not sent and not recorded; the plugin gets an error. Of the path, the first three parts after `/wp-json/` (the namespace and the first part of the route, such as `wc/v3/products`) are recorded as they are, and of the parts after them, only the ones that are digits only (such as IDs, for example `123456` in `/wp-json/wc/v3/products/123456`); other parts become `*`. So do not use a plugin that passes a secret value in the first three parts, or a secret number in any part, of the path. When the site answered but its body could not be read (for example, larger than 8 MB), the status is recorded too, and limited by the site's `rate_limit` (counted for each plugin, apart from the WordPress tools of mcp-rs)
+- **Otherwise, what the plugin can do with the site is limited only by the WordPress user**: it can do anything the WordPress user can do through the REST API, including changing and deleting content. Name a site only for a plugin you trust, and use a WordPress user with only the roles the plugin needs. With an API key or token limited to `@read_only` in HTTP mode, a plugin's tools are left out unless you set `trust_annotations = true`; a tool that the plugin marks read-only (`readOnlyHint`) can send only `GET` requests to the site (whether or not `trust_annotations` is set), so a plugin cannot use such a tool to change the site; still check the plugin before setting it, because a `GET` can also read anything the WordPress user can read
+- Changes to `[handlers.wordpress]` take effect when mcp-rs restarts, also for plugins
+
+## Managing plugins from the command line
+
+From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins, and adds them:
+
+```sh
+mcp-rs plugin list                 # name, enabled or not, how it runs, image or command
+mcp-rs plugin disable example      # enabled = false
+mcp-rs plugin enable example       # enabled = true
+mcp-rs plugin remove example       # removes the [[plugins]] entry, with [plugins.container] and the other tables under it
+mcp-rs plugin search filesystem    # --limit <n> (default 10), --registry <url>
+mcp-rs plugin add io.github.github/github-mcp-server   # --name <name>, --registry <url>; see Adding a server from the registry
+mcp-rs plugin ui                   # a page in your browser to list, enable, disable, remove, search and add; see Managing plugins in your browser
+mcp-rs plugin keyring set example  # see Keeping API keys in the OS credential store
+```
+
+- `list`, `add`, `enable`, `disable` and `remove` use the config file given with `--config <path>`; without it, the file in `MCP_RS_CONFIG`, or `~/.config/mcp-rs/config.toml`. Use the file your MCP client uses (see [Before you add a plugin](#before-you-add-a-plugin))
+- `add`, `enable`, `disable` and `remove` keep the comments in the config file, and keep the previous file as a backup copy next to it (`config.toml.bak-<date>-<time>`), like `mcp-rs init`. They do not write anything when nothing changes. While replacing the file, they lock `.config.toml.mcp-rs-lock` next to it, so two commands run at the same time do not undo each other's change (`mcp-rs init` and `mcp-rs database-keyring set` use the same lock). If another command holds the lock for more than 10 seconds, they stop with an error instead of waiting. The lock file stays; it is empty and safe to leave
+- `list` shows a process plugin's command and the number of its arguments, not the arguments themselves, so a token written in `args` does not end up in the terminal or its logs
+- A running mcp-rs applies the change within a few seconds (see [Changing plugins while mcp-rs runs](#changing-plugins-while-mcp-rs-runs))
+- `search` does not change the config file. For each server, it shows the packages it can be started from (for example `npm`, `pypi`, or a Docker image, which can run in [`[plugins.container]`](#running-a-plugin-in-a-container)) and the environment variables it requires. mcp-rs starts plugins over standard input/output only, so servers offered only over HTTP (remote) cannot be used as plugins. To use one, run `mcp-rs plugin add` with its name, or add `[[plugins]]` by hand as described above
+- Anyone can publish to the MCP Registry, and mcp-rs does not check the servers there. A plugin runs someone else's program: prefer running it in a container, with `network = "none"` or [`"allowlist"`](#reaching-only-some-hosts), and read [What mcp-rs enforces](#what-mcp-rs-enforces)
+
+### Managing plugins in your browser
+
+`mcp-rs plugin ui` opens a page in your browser that lists the plugins in the config file (as `list` does) and enables, disables or removes them (as `enable`, `disable` and `remove` do, with the same backup copy and lock). It also searches the MCP Registry and adds servers: choose **Add** on a result, and the page asks the same questions as [`mcp-rs plugin add`](#adding-a-server-from-the-registry), one at a time, shows the `[[plugins]]` entry, and adds it after you confirm. Your answers stay in mcp-rs; secret values (API keys) are not shown again, and go to the OS credential store as with `add`. `--registry <url>` works as for `search` and `add`. If the config file changes after the page shows the list (for example, edited by hand), the page changes nothing and asks you to check the list again. It runs until you press Ctrl+C in its terminal. `--config <path>` works as for the other commands; `--no-open` prints the page's address without opening the browser.
+
+The page can change the config file, so mcp-rs keeps other sites from using it:
+
+- It listens on `127.0.0.1` only, on a free port chosen each time
+- The address it prints and opens (`http://127.0.0.1:<port>/ui/<code>/`) works once: only that page gets a session token, which the page keeps for its tab (in `sessionStorage`, which belongs to `127.0.0.1:<port>` only) and the address changes to `/ui/`. Someone who sees the address later (in the terminal, or in the arguments of the program that opens the browser) cannot use it. The token is not kept in a cookie, which the browser would also send to other services on `127.0.0.1`. To open the page in another tab or browser, run `ui` again. The code and the token are made anew each time
+- The page sends the token in a header with each request; pages of other sites cannot read it, nor send that header without asking first (a CORS preflight), which mcp-rs does not answer
+- Requests with another `Host` than `127.0.0.1:<port>` are refused (against DNS rebinding), and so are changes from another origin
+- The page loads nothing from other sites, runs no inline scripts, cannot be shown in another page's frame, and does not send its address to other sites (`Referrer-Policy: no-referrer`)
+
+### Adding a server from the registry
+
+`mcp-rs plugin add <server name>` takes the name as `search` shows it (for example `io.github.github/github-mcp-server`), asks a few questions in the terminal, shows the `[[plugins]]` entry it will add, and adds it after you confirm:
+
+- A server with a Docker image runs in a container (`[plugins.container]`). The image is pinned by its digest (`ghcr.io/github/github-mcp-server:2.3.0@sha256:...`), found with `docker buildx imagetools inspect` without downloading the image. If the digest cannot be found (for example without Docker Buildx), `add` asks whether to write the image with its tag only; the default is not to add the plugin
+- For a container, `add` asks whether the server needs to reach the internet. If it does, enter the hosts it may reach (`api.github.com:443`, separated by commas): `add` writes `network = "allowlist"` and `allowed_hosts`. Otherwise it writes `network = "none"`
+- Of the arguments the registry gives for `docker run`, only environment variables (`-e NAME=value`) are used. The others (such as `-p` or `-v`) are not, and `add` tells you which: they could weaken the isolation. Add [`mounts`](#running-a-plugin-in-a-container) yourself if the server needs files
+- A server with only an npm or PyPI package runs as a process with `npx` or `uvx`, with your permissions and without isolation. `add` says so and adds it only if you answer `y`. The package's version is pinned (`pkg@1.2.3`, `pkg==1.2.3`): a package without an exact version in the registry (none, `latest`, `^1.2`) is refused. So is a package name that is not a plain npm or PyPI name (such as a URL or a git reference), and a package from another package registry than npmjs.org or pypi.org (`npx` and `uvx` would run a package with the same name from the default one). The arguments the registry gives for `npx` or `uvx` themselves are not used (they could make it fetch the package from somewhere else); `add` tells you which. Node.js (`npx`) or uv (`uvx`) must be installed and in `PATH` when you run `add`. Since mcp-rs does not pass its own environment variables to plugins, `add` writes the full path of `npx` or `uvx` as `command`, and in `env` the variables they need, taken from the environment you run `add` in: `PATH` (only the folders of `npx` or `uvx` and, for `npx`, of `node`, which `npx` runs on, and the system folders) and your home folder (`HOME`; on Windows `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP`). The registry cannot set these, nor `PATH`-like variables
+- `add` asks for the environment variables and arguments the registry lists. Secret values (marked `isSecret` in the registry) are not written in the config file: they are stored in the OS credential store and passed with `keyring` (see [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)). An argument that needs a secret value is not added; `add` tells you which. A value from the registry that contains `${...}` is not written either, since mcp-rs would replace it with its own environment variable when it starts the plugin. Neither is a variable that changes how the program that starts the plugin runs (such as `LD_PRELOAD`, `HTTPS_PROXY`, `NODE_OPTIONS` or `npm_config_registry`): a container plugin's variables pass through the `docker` process too
+- If the config file writes the plugins as `plugins = [...]`, the new plugin is added to that list
+- The plugin is named after the last part of the server name (`github-mcp-server`); use `--name <name>` for another name. If the config file already has a plugin with the name, nothing is written
+- `add` checks the new entry as mcp-rs does when it starts before writing it. It writes the config file first, then the credential store, so `mcp-rs uninstall` finds the entry even if storing failed (run `mcp-rs plugin keyring set <name> --config <path>` then, with the same config file)
+- To run the plugin on Kubernetes, or with other settings, edit the entry after adding it. After changing the settings of a plugin with `keyring`, run `mcp-rs plugin keyring set <name>` again
 
 ## Running a plugin in a container
 
@@ -59,7 +205,7 @@ mounts = [
 ]
 
 # Optional:
-# network = "none"          # default. Use "bridge" only for plugins that must reach the network
+# network = "none"          # default. "allowlist" (v0.32.0 and later) reaches only allowed_hosts; "bridge" reaches every address
 # memory = "512m"           # default
 # pids_limit = 256          # default
 # cpus = "1.0"              # default: no limit
@@ -84,9 +230,47 @@ By default, mcp-rs starts the container with:
 | `--memory=512m`, `--pids-limit=256` | Limits on memory and number of processes |
 | `--rm`, `--init` | The container is removed when the plugin stops |
 
-When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode, including on Ctrl+C, and on SIGTERM from `docker stop` or `systemctl stop` on Linux and macOS, even while plugins are still starting), it also runs `docker rm -f` on the container and waits up to 10 seconds for it to finish; if it takes longer, the log warns you to remove the container by hand. Containers are named `mcp-rs-<plugin name>-<random>` and labeled `mcp-rs.plugin=<plugin name>`, so you can list them with `docker ps --filter label=mcp-rs.plugin`.
+When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode, including on Ctrl+C, and on SIGTERM from `docker stop` or `systemctl stop` on Linux and macOS, even while plugins are still starting), it also runs `docker rm -f` on the container and waits up to 10 seconds for it to finish. From v0.32.0, a signal received while a plugin is still starting stops that start at once (the rest of the plugins are not started), instead of waiting for it to finish starting (up to `start_timeout`, 30 seconds by default), and starts the cleanup at once. This makes it much more likely that the cleanup ends within the grace period of `docker stop` (10 seconds by default), but does not guarantee it: the 10 seconds that mcp-rs waits for the cleanup are counted from when it starts stopping the plugins, and a container that was still being created is removed again 3 seconds later. When mcp-rs itself runs in a container, give it more time to stop, for example `docker stop --timeout 30`, or `stop_grace_period: 30s` in Docker Compose; if it takes longer and mcp-rs is still running when those 10 seconds end (it is not killed first, for example by `docker stop` after its grace period), the log warns you to remove the container by hand. Containers are named `mcp-rs-<plugin name>-<random>` and labeled `mcp-rs.plugin=<plugin name>`, so you can list them with `docker ps --filter label=mcp-rs.plugin` (and the networks of `network = "allowlist"` with `docker network ls --filter label=mcp-rs.plugin`).
 
 If the plugin cannot start (for example, Docker is not running or the image has not been pulled), the warning says so, and Docker's own message is in the log lines that start with `[plugin <name>]`.
+
+### Reaching only some hosts
+
+A plugin that calls an outside API needs the network, but with `network = "bridge"` it can send what it receives from the AI client to any address. From v0.32.0, `network = "allowlist"` relays its traffic (through `HTTPS_PROXY`) only to the hosts and ports you list (see below for what this does not cover):
+
+```toml
+[plugins.container]
+image = "example/search-mcp@sha256:..."   # pin the image by digest
+network = "allowlist"
+allowed_hosts = ["api.example.com:443"]   # host:port; "*.example.com:443" also allows its subdomains
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+# allow_unisolated_gateway = true   # only for Docker older than 28 or Podman; see below
+```
+
+mcp-rs then:
+
+1. creates an internal Docker network (`docker network create --internal`, named `mcp-rs-<plugin name>-<random>-net`), from which containers cannot reach the outside. On Docker 28 or later, its gateway is also isolated (`com.docker.network.bridge.gateway_mode_ipv4=isolated`), so that the plugin cannot reach services on the Docker host through the gateway address. mcp-rs decides this by the engine version (`docker version`): on an older engine, the plugin does not start unless `allow_unisolated_gateway = true` is set (then mcp-rs creates the network without it and warns in the log), and when the version cannot be read, the plugin does not start
+2. creates a second, ordinary network (`mcp-rs-<plugin name>-<random>-out`) and starts an egress proxy in a second container (`mcp-rs-<plugin name>-<random>-egress`), on both networks. The proxy is mcp-rs itself (`mcp-rs egress-proxy`), from the mcp-rs Docker image of the same version, with the same restrictions as the plugin (no capabilities, read-only)
+3. starts the plugin on the internal network, with `HTTPS_PROXY` and `HTTP_PROXY` (and the lower-case names) set to the proxy
+
+The proxy relays only `CONNECT host:port` (the way HTTPS goes through a proxy) to a host and port in `allowed_hosts`. After that, it passes the bytes through as a TCP tunnel without decrypting or checking them, so traffic that is not TLS also reaches an allowed host and port: what it limits is the destination. It looks up the name itself and does not connect when the name points to a loopback, private, link-local or other non-public address, so an allowed name that points to such an address does not reach it. An allowed name that points to a public address of the Docker host or of another of your machines is still connected to, on the allowed port. Plain HTTP requests to the proxy (`GET http://...`) and IP addresses are refused. The proxy's messages, including each allowed and refused connection, are in the log lines that start with `[plugin <name>/egress]`. When the plugin stops, mcp-rs removes both containers and both networks.
+
+Before using it:
+
+- Pull the proxy image as well, the same as the plugin image: `docker pull ghcr.io/n-takatsu/mcp-rs:<version>` (the version of your mcp-rs, without the `v`), or set `egress_proxy_image`
+- It needs Docker 25 or later (the proxy is started with two `--network` options)
+- The plugin's `name` can be at most 36 characters, because the proxy's container name is used as a host name
+- The plugin must use the proxy settings in `HTTPS_PROXY`. Most HTTP libraries do; a plugin that ignores them cannot reach the allowed hosts (but may still reach services on the Docker host, see below)
+- Pin the plugin image by digest (`image@sha256:...`): an image name such as `:latest` can point to different contents later
+
+What it does not protect:
+
+- A plugin can still send data to the allowed hosts themselves
+- On Docker older than 28 (or another engine, such as Podman, that does not support the isolated gateway), the plugin could reach services on the Docker host at the internal network's gateway address without going through the proxy (on Docker 29.9 without the isolated gateway, this was checked to be possible). From v0.32.0, mcp-rs does not start such a plugin, and says why. To start it anyway, set `allow_unisolated_gateway = true` in `[plugins.container]`; mcp-rs then warns in the log, and you should not leave services without authentication listening on all addresses of that host. If the plugin has `keyring`, run `mcp-rs plugin keyring set` again after adding it, because the setting is tied to the entry
+- A tunnel through which nothing passes in either direction for 5 minutes is closed, so that connections left open do not use up the proxy (it relays up to 256 at a time). A connection that keeps passing data is not closed
+- Name lookups of the plugin are answered by Docker's own DNS server. On Docker 29.9, it does not look up outside names for an internal network (checked); other versions may differ, and then a plugin may be able to send small amounts of data in DNS queries
+- It applies to container and Kubernetes plugins only (for Kubernetes, see [Reaching only some hosts on Kubernetes](#reaching-only-some-hosts-on-kubernetes)). A child-process plugin has no isolation
+- Limiting the network does not stop prompt injection: a plugin can still write instructions for the AI in its tool descriptions and results. Do not use a plugin you do not trust in the same conversation as tools that change things (WordPress, `[database]` with `allow_write`); check what such tools are about to do before you approve them; and in HTTP mode, give separate API keys the tools they need
 
 ## Running a plugin on Kubernetes
 
@@ -105,7 +289,7 @@ image = "registry.example.com/my-mcp-server:1.0"
 # Optional:
 # namespace = "mcp-plugins"          # default: the current namespace of your kubeconfig
 # context = "my-cluster"             # default: the current context of your kubeconfig
-# network = "none"                   # default. "allow" lets the plugin use the network
+# network = "none"                   # default. "allowlist" (v0.32.0 and later) reaches only allowed_hosts; "allow" lets the plugin use the network
 # memory = "512Mi"                   # default
 # cpu = "500m"                       # default
 # run_as_user = 65532                # default. 0 (root) is not allowed
@@ -124,9 +308,10 @@ What mcp-rs creates:
 
 | Resource | Details |
 |---|---|
-| NetworkPolicy `mcp-rs-plugin-deny-all` | Created once per namespace when `network = "none"`. Blocks all traffic to and from pods labeled `mcp-rs.network=none` |
+| NetworkPolicy `mcp-rs-plugin-deny-all` | Created once per namespace when `network = "none"` or `"allowlist"`. Blocks all traffic to and from pods labeled `mcp-rs.network=none` |
 | Job `mcp-rs-<plugin name>-<random>` | `backoffLimit: 0` (never restarted), deleted by Kubernetes 60 seconds after it finishes |
-| Secret (same name as the Job) | Only when `env` is set. Owned by the Job from the moment it is created: mcp-rs creates the Job suspended, then the Secret, then resumes the Job. If the Job is gone, Kubernetes deletes the Secret |
+| Secret (same name as the Job) | Only when `env` is set (or `network = "allowlist"`). Owned by the Job from the moment it is created: mcp-rs creates the Job suspended, then the Secret, then resumes the Job. If the Job is gone, Kubernetes deletes the Secret |
+| Pod `<Job name>-egress` and NetworkPolicies `<Job name>` and `<Job name>-egress` | Only when `network = "allowlist"` (see below). Owned by the Job, like the Secret |
 
 The plugin's pod runs with:
 
@@ -139,9 +324,21 @@ The plugin's pod runs with:
 | `automountServiceAccountToken: false`, `enableServiceLinks: false` | No access token for the Kubernetes API, and no environment variables describing the cluster's services (Kubernetes still sets the API server's address, such as `KUBERNETES_SERVICE_HOST`) |
 | Label `mcp-rs.network=none` | Covered by the NetworkPolicy above (unless `network = "allow"`) |
 
-When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl delete` on the Job and the Secret and waits up to 10 seconds for it to finish. A tool call still in progress when mcp-rs exits ends with an error. If mcp-rs is killed, the plugin's standard input closes, the plugin exits, and Kubernetes deletes the Job 60 seconds later.
+When mcp-rs stops the plugin (or exits, in STDIO or HTTP mode), it runs `kubectl delete` on the Job and the Secret (and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies) and waits up to 10 seconds for it to finish. A tool call still in progress when mcp-rs exits ends with an error. If mcp-rs is killed, the plugin's standard input closes, the plugin exits, and Kubernetes deletes the Job 60 seconds later.
 
-> **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` has no effect. Check with your cluster administrator.
+If mcp-rs is killed while it is starting a plugin with `env` or `network = "allowlist"` (before it resumes the suspended Job), the Job stays suspended and is not deleted, and neither are its Secret and, with `network = "allowlist"`, the proxy's pod and both NetworkPolicies. The proxy's pod keeps running and counts toward the namespace's quotas, but accepts connections only from the plugin's pod, which never starts. Look for such Jobs (`SUSPENDED` is `true`), and delete them: Kubernetes then deletes what it owns. Listing Jobs needs `list` on `jobs`, which the Role below does not grant (mcp-rs does not need it), so run these as a user who has it, such as the namespace's administrator. Add `-n` and `--context` with the `namespace` and `context` of `[plugins.kubernetes]` if you set them:
+
+```sh
+kubectl get jobs -l mcp-rs.plugin -n mcp-plugins --context my-cluster \
+  -o custom-columns=NAME:.metadata.name,SUSPENDED:.spec.suspend
+kubectl delete job <Job name> -n mcp-plugins --context my-cluster
+```
+
+> **NetworkPolicy needs a network plugin that enforces it.** Most clusters do (for example, Calico and Cilium; also kind's default network, kindnet, from kind v0.24.0; v0.23.0 and earlier do not enforce it). On a cluster whose network plugin ignores NetworkPolicy, `network = "none"` and `network = "allowlist"` have no effect. Check with your cluster administrator.
+>
+> NetworkPolicies add up: a pod may receive or send whatever any policy that selects it allows. If another NetworkPolicy in the namespace selects the plugin's pod (for example, one with an empty `podSelector` that allows all outgoing traffic), the plugin can also send that traffic, and `network = "none"` and `network = "allowlist"` no longer limit it. Use a namespace for plugins in which no other policy allows their pods to send traffic.
+>
+> A NetworkPolicy takes effect only after the network plugin has applied it, and the Kubernetes API does not tell when that has happened. Right after `mcp-rs-plugin-deny-all` (and, with `network = "allowlist"`, the plugin's own policy) is first created, a plugin pod that starts before the policy is in effect on its node may be able to send traffic for that short time. Creating `mcp-rs-plugin-deny-all` in the namespace in advance (for example, by starting a plugin with `network = "none"` once, and waiting a while before using other plugins) reduces this risk, but does not guarantee it: Kubernetes guarantees isolation only for pods created after the network plugin has processed the policy, which cannot be observed.
 >
 > Even where it is enforced, traffic between a pod and the node it runs on may still be allowed: Kubernetes leaves this to the network plugin. For example, on a single-node kind cluster, the plugin can still open a connection to the API server, which runs on the same node. The plugin has no service account token, so the API server treats it as an anonymous user.
 
@@ -162,20 +359,66 @@ rules:
     verbs: ["create", "delete"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    verbs: ["get", "create", "patch"]
+    verbs: ["get", "create", "patch", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]
     resources: ["pods/attach"]
     verbs: ["create"]
 ```
 
-Until v0.29.0, mcp-rs needed `patch` on `secrets` instead of `get` and `patch` on `jobs`. `get` and `patch` on `jobs` are used only for plugins with `env` (`kubectl patch` reads the Job before changing it).
+Until v0.29.0, mcp-rs needed `patch` on `secrets` instead of `get` and `patch` on `jobs`. `get` and `patch` on `jobs` are used only for plugins with `env` or `network = "allowlist"` (`kubectl patch` reads the Job before changing it). `create` and `delete` on `pods`, and `delete` on `networkpolicies`, are used only with `network = "allowlist"` (from v0.32.0).
 
-Plugins with `env` need Kubernetes 1.22 or later (the Job's `spec.suspend`, on by default since 1.22). Plugins without `env` do not use it.
+A Role cannot limit `create` and `delete` to the names mcp-rs uses, so these permissions apply to every Job, Secret, pod and NetworkPolicy in the namespace. Whoever can use them (or takes over mcp-rs's credentials) can delete other workloads there, and NetworkPolicies that protect them, including `mcp-rs-plugin-deny-all`. Give mcp-rs a namespace of its own for plugins, without other workloads, and do not grant these permissions in a shared namespace.
+
+Plugins with `env` or `network = "allowlist"` need Kubernetes 1.22 or later (the Job's `spec.suspend`, on by default since 1.22). Other plugins do not use it.
+
+### Reaching only some hosts on Kubernetes
+
+From v0.32.0, `network = "allowlist"` works on Kubernetes as well, with the same `allowed_hosts` and `egress_proxy_image` as [in a container](#reaching-only-some-hosts):
+
+```toml
+[plugins.kubernetes]
+image = "registry.example.com/search-mcp@sha256:..."   # pin the image by digest
+network = "allowlist"
+allowed_hosts = ["api.example.com:443"]
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+```
+
+mcp-rs then, before the plugin's pod starts (the Job is created suspended):
+
+1. starts the egress proxy (`mcp-rs egress-proxy`) in a pod of its own, `<Job name>-egress`, with the same restrictions as the plugin (not root, no capabilities, read-only, no service account token), and waits until it listens (on IPv6 and IPv4, whichever the node supports)
+2. labels the plugin's pod for `mcp-rs-plugin-deny-all` (as with `network = "none"`), and creates a NetworkPolicy for it that allows outgoing traffic only to the proxy's pod on port 3128. Unless another policy allows more (see above), the plugin cannot reach anything else, not even the cluster's DNS server. Because `mcp-rs-plugin-deny-all` stays, the plugin's traffic stays blocked even if this policy is deleted before the pod has stopped
+3. creates a NetworkPolicy for the proxy's pod that accepts connections only from this plugin's pod. mcp-rs does not limit the proxy's own outgoing traffic: the proxy decides where to connect, and does not connect to non-public addresses (such as other pods, services and nodes). If a policy in the namespace blocks outgoing traffic of all pods, allow the proxy's pod (label `mcp-rs.egress-proxy`) to send to the cluster's DNS server (port 53) and to the ports in `allowed_hosts`; otherwise the plugin's requests fail
+4. sets `HTTPS_PROXY` and `HTTP_PROXY` (and the lower-case names) of the plugin to the proxy's pod IP address (in the Job's Secret, with `env`), and resumes the Job
+
+The proxy runs in a separate pod, not in the plugin's pod, because a NetworkPolicy applies to a whole pod and cannot tell its containers apart. The proxy's pod and both NetworkPolicies are owned by the Job, so Kubernetes deletes them with it. The proxy's messages, including each allowed and refused connection, are in its pod's log: `kubectl logs <Job name>-egress`.
+
+On a kind cluster with Calico, a test plugin reached an allowed host, was refused (403) for another host and for plain HTTP (405), and could not connect directly to an outside address, to the cluster's DNS server, to the API server's service address or to the node.
+
+Before using it:
+
+- Make the proxy image available to the cluster, the same as the plugin image: `ghcr.io/n-takatsu/mcp-rs:<version>` (the version of your mcp-rs, without the `v`), or a copy in your own registry with `egress_proxy_image`
+- The plugin must use the proxy settings in `HTTPS_PROXY`, and must not need to look up the allowed host's name itself: most HTTP libraries send the name to the proxy (`CONNECT api.example.com:443`) without looking it up
+- The proxy's pod counts toward the namespace's quotas (memory limit 64Mi, CPU 250m)
+
+What it does not protect: the same as [in a container](#reaching-only-some-hosts) (data sent to the allowed hosts themselves, and prompt injection). In addition, it has no effect where the network plugin does not enforce NetworkPolicy (see above), and where the network plugin allows traffic between a pod and its node.
 
 If the plugin cannot start (for example, the image cannot be pulled, or the pod does not start within `start_timeout_seconds`), the warning says why, and `kubectl`'s own message is in the log lines that start with `[plugin <name>]`.
+
+## Changing plugins while mcp-rs runs
+
+From v0.32.0, mcp-rs checks the config file every few seconds while it runs. When `[[plugins]]` changes, it starts the plugins that were added or enabled, stops the ones that were removed or disabled, and restarts the ones whose settings changed. The other plugins keep running. This covers changes made with `mcp-rs plugin add`, `enable`, `disable`, `remove` and `ui`, and changes made by hand.
+
+- In STDIO mode, mcp-rs then tells the MCP client that the tools changed (`notifications/tools/list_changed`), and clients that support it (such as Claude Desktop and Claude Code) read the list again. In HTTP mode, mcp-rs cannot send this notification; clients read the list again when it expires (`ttlMs`, one minute for MCP 2026-07-28 clients), or when they reconnect
+- A plugin that cannot start is shown by `mcp_rs_status`, as at startup. It is tried again each time the config file is saved (even with the same content), so after fixing what it needs (for example, installing its command), save the config file again. Once it starts, it is no longer shown as failed. A config file that cannot be read (for example, with a TOML error while you edit it) is ignored until it can be read again, and the plugins keep running as they were; the log says so
+- A plugin that is restarted, or added again, gets a new connection: a call to it that was running is stopped
+- Only `[[plugins]]` is applied this way. Other changes (WordPress, `[database]`, `[server]`, HTTP mode) take effect when mcp-rs restarts
+- Storing new values with `mcp-rs plugin keyring set` does not change the config file when the plugin already has `keyring`: restart mcp-rs, or change the plugin's `[[plugins]]`, to use them
+- Changing the config file can start programs. mcp-rs reads the file only from where it was started with (`--config`, `MCP_RS_CONFIG` or the default place), but anyone who can write that file can now start a plugin without a restart. Keep it writable only by you
+- mcp-rs watches the config file it started with. When it started without one (STDIO mode, with no config file yet), a config file made later, and its `[[plugins]]`, are used only after mcp-rs restarts
+- To turn this off, set `reload_plugins = false` in `[server]`. Then mcp-rs reads the plugins once, when it starts
 
 ## How tools appear
 
@@ -185,29 +428,29 @@ A tool whose name is not a valid MCP tool name is left out with a warning (v0.29
 
 **Tool descriptions are written by the plugin.** The AI client reads them to decide when to use a tool, so a plugin can put instructions in them, for example to call another tool or to send data somewhere (tool poisoning). mcp-rs passes descriptions on as they are and does not check them. Add only plugins you trust, read their tool descriptions (the client shows them, or ask it to list the tools), and limit API keys to the tools they need.
 
-Only tools are relayed. A plugin's resources, prompts, and notifications (such as `notifications/tools/list_changed`) are not. mcp-rs reads the tool list once, when the plugin starts.
+Only tools are relayed. A plugin's resources, prompts, and notifications (such as `notifications/tools/list_changed`) are not. mcp-rs reads the tool list of a plugin once, when the plugin starts (or restarts, see [Changing plugins while mcp-rs runs](#changing-plugins-while-mcp-rs-runs)).
 
 mcp-rs asks plugins for MCP protocol version 2025-11-25, and also works with plugins that answer with an older version (2025-06-18, 2025-03-26, or 2024-11-05). A plugin that answers with any other version fails to start. Tool definitions are passed on with `title`, `outputSchema`, and `annotations`, and tool results with `content`, `structuredContent`, and `isError`. Other fields of a plugin's tool definitions (such as `icons` and `execution`, added in 2025-11-25) are not passed on. The newer fields are passed on only to clients that use version 2025-06-18 or later. For clients that use version 2024-11-05, mcp-rs removes them, and replaces content types that version does not have (resource links and audio) with text. The same information is in `content`. For those clients, if a result has an empty `content` and only `structuredContent`, mcp-rs puts `structuredContent` into `content` as JSON text. A plugin result without `content` is refused as invalid, as before (`content` is required by the protocol). Up to version 0.18.4, mcp-rs used version 2024-11-05 with every client, and did not pass on these fields.
 
 ## What mcp-rs enforces
 
 - **Isolation (container and Kubernetes only)**: See [Running a plugin in a container](#running-a-plugin-in-a-container) and [Running a plugin on Kubernetes](#running-a-plugin-on-kubernetes)
-- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs. Only the variables in `env` are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
+- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs (also with `wordpress_sites`). Only the variables in `env` and in its `keyring` entry are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
 - **Rate limiting**: Tool calls to each plugin are rate limited, with the same defaults as WordPress
 - **Read-only marks**: A plugin marks its own tools as read-only (`readOnlyHint`). In HTTP mode, an API key or token limited to `@read_only` does not get the plugin's tools, because mcp-rs cannot check the marks (v0.27.0 and later). Set `trust_annotations = true` after checking the plugin's tools, or allow them by name. MCP clients still see the marks as the plugin sent them
 - **Audit log**: Every plugin tool call is recorded, whether it succeeds or fails, in the same audit log file as WordPress tool calls (see [Audit Log](../security/#audit-log))
 - **Timeout**: If the plugin does not answer within `call_timeout_seconds`, the call fails. A late answer is discarded
-- **Cancellation**: When an MCP client cancels a plugin tool call in STDIO mode (`notifications/cancelled`), mcp-rs does not send the answer to the client. It does not stop the call midway or tell the plugin to cancel: the call runs until the plugin answers or `call_timeout_seconds` passes, and it is recorded in the audit log as usual. Stopping in the middle of sending the request would cut the connection to the plugin. The same applies to every tool that is not marked read-only (`readOnlyHint: true`, from a handler whose marks mcp-rs trusts), such as WordPress tools that change content, so that a change is never left out of the audit log; read-only tools are stopped right away. While such a call runs, `ping` is still answered at once (as long as the client keeps reading mcp-rs's output); other requests wait until the call ends (v0.30.0 and later)
+- **Cancellation**: When an MCP client cancels a plugin tool call in STDIO mode (`notifications/cancelled`), mcp-rs does not send the answer to the client. From v0.32.0, it also tells the plugin: when the request was already sent, mcp-rs sends the plugin `notifications/cancelled` with the id that mcp-rs gave the request, and stops waiting for the answer, so the next request does not wait for it; an answer that comes later is skipped. When the request was not sent yet (it was waiting for an earlier call to the same plugin), mcp-rs does not send it. The call is recorded in the audit log with the result `CANCELLED`. mcp-rs never stops in the middle of sending a request, which would cut the connection to the plugin. A plugin that does not handle `notifications/cancelled` keeps working on the call. Other tools that are not marked read-only (`readOnlyHint: true`, from a handler whose marks mcp-rs trusts), such as WordPress tools that change content, run to the end, so that a change is never left out of the audit log; read-only tools are stopped right away. While such a call runs, `ping` is still answered at once (as long as the client keeps reading mcp-rs's output); other requests wait until the call ends (v0.30.0 and later)
 - **Response size**: A message larger than `max_response_bytes` is discarded and the call fails
-- **Output separation**: The plugin's standard error is written to the mcp-rs log. Anything on its standard output that is not JSON-RPC is logged and ignored, so it never reaches your MCP client
+- **Output separation**: The plugin's standard error is written to the mcp-rs log. From v0.32.0, values that mcp-rs passed to the plugin (`env` and its `keyring` entry, 6 characters or longer; not `MCP_RS_WORDPRESS_SITES`, whose site names are not secret) are replaced with `***` there, in case the plugin writes them in an error message. A line longer than 8 KB is not logged (only a note that it was left out), because a value cut at the limit could not be replaced. A value with line breaks is also hidden line by line (but, as with other values, a line shorter than 6 characters is not hidden, because hiding it would also hide unrelated text). This hides only the values as they were passed: a plugin that changes or encodes a value before writing it is not covered, so check the log before sharing it. Anything on its standard output that is not JSON-RPC is logged and ignored, so it never reaches your MCP client
 
 ## When something goes wrong
 
 - **The plugin cannot start** (the command is not found, or it does not answer `initialize` and `tools/list` within `call_timeout_seconds`): mcp-rs logs a warning and starts without that plugin
 - **The plugin exits or stops responding later**: mcp-rs keeps running. Calls to that plugin's tools return an error that says the plugin is not running. Restart mcp-rs to start the plugin again. mcp-rs does not restart plugins automatically
-- **Requests from the plugin** (such as sampling): mcp-rs answers that they are not supported
+- **Requests from the plugin** (such as sampling): mcp-rs answers that they are not supported, except `mcp-rs/wordpress/request` from a plugin with `wordpress_sites` (see [Using a WordPress site registered in mcp-rs](#using-a-wordpress-site-registered-in-mcp-rs))
 
 ## Notes
 
 - Claude Desktop may start mcp-rs twice. Each mcp-rs starts its own plugin processes (or containers), so you may see two of each. Each mcp-rs stops its plugins when it exits
-- For a plugin that runs on Node.js, set `command` to `node.exe` (or `node`) and put the server's script in `args`. `npx` does not work as `command` without `PATH` and other variables, which mcp-rs does not pass
+- For a plugin that runs on Node.js, set `command` to `node.exe` (or `node`) and put the server's script in `args`. `npx` does not work as `command` without `PATH` and other variables, which mcp-rs does not pass (`mcp-rs plugin add` writes them for you)

@@ -11,6 +11,13 @@
 //! - Jobは`backoffLimit: 0`（再起動しない）・`ttlSecondsAfterFinished`付き。
 //!   mcp-rsが強制終了しても、Podは標準入力が閉じて終わり、Jobは消える
 //! - 停止時・終了時は、`kubectl delete`でJobとSecretを消す
+//! - `network = "allowlist"`（#830）では、`allowed_hosts`にだけ中継する
+//!   プロキシ（`mcp-rs egress-proxy`）を別のPodで動かす。プラグインのPodは、
+//!   NetworkPolicyで、そのプロキシのPodの待ち受けのポートにしかつながない
+//!   （DNSにもつながない）。プロキシのアドレス（PodのIP）は`HTTPS_PROXY`等で
+//!   教える。同じPodのサイドカーにしないのは、NetworkPolicyがPodの中の
+//!   コンテナを分けられないため。プロキシのPodとNetworkPolicyもJobを所有者に
+//!   して作り、Jobと一緒に消えるようにする
 
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -20,7 +27,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::info;
 
-use super::{truncate, validate_option_value, Cleanup, CleanupOnDrop, CONTAINER_LABEL};
+use super::{
+    truncate, validate_option_value, Cleanup, CleanupOnDrop, ALLOWLIST_NETWORK, CONTAINER_LABEL,
+    DEFAULT_EGRESS_PROXY_IMAGE, EGRESS_PROXY_WORKER_THREADS, PROXY_ENV_VARS,
+};
 use crate::config::{PluginConfig, PluginKubernetesConfig};
 
 pub(super) const DEFAULT_KUBECTL_COMMAND: &str = "kubectl";
@@ -40,6 +50,15 @@ pub(super) const NETWORK_POLICY_NAME: &str = "mcp-rs-plugin-deny-all";
 pub(super) const NETWORK_LABEL: &str = "mcp-rs.network";
 /// Job・Pod・Secretを1回の起動ごとに見分けるラベル
 const INSTANCE_LABEL: &str = "mcp-rs.instance";
+/// `network = "allowlist"`の中継のプロキシのPodに付けるラベル（値は
+/// プラグインの`mcp-rs.instance`と同じ）。プラグインのPodと見分けるため、
+/// プロキシのPodには`mcp-rs.instance`を付けない
+const EGRESS_PROXY_LABEL: &str = "mcp-rs.egress-proxy";
+/// 中継のプロキシのコンテナ名
+const EGRESS_PROXY_CONTAINER_NAME: &str = "egress-proxy";
+/// 中継のプロキシのPodの上限
+const EGRESS_PROXY_MEMORY: &str = "64Mi";
+const EGRESS_PROXY_CPU: &str = "250m";
 /// これらの理由で待っているPodは、待っても起動しない
 const FATAL_WAITING_REASONS: &[&str] = &[
     "ErrImagePull",
@@ -155,13 +174,32 @@ pub(super) fn validate(
         validate_option_value(&field("context"), context)?;
     }
     match kubernetes.network.as_deref() {
-        None | Some("none") | Some("allow") => {}
+        None | Some("none") | Some("allow") | Some(ALLOWLIST_NETWORK) => {}
         Some(other) => {
             return Err(format!(
-                "kubernetes.network '{}' must be \"none\" or \"allow\"",
+                "kubernetes.network '{}' must be \"none\", \"{ALLOWLIST_NETWORK}\" or \"allow\"",
                 other
             ))
         }
+    }
+    let allowlist = is_allowlist(kubernetes);
+    if allowlist {
+        let hosts = kubernetes.allowed_hosts.as_deref().unwrap_or_default();
+        crate::egress_proxy::parse_allowed_hosts(hosts).map_err(|e| {
+            format!("kubernetes.{e} (network = \"{ALLOWLIST_NETWORK}\" needs allowed_hosts, such as [\"api.example.com:443\"])")
+        })?;
+        validate_option_value(
+            &field("egress_proxy_image"),
+            &egress_proxy_image(kubernetes),
+        )?;
+    } else if kubernetes.allowed_hosts.is_some() {
+        return Err(format!(
+            "kubernetes.allowed_hosts needs network = \"{ALLOWLIST_NETWORK}\""
+        ));
+    } else if kubernetes.egress_proxy_image.is_some() {
+        return Err(format!(
+            "kubernetes.egress_proxy_image needs network = \"{ALLOWLIST_NETWORK}\""
+        ));
     }
     if let Some(memory) = &kubernetes.memory {
         validate_option_value(&field("memory"), memory)?;
@@ -207,8 +245,33 @@ pub(super) fn validate(
                 key
             ));
         }
+        if allowlist && PROXY_ENV_VARS.contains(&key.as_str()) {
+            return Err(format!(
+                "environment variable '{}' cannot be set with network = \"{ALLOWLIST_NETWORK}\" (mcp-rs sets it to its proxy)",
+                key
+            ));
+        }
     }
     Ok(())
+}
+
+fn is_allowlist(kubernetes: &PluginKubernetesConfig) -> bool {
+    kubernetes.network.as_deref() == Some(ALLOWLIST_NETWORK)
+}
+
+/// すべて拒否するNetworkPolicy（`mcp-rs-plugin-deny-all`）の対象にするか
+/// （`none`と`allowlist`）
+fn needs_deny_all(kubernetes: &PluginKubernetesConfig) -> bool {
+    kubernetes.network.as_deref().unwrap_or("none") != "allow"
+}
+
+fn egress_proxy_image(kubernetes: &PluginKubernetesConfig) -> String {
+    kubernetes
+        .egress_proxy_image
+        .as_deref()
+        .unwrap_or(DEFAULT_EGRESS_PROXY_IMAGE)
+        .trim()
+        .to_string()
 }
 
 /// ラベルの値（63文字以内、英数字で始まり英数字で終わる）にする
@@ -250,6 +313,155 @@ fn network_policy_manifest() -> Value {
     })
 }
 
+/// `name`・`uid`のJobを所有者にする（Jobが消えると、Kubernetesが消す）
+fn owned_by_job(name: &str, job_uid: &str) -> Value {
+    json!([{ "apiVersion": "batch/v1", "kind": "Job", "name": name, "uid": job_uid }])
+}
+
+/// 中継のプロキシのPod（と、そのNetworkPolicy）の名前
+fn egress_proxy_name(name: &str) -> String {
+    format!("{}-egress", name)
+}
+
+/// `network = "allowlist"`で作るもの: 中継のプロキシのPodと、プラグインと
+/// プロキシのそれぞれのNetworkPolicy。どれもJobを所有者にする
+fn egress_manifests(
+    kubernetes: &PluginKubernetesConfig,
+    name: &str,
+    plugin: &str,
+    instance: &str,
+    job_uid: &str,
+) -> Value {
+    let proxy = egress_proxy_name(name);
+    let port = crate::egress_proxy::LISTEN_PORT;
+    let proxy_selector = json!({ "matchLabels": { EGRESS_PROXY_LABEL: instance } });
+    let plugin_selector = json!({ "matchLabels": { INSTANCE_LABEL: instance } });
+    // PodのIPはIPv6のこともある（IPv6のクラスター・IPv6が先のデュアル
+    // スタック）。`[::]`と`0.0.0.0`の両方を渡し、待ち受けられた方で待ち受ける
+    // （#830のレビュー。`0.0.0.0`を後にするのは、`--listen`を1つしか受けない
+    // 前の版のプロキシのイメージでも、IPv4では今までどおり動くように）
+    let mut args = vec![
+        crate::egress_proxy::SUBCOMMAND.to_string(),
+        "--listen".to_string(),
+        format!("[::]:{}", port),
+        "--listen".to_string(),
+        format!("0.0.0.0:{}", port),
+    ];
+    for host in kubernetes.allowed_hosts.as_deref().unwrap_or_default() {
+        args.push("--allow".to_string());
+        args.push(host.trim().to_string());
+    }
+    let proxy_pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": proxy,
+            "labels": {
+                CONTAINER_LABEL: label_value(plugin),
+                EGRESS_PROXY_LABEL: instance
+            },
+            "ownerReferences": owned_by_job(name, job_uid)
+        },
+        "spec": {
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "terminationGracePeriodSeconds": 5,
+            "securityContext": {
+                "runAsNonRoot": true,
+                "runAsUser": DEFAULT_RUN_AS_USER,
+                "runAsGroup": DEFAULT_RUN_AS_USER,
+                "seccompProfile": { "type": "RuntimeDefault" }
+            },
+            "containers": [{
+                "name": EGRESS_PROXY_CONTAINER_NAME,
+                "image": egress_proxy_image(kubernetes),
+                "args": args,
+                "env": [{ "name": "TOKIO_WORKER_THREADS", "value": EGRESS_PROXY_WORKER_THREADS.to_string() }],
+                "ports": [{ "containerPort": port, "protocol": "TCP" }],
+                "readinessProbe": {
+                    "tcpSocket": { "port": port },
+                    "periodSeconds": 1
+                },
+                "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": { "drop": ["ALL"] },
+                    "readOnlyRootFilesystem": true
+                },
+                "resources": {
+                    "limits": { "memory": EGRESS_PROXY_MEMORY, "cpu": EGRESS_PROXY_CPU }
+                }
+            }]
+        }
+    });
+    let policy = |policy_name: String, spec: Value| {
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {
+                "name": policy_name,
+                "labels": {
+                    "app.kubernetes.io/managed-by": "mcp-rs",
+                    CONTAINER_LABEL: label_value(plugin)
+                },
+                "ownerReferences": owned_by_job(name, job_uid)
+            },
+            "spec": spec
+        })
+    };
+    // プラグインのPod: 受信はすべて拒否し、送信はプロキシのPodの待ち受けの
+    // ポートだけ（DNSも含め、ほかにはつながない）
+    let plugin_policy = policy(
+        name.to_string(),
+        json!({
+            "podSelector": plugin_selector,
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": [{
+                "to": [{ "podSelector": proxy_selector }],
+                "ports": [{ "protocol": "TCP", "port": port }]
+            }]
+        }),
+    );
+    // プロキシのPod: 受信は、このプラグインのPodからの待ち受けのポートだけ。
+    // 送信（名前の解決と行き先）は制限しない（行き先はプロキシが決め、
+    // 公開でないアドレスにはつながない）
+    let proxy_policy = policy(
+        proxy,
+        json!({
+            "podSelector": proxy_selector,
+            "policyTypes": ["Ingress"],
+            "ingress": [{
+                "from": [{ "podSelector": plugin_selector }],
+                "ports": [{ "protocol": "TCP", "port": port }]
+            }]
+        }),
+    );
+    json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [plugin_policy, proxy_policy, proxy_pod]
+    })
+}
+
+/// プラグインに渡す、プロキシの`HTTPS_PROXY`等。PodのIPで指す（プラグインは
+/// DNSを使えない）。値は秘密ではないが、`env`と一緒にSecretで渡す
+fn proxy_env(proxy_ip: &str) -> Vec<(String, String)> {
+    let host = if proxy_ip.contains(':') {
+        format!("[{}]", proxy_ip)
+    } else {
+        proxy_ip.to_string()
+    };
+    PROXY_ENV_VARS
+        .iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                format!("http://{}:{}", host, crate::egress_proxy::LISTEN_PORT),
+            )
+        })
+        .collect()
+}
+
 /// `job_uid`のJobを所有者にしたSecret。作成がいつ確定しても、Jobが
 /// もう無ければ、Kubernetesのガベージコレクションが消す（#700）
 fn secret_manifest(
@@ -265,12 +477,7 @@ fn secret_manifest(
         "metadata": {
             "name": name,
             "labels": labels,
-            "ownerReferences": [{
-                "apiVersion": "batch/v1",
-                "kind": "Job",
-                "name": name,
-                "uid": job_uid
-            }]
+            "ownerReferences": owned_by_job(name, job_uid)
         },
         "type": "Opaque",
         "stringData": data
@@ -286,7 +493,11 @@ fn job_manifest(
 ) -> Value {
     let user = kubernetes.run_as_user.unwrap_or(DEFAULT_RUN_AS_USER);
     let mut pod_labels = labels.clone();
-    if kubernetes.network.as_deref().unwrap_or("none") == "none" {
+    // allowlistでも、すべて拒否するNetworkPolicyの対象にする。NetworkPolicyの
+    // 許可は足し合わせなので、プロキシへの送信はこのプラグイン用の
+    // NetworkPolicyで許す。後片付けで、Podが止まるより先にそれが消えても、
+    // すべて拒否する方が残る（#830のレビュー）
+    if needs_deny_all(kubernetes) {
         pod_labels.insert(NETWORK_LABEL.into(), json!("none"));
     }
 
@@ -400,7 +611,9 @@ pub(super) async fn prepare(
     let instance = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     let name = job_name(&config.name, &instance);
     let labels = labels(&config.name, &instance);
-    let with_secret = !env.is_empty();
+    let allowlist = is_allowlist(kubernetes);
+    // allowlistでは、プロキシのアドレスをSecretで渡すので、`env`が無くても使う
+    let with_secret = !env.is_empty() || allowlist;
     info!(
         "Plugin '{}' runs as Kubernetes Job '{}' (image '{}', namespace '{}', network '{}')",
         config.name,
@@ -410,18 +623,48 @@ pub(super) async fn prepare(
         kubernetes.network.as_deref().unwrap_or("none")
     );
 
-    if kubernetes.network.as_deref().unwrap_or("none") == "none" {
-        kubectl
-            .run(
+    // ここからPodを待つまでの全体を、`start_timeout`に収める（PR #831のレビュー）
+    let started = Instant::now();
+    let timed_out = || {
+        format!(
+            "the plugin did not start within {} seconds (start_timeout_seconds)",
+            start_timeout.as_secs()
+        )
+    };
+    if needs_deny_all(kubernetes) {
+        // 名前空間で共有するNetworkPolicy。後片付けでは消さない
+        tokio::time::timeout(
+            start_timeout,
+            kubectl.run(
                 &strings(&["apply", "-f", "-"]),
                 Some(&network_policy_manifest().to_string()),
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| timed_out())??;
     }
 
     let mut delete_args = vec!["delete".to_string(), format!("job/{}", name)];
     if with_secret {
         delete_args.push(format!("secret/{}", name));
+    }
+    if allowlist {
+        // Jobを所有者にしているので、Jobが消えればKubernetesも消すが、
+        // 待たずに消す
+        let proxy = egress_proxy_name(&name);
+        delete_args.push(format!("pod/{}", proxy));
+        delete_args.push(format!("networkpolicy/{}", name));
+        delete_args.push(format!("networkpolicy/{}", proxy));
+        info!(
+            "Plugin '{}' can reach only {} (through the egress proxy pod '{}')",
+            config.name,
+            kubernetes
+                .allowed_hosts
+                .as_deref()
+                .unwrap_or_default()
+                .join(", "),
+            proxy
+        );
     }
     delete_args.extend(strings(&["--ignore-not-found", "--wait=false"]));
     delete_args.extend(kubectl.target_args.iter().cloned());
@@ -435,8 +678,12 @@ pub(super) async fn prepare(
         args: delete_args,
         env: kubectl.env.clone(),
         ignore_already_removed: false,
+        then: None,
     });
-    let result = async {
+    // 作るところからPodを待つまでの全体を、`start_timeout`の残りで打ち切る（PR #831
+    // のレビュー。`kubectl`の1回ごとの待ち時間は、残りの時間より長いことがある）。
+    // 打ち切ったら、実行中の`kubectl`は止まり、`cleanup`が後片付けをする
+    let result = tokio::time::timeout(start_timeout.saturating_sub(started.elapsed()), async {
         let uid = kubectl
             .run(
                 &strings(&["create", "-f", "-", "-o", "jsonpath={.metadata.uid}"]),
@@ -448,10 +695,39 @@ pub(super) async fn prepare(
             if uid.is_empty() {
                 return Err(format!("kubectl did not report the uid of job/{}", name));
             }
+            let mut secret_env = env.to_vec();
+            if allowlist {
+                // プラグインのPodは、一時停止を解くまで作られない。それまでに、
+                // NetworkPolicyとプロキシのPodを作り、プロキシが待ち受けを
+                // 始めるのを待つ
+                kubectl
+                    .run(
+                        &strings(&["create", "-f", "-"]),
+                        Some(
+                            &egress_manifests(kubernetes, &name, &config.name, &instance, uid)
+                                .to_string(),
+                        ),
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "{} (network = \"{ALLOWLIST_NETWORK}\" needs the \"create\" and \"delete\" permissions on pods and networkpolicies)",
+                            e
+                        )
+                    })?;
+                // ここまでにかかった時間も、`start_timeout`に含める（#830のレビュー）
+                let proxy_ip = wait_for_egress_proxy(
+                    &kubectl,
+                    &egress_proxy_name(&name),
+                    start_timeout.saturating_sub(started.elapsed()),
+                )
+                .await?;
+                secret_env.extend(proxy_env(&proxy_ip));
+            }
             kubectl
                 .run(
                     &strings(&["create", "-f", "-"]),
-                    Some(&secret_manifest(&name, &labels, env, uid).to_string()),
+                    Some(&secret_manifest(&name, &labels, &secret_env, uid).to_string()),
                 )
                 .await?;
             kubectl
@@ -472,9 +748,12 @@ pub(super) async fn prepare(
                     )
                 })?;
         }
-        wait_for_running_pod(&kubectl, &instance, start_timeout).await
-    }
-    .await;
+        // プロキシを待った分も含めて、`start_timeout`に収める
+        let remaining = start_timeout.saturating_sub(started.elapsed());
+        wait_for_running_pod(&kubectl, &instance, remaining).await
+    })
+    .await
+    .unwrap_or_else(|_| Err(timed_out()));
     // 失敗なら、`cleanup`が落ちるときに消す
     let pod = result?;
     let cleanup = cleanup.disarm();
@@ -493,6 +772,75 @@ pub(super) async fn prepare(
     })
 }
 
+/// `status`（Podの`status`のjsonpath）の、名前が`name`のコンテナの状態の
+/// jsonpath（#860。`containerStatuses[0]`は、補助のコンテナが足されると別の
+/// コンテナを指す）
+fn container_status(name: &str, status: &str) -> String {
+    format!("{status}.containerStatuses[?(@.name==\"{name}\")]")
+}
+
+/// 中継のプロキシのPodが待ち受けを始める（`Ready`になる）まで待ち、PodのIPを返す。
+async fn wait_for_egress_proxy(
+    kubectl: &Kubectl,
+    pod: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let args = vec![
+        "get".to_string(),
+        format!("pod/{}", pod),
+        // 補助のコンテナ（Istio等）が足されても、プロキシのコンテナの状態を
+        // 名前で選ぶ（#860）
+        format!(
+            "--output=jsonpath={{.status.phase}}|{{.status.podIP}}|{{{status}.ready}}|{{{status}.state.waiting.reason}}|{{{status}.state.waiting.message}}",
+            status = container_status(EGRESS_PROXY_CONTAINER_NAME, ".status")
+        ),
+    ];
+    let mut last_state = String::from("no status yet");
+    loop {
+        if let Ok(output) = kubectl.run(&args, None).await {
+            let mut parts = output.trim().splitn(5, '|');
+            let phase = parts.next().unwrap_or("");
+            let ip = parts.next().unwrap_or("");
+            let ready = parts.next().unwrap_or("");
+            let reason = parts.next().unwrap_or("");
+            let message = parts.next().unwrap_or("");
+            if phase == "Running" && ready == "true" && !ip.is_empty() {
+                return Ok(ip.to_string());
+            }
+            if matches!(phase, "Succeeded" | "Failed") {
+                return Err(format!(
+                    "the egress proxy pod '{}' ended (phase {}); see kubectl logs {}",
+                    pod, phase, pod
+                ));
+            }
+            if FATAL_WAITING_REASONS.contains(&reason) {
+                return Err(format!(
+                    "the egress proxy pod '{}' cannot start: {} {} (pull the egress proxy image, or set egress_proxy_image)",
+                    pod,
+                    reason,
+                    truncate(message, 300)
+                ));
+            }
+            if !phase.is_empty() {
+                last_state = if reason.is_empty() {
+                    format!("pod '{}' is {}", pod, phase)
+                } else {
+                    format!("pod '{}' is {} ({})", pod, phase, reason)
+                };
+            }
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "the egress proxy pod did not become ready within {} seconds ({})",
+                timeout.as_secs(),
+                last_state
+            ));
+        }
+        tokio::time::sleep(POD_POLL_INTERVAL).await;
+    }
+}
+
 /// JobのPodが`Running`になるまで待ち、Pod名を返す。
 async fn wait_for_running_pod(
     kubectl: &Kubectl,
@@ -504,7 +852,10 @@ async fn wait_for_running_pod(
         "get".to_string(),
         "pods".to_string(),
         format!("--selector={}={}", INSTANCE_LABEL, instance),
-        "--output=jsonpath={.items[0].metadata.name}|{.items[0].status.phase}|{.items[0].status.containerStatuses[0].state.waiting.reason}|{.items[0].status.containerStatuses[0].state.waiting.message}".to_string(),
+        format!(
+            "--output=jsonpath={{.items[0].metadata.name}}|{{.items[0].status.phase}}|{{{status}.state.waiting.reason}}|{{{status}.state.waiting.message}}",
+            status = container_status(CONTAINER_NAME, ".items[0].status")
+        ),
     ];
     let mut last_state = String::from("no pod yet");
     loop {
@@ -555,6 +906,15 @@ async fn wait_for_running_pod(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// コンテナの状態は、名前で選ぶ（#860）
+    #[test]
+    fn test_container_status_is_selected_by_name() {
+        assert_eq!(
+            container_status("egress-proxy", ".status"),
+            ".status.containerStatuses[?(@.name==\"egress-proxy\")]"
+        );
+    }
     use std::collections::HashMap;
 
     fn kubernetes_config(image: &str) -> PluginKubernetesConfig {
@@ -570,6 +930,8 @@ mod tests {
             image_pull_policy: None,
             start_timeout_seconds: None,
             kubectl_command: None,
+            allowed_hosts: None,
+            egress_proxy_image: None,
         }
     }
 
@@ -579,6 +941,7 @@ mod tests {
             command: String::new(),
             args: Vec::new(),
             env: HashMap::new(),
+            keyring: None,
             working_dir: None,
             container: None,
             kubernetes: Some(kubernetes),
@@ -587,6 +950,7 @@ mod tests {
             max_response_bytes: None,
             rate_limit: None,
             trust_annotations: None,
+            wordpress_sites: Vec::new(),
         }
     }
 
@@ -717,6 +1081,164 @@ mod tests {
                 "podSelector": { "matchLabels": { "mcp-rs.network": "none" } },
                 "policyTypes": ["Ingress", "Egress"]
             })
+        );
+    }
+
+    fn allowlist_config() -> PluginKubernetesConfig {
+        let mut kubernetes = kubernetes_config("example/server");
+        kubernetes.network = Some(ALLOWLIST_NETWORK.to_string());
+        kubernetes.allowed_hosts = Some(vec![
+            "api.example.com:443".to_string(),
+            " *.example.org:443 ".to_string(),
+        ]);
+        kubernetes
+    }
+
+    #[test]
+    fn test_job_manifest_with_allowlist() {
+        let kubernetes = allowlist_config();
+        let config = plugin_config("p", kubernetes.clone());
+        assert!(validate(&config, &kubernetes).is_ok());
+        let labels = labels("p", "x");
+        let job = job_manifest(&config, &kubernetes, "n", &labels, true);
+        // すべて拒否するNetworkPolicyの対象にもする（このプラグイン用のものが
+        // 先に消えても、送信は止まったまま）
+        assert_eq!(
+            job["spec"]["template"]["metadata"]["labels"][NETWORK_LABEL],
+            json!("none")
+        );
+        assert_eq!(job["spec"]["suspend"], json!(true));
+    }
+
+    #[test]
+    fn test_egress_manifests() {
+        let mut kubernetes = allowlist_config();
+        kubernetes.egress_proxy_image = Some("registry.example/mcp-rs:1".to_string());
+        let list = egress_manifests(&kubernetes, "mcp-rs-p-x", "p", "x", "uid-1");
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        let owner = json!([{ "apiVersion": "batch/v1", "kind": "Job", "name": "mcp-rs-p-x", "uid": "uid-1" }]);
+        for item in items {
+            assert_eq!(item["metadata"]["ownerReferences"], owner, "{}", item);
+        }
+
+        // プラグインのPodは、受信を拒否し、送信はプロキシの待ち受けだけ
+        let plugin_policy = &items[0];
+        assert_eq!(plugin_policy["metadata"]["name"], json!("mcp-rs-p-x"));
+        assert_eq!(
+            plugin_policy["spec"],
+            json!({
+                "podSelector": { "matchLabels": { "mcp-rs.instance": "x" } },
+                "policyTypes": ["Ingress", "Egress"],
+                "egress": [{
+                    "to": [{ "podSelector": { "matchLabels": { "mcp-rs.egress-proxy": "x" } } }],
+                    "ports": [{ "protocol": "TCP", "port": 3128 }]
+                }]
+            })
+        );
+        // プロキシのPodは、このプラグインのPodからだけ受ける
+        let proxy_policy = &items[1];
+        assert_eq!(proxy_policy["metadata"]["name"], json!("mcp-rs-p-x-egress"));
+        assert_eq!(
+            proxy_policy["spec"],
+            json!({
+                "podSelector": { "matchLabels": { "mcp-rs.egress-proxy": "x" } },
+                "policyTypes": ["Ingress"],
+                "ingress": [{
+                    "from": [{ "podSelector": { "matchLabels": { "mcp-rs.instance": "x" } } }],
+                    "ports": [{ "protocol": "TCP", "port": 3128 }]
+                }]
+            })
+        );
+
+        let pod = &items[2];
+        assert_eq!(pod["kind"], json!("Pod"));
+        assert_eq!(pod["metadata"]["name"], json!("mcp-rs-p-x-egress"));
+        // プラグインのPodを待つときのラベル（mcp-rs.instance）は付けない
+        assert_eq!(
+            pod["metadata"]["labels"],
+            json!({ "mcp-rs.plugin": "p", "mcp-rs.egress-proxy": "x" })
+        );
+        assert_eq!(pod["spec"]["automountServiceAccountToken"], json!(false));
+        let container = &pod["spec"]["containers"][0];
+        assert_eq!(container["image"], json!("registry.example/mcp-rs:1"));
+        assert_eq!(
+            container["args"],
+            json!([
+                "egress-proxy",
+                "--listen",
+                "[::]:3128",
+                "--listen",
+                "0.0.0.0:3128",
+                "--allow",
+                "api.example.com:443",
+                "--allow",
+                "*.example.org:443"
+            ])
+        );
+        assert_eq!(
+            container["securityContext"],
+            json!({
+                "allowPrivilegeEscalation": false,
+                "capabilities": { "drop": ["ALL"] },
+                "readOnlyRootFilesystem": true
+            })
+        );
+        assert_eq!(
+            container["readinessProbe"]["tcpSocket"],
+            json!({ "port": 3128 })
+        );
+    }
+
+    #[test]
+    fn test_proxy_env_points_at_the_pod_ip() {
+        let env = proxy_env("10.244.0.7");
+        assert_eq!(env.len(), 4);
+        assert!(env
+            .iter()
+            .all(|(_, value)| value == "http://10.244.0.7:3128"));
+        assert!(env.iter().any(|(key, _)| key == "HTTPS_PROXY"));
+        assert!(env.iter().any(|(key, _)| key == "http_proxy"));
+        assert_eq!(proxy_env("fd00::7")[0].1, "http://[fd00::7]:3128");
+    }
+
+    #[test]
+    fn test_validate_allowlist_settings() {
+        let check = |modify: &dyn Fn(&mut PluginConfig, &mut PluginKubernetesConfig),
+                     expected: &str| {
+            let mut kubernetes = allowlist_config();
+            let mut config = plugin_config("p", kubernetes.clone());
+            modify(&mut config, &mut kubernetes);
+            let error = validate(&config, &kubernetes).unwrap_err();
+            assert!(error.contains(expected), "{}: {}", expected, error);
+        };
+        check(&|_, k| k.allowed_hosts = None, "allowed_hosts");
+        check(
+            &|_, k| k.allowed_hosts = Some(vec!["10.0.0.1:443".to_string()]),
+            "allowed_hosts",
+        );
+        check(
+            &|_, k| k.egress_proxy_image = Some("--x".to_string()),
+            "egress_proxy_image",
+        );
+        check(
+            &|c, _| {
+                c.env
+                    .insert("HTTPS_PROXY".to_string(), "http://x".to_string());
+            },
+            "HTTPS_PROXY",
+        );
+        check(
+            &|_, k| k.network = Some("allow".to_string()),
+            "allowed_hosts needs network",
+        );
+        check(
+            &|_, k| {
+                k.network = None;
+                k.allowed_hosts = None;
+                k.egress_proxy_image = Some("img".to_string());
+            },
+            "egress_proxy_image needs network",
         );
     }
 

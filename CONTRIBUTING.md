@@ -1,139 +1,108 @@
-# Contributing to MCP-RS
+# Contributing to mcp-rs
 
-Thank you for your interest in contributing to MCP-RS! We welcome contributions from the community.
+Thank you for your interest in contributing to mcp-rs! Bug reports, ideas, documentation fixes and code are all welcome.
 
-## Current Projects
+## Before you start
 
-### ✅ MySQL Phase 1 (Complete - Nov 2025)
+- Look through the [open issues](https://github.com/n-takatsu/mcp-rs/issues) first. For a larger change, open an issue (or comment on the existing one) before writing the code, so we can agree on the approach
+- What is planned is in the [ROADMAP](./ROADMAP.md) and the [milestones](https://github.com/n-takatsu/mcp-rs/milestones)
+- The user documentation is in [`website/docs`](./website/docs) (published at <https://n-takatsu.github.io/mcp-rs/>)
 
-Parameterized queries, transaction management, and SQL injection prevention for MySQL.
+## Reporting security issues
 
-**Key Components**:
-
-- Prepared statements for safe parameterized queries
-- ACID-compliant transaction management
-- 4 isolation levels support
-- Savepoint functionality
-- 45 comprehensive tests
-
-**Related Files**:
-
-- `src/handlers/database/engines/mysql/prepared.rs`
-- `src/handlers/database/engines/mysql/transaction.rs`
-- `tests/mysql_phase1_*.rs`
-
-**For more info**: See [MySQL Phase 1 Guide](./docs/mysql-phase1-guide.md)
-
-### 🚧 Future Projects
-
-- **Phase 2**: PostgreSQL backend (Q1 2026)
-- **Phase 3**: Redis & SQLite support (Q2-Q3 2026)
-- **WebSocket**: Real-time communication (Q2 2026)
-- **AI Integration**: LLM direct integration (Q3 2026)
+Do not open a public issue for a vulnerability. Report it privately with [GitHub's private vulnerability reporting](https://github.com/n-takatsu/mcp-rs/security/advisories/new) instead.
 
 ## Prerequisites
 
-- Rust 1.98+ (`rust-version` in `Cargo.toml`)
-- Cargo
+- Rust: the version in `rust-version` in [`Cargo.toml`](./Cargo.toml) or later (see [MSRV](#minimum-supported-rust-version-msrv))
 - Git
+- Optional, for the tests that run plugins in containers: Docker (and `kubectl` with a cluster for the Kubernetes tests). The tests that need them are skipped or ignored without them, and CI runs them
+
+## Development setup
+
+1. Fork the repository on GitHub, then clone your fork:
+
+   ```sh
+   git clone https://github.com/<your-account>/mcp-rs.git
+   cd mcp-rs
+   ```
+
+2. Create a branch from `develop` (the default branch; `main` is updated by releases):
+
+   ```sh
+   git switch develop
+   git switch -c feature/<issue-number>-<short-name>
+   ```
+
+   Use `fix/...` for bug fixes and `docs/...` for documentation only.
+
+3. Build and run the tests to check that everything works:
+
+   ```sh
+   cargo build
+   cargo test --all-features
+   ```
+
+## Checks before you open a pull request
+
+CI runs these checks, so run them first:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets -- -D warnings
+cargo test --all-features
+```
+
+Clippy runs with all features and with the default features, because some warnings appear only in one of them. These commands also check the tests (`--all-targets`), which is stricter than CI (it checks the library only, and allows `clippy::double_must_use`); code that passes them passes CI.
+
+- New behavior needs tests, and a fixed bug needs a test that fails without the fix
+- The default features include the database backends and the OS credential store (`os-keyring`). If you change code behind a feature, also check that the crate builds without it, for example `cargo check --no-default-features`
+- Do not commit secrets (API keys, passwords, tokens), even in tests or examples. Use obviously fake values
 
 ### Minimum supported Rust version (MSRV)
 
-The MSRV is `rust-version` in `Cargo.toml`. As a rule of thumb, it is two
-releases behind the current stable (#516). When raising it, change
-`rust-version` in `Cargo.toml` and `FROM rust:X.Y` in `Dockerfile` in the same
-PR; the `msrv` job in CI checks that they match and that the code compiles
-with that version on Ubuntu and Windows.
+The MSRV is `rust-version` in `Cargo.toml`. As a rule of thumb, it is two releases behind the current stable (#516). When raising it, change `rust-version` in `Cargo.toml` and `FROM rust:X.Y` in `Dockerfile` in the same PR; the `msrv` job in CI checks that they match and that the code compiles with that version on Ubuntu and Windows.
 
-## Development Setup
+## Pull requests
 
-1. Fork and clone the repository:
+1. Open the pull request against `develop`
+2. Describe what changes and why, how you checked it, and what you did not check. Link the issue with `Closes #123` (or `Refs #123` when the issue has more to do)
+3. Update in the same pull request:
+   - [`CHANGELOG.md`](./CHANGELOG.md): add an entry under `## [Unreleased]` (entries are written in Japanese; write in English if you prefer, and it will be translated)
+   - The documentation in [`website/docs`](./website/docs) when you change behavior, options, or the config file
+   - The help text of the command when you change a command's options
+4. Keep a pull request to one topic: one feature, with its tests and documentation. Related small issues can go in one pull request (list a `Closes #123` for each). Split unrelated changes, and breaking from non-breaking changes, into separate pull requests
 
-   ```bash
+Every pull request is reviewed automatically (CodeRabbit) and by the maintainer. Please answer each review comment: fix it, or say why not.
 
-   cd mcp-rs
+## Commit messages
 
-   ```
+Start the message with the kind of change, then a short description:
 
-2. Create a new branch for your feature:
+- `feat: add plugin keyring set`
+- `fix: keep the comments when removing a plugin`
+- `docs: explain network = "allowlist"`
+- `test: cover a plugin without a name`
+- `refactor:`, `chore:`, `ci:` for other changes
 
-   ```bash
+Mention the issue number when there is one.
 
-   ```
+## Reporting bugs and requesting features
 
-3. Run tests to ensure everything works:
+Use the [issue forms](https://github.com/n-takatsu/mcp-rs/issues/new/choose):
 
-   ```bash
+- **Bug report**: the mcp-rs version (`mcp-rs --version`), your OS, how you start mcp-rs (MCP client, stdio or HTTP mode), steps to reproduce, what you expected and what happened, and relevant logs or error messages (remove passwords and tokens first). `mcp-rs check` output often helps
+- **Feature request**: the problem you want to solve, the solution you propose, and the alternatives you considered
 
-   ```
+## Questions
 
-## Development Guidelines
+Open an issue, or join the discussion in an existing one.
 
-## Code Style
+## Code of conduct
 
-- Follow Rust standard formatting with `rustfmt`
-- Use `clippy` to catch common mistakes
-- Write comprehensive tests for new functionality
-- Add documentation for public APIs
-
-## Testing
-
-- Run the full test suite: `cargo test`
-- Run specific tests: `cargo test test_name`
-- Check code coverage and ensure new code is tested
-
-## Security
-
-- Follow secure coding practices
-- Test security-related changes thoroughly
-- Report security vulnerabilities privately to the maintainers
-
-## Submitting Changes
-
-## Pull Request Process
-
-1. Ensure your code follows the project's coding standards
-2. Add tests for new functionality
-3. Update documentation as needed
-4. Ensure all tests pass
-5. Submit a pull request with a clear description
-
-## Commit Messages
-
-Use clear, descriptive commit messages:
-
-- `feat: add new WordPress media upload functionality`
-- `fix: resolve timeout issue in HTTP client`
-- `docs: update API documentation`
-- `test: add integration tests for security features`
-
-## Reporting Issues
-
-## Bug Reports
-
-When reporting bugs, please include:
-
-- OS and Rust version
-- Steps to reproduce
-- Expected vs actual behavior
-- Relevant logs or error messages
-
-## Feature Requests
-
-For feature requests, please describe:
-
-- The use case and problem being solved
-- Proposed solution or approach
-- Any alternatives considered
-
-## Code of Conduct
-
-This project follows the Rust Code of Conduct. Please be respectful and inclusive in all interactions.
-
-## Questions?
-
-Feel free to open an issue for questions or join the discussion in existing issues.
+This project follows the [Rust Code of Conduct](https://www.rust-lang.org/policies/code-of-conduct). Please be respectful and inclusive in all interactions.
 
 ## License
 
-By contributing to MCP-RS, you agree that your contributions will be licensed under the same license as the project (MIT OR Apache-2.0).
+By contributing to mcp-rs, you agree that your contributions are licensed under the same license as the project (MIT OR Apache-2.0).

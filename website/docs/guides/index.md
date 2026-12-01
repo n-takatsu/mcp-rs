@@ -199,6 +199,7 @@ type = "stdio"          # "http" for HTTP mode
 [server]
 log_level = "warn"      # Logs go to a file, never to standard output in STDIO mode
 # check_updates = false # do not ask GitHub whether a new version is available
+# reload_plugins = false # read [[plugins]] only at startup (by default, changes apply while mcp-rs runs)
 
 [handlers.wordpress]
 enabled = true            # required: without it, the WordPress tools are not registered (no error)
