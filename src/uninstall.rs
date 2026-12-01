@@ -307,6 +307,11 @@ impl Uninstall<'_> {
                 EntryKind::Other => None,
             })
             .map(|subcommand| match &argument {
+                // `plugin keyring`は、`-`で始まる名前を`--`の後に書く（PR #865の
+                // レビュー）
+                Some(argument) if subcommand == crate::plugin_keyring::SUBCOMMAND => {
+                    format!("`mcp-rs {subcommand} delete -- {argument}`")
+                }
                 Some(argument) => format!("`mcp-rs {subcommand} delete {argument}`"),
                 None => {
                     format!("`mcp-rs {subcommand} delete <name>` (quote the name for your shell)")

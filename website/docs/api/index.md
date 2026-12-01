@@ -134,7 +134,7 @@ mcp-rs v0.28.0 and later also accept version `2026-07-28`, which has no `initial
 
 - `server/discover` returns the supported versions (`["2026-07-28"]`), the capabilities, and the server information (with `icons`) in `_meta["io.modelcontextprotocol/serverInfo"]`
 - Each request carries `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` (an object) in `params._meta`. Without them, mcp-rs answers `-32602`; with a version it does not support, `-32022` with `data.supported` (which also lists the `initialize` versions) and `data.requested`
-- Results have `resultType: "complete"` and the server information in `_meta`. `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` have `ttlMs: 300000` and `cacheScope: "private"` (the lists depend on the API key or token), and `resources/read` and `prompts/get` have `ttlMs: 0`
+- Results have `resultType: "complete"` and the server information in `_meta`. `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` have `ttlMs: 60000` and `cacheScope: "private"` (the lists depend on the API key or token), and `resources/read` and `prompts/get` have `ttlMs: 0`
 - `ping` is not part of `2026-07-28` (`-32601`). A missing resource is `-32602`
 - HTTP (`/mcp`): send `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method`, and, for `tools/call`, `prompts/get` and `resources/read`, `Mcp-Name` (the tool or prompt name, or the URI; `=?base64?…?=` for values that are not plain ASCII). If a header is missing or does not match the body, mcp-rs answers HTTP 400 with `-32020`. Unknown methods get HTTP 404 with `-32601`, and version or `_meta` errors get HTTP 400. API keys, OAuth scopes and the audit log apply to each request. `/ws` uses only the legacy form
 
@@ -181,12 +181,12 @@ mcp-rs v0.28.0 and later also accept version `2026-07-28`, which has no `initial
   "result": {
     "protocolVersion": "2025-11-25",
     "capabilities": {
-      "tools": { "listChanged": false },
+      "tools": { "listChanged": true },
       "resources": { "subscribe": false, "listChanged": false }
     },
     "serverInfo": {
       "name": "mcp-rs",
-      "version": "0.31.0",
+      "version": "0.32.0",
       "description": "Rust implementation of the Model Context Protocol (MCP) server for WordPress and other tools",
       "websiteUrl": "https://n-takatsu.github.io/mcp-rs/",
       "icons": [
@@ -257,11 +257,11 @@ Lists available tools.
 mcp-rs always provides the read-only tool `mcp_rs_status` (first in `tools/list`), with or without WordPress and plugins. It returns text such as:
 
 ```text
-mcp-rs 0.31.0
+mcp-rs 0.32.0
 Mode: stdio
 Protocol version: 2025-11-25 (legacy)
 Supported protocol versions: 2026-07-28, 2025-11-25, 2025-06-18, 2024-11-05
-Update check: 0.31.0 is the latest release
+Update check: 0.32.0 is the latest release
 OS: windows (x86_64)
 Process ID: 12345
 Instance: 12345-20261109T093000
@@ -572,7 +572,7 @@ For example, `resources/read` with `"uri": "wordpress://post/123"`. A missing it
 
 ## Version Information
 
-- **Current Version**: v0.31.0
+- **Current Version**: v0.32.0
 - **Phase 1**: MySQL (Complete)
 - **Phase 2**: PostgreSQL (Complete)
 - **Last Updated**: 2025-11-23

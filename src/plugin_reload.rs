@@ -168,6 +168,9 @@ pub struct PluginReloader {
     /// 前に読んだ設定ファイルの更新日時（同じ中身で保存し直しても、起動
     /// できなかったものを起動し直すため）
     last_modified: Option<std::time::SystemTime>,
+    /// 前に設定ファイルを読めなかった理由と、それをログに書いたか（続けて
+    /// 同じ理由で読めないときだけ書き、繰り返しは書かない。PR #865のレビュー）
+    read_failure: Option<(String, bool)>,
     /// `wordpress_sites`で使えるサイト（#787）
     wordpress_sites: PluginWordPressSites,
 }
@@ -195,6 +198,7 @@ impl PluginReloader {
             warn_read_only,
             last_content: None,
             last_modified: None,
+            read_failure: None,
             wordpress_sites: PluginWordPressSites::default(),
         }
     }
@@ -245,8 +249,29 @@ impl PluginReloader {
         let modified = std::fs::metadata(&self.path)
             .and_then(|metadata| metadata.modified())
             .ok();
-        let Ok(content) = std::fs::read_to_string(&self.path) else {
-            return;
+        let content = match std::fs::read_to_string(&self.path) {
+            Ok(content) => {
+                self.read_failure = None;
+                content
+            }
+            Err(e) => {
+                // 置き換えの途中で1回読めないことはあるので、続けて同じ理由で
+                // 読めなかったときに1回だけ書く。今のプラグインは、そのまま使う
+                let reason = e.to_string();
+                match &mut self.read_failure {
+                    Some((previous, warned)) if *previous == reason => {
+                        if !*warned {
+                            *warned = true;
+                            tracing::warn!(
+                                "could not read {} to apply changes to [[plugins]]: {reason}; the plugins keep running as they are",
+                                self.path.display()
+                            );
+                        }
+                    }
+                    _ => self.read_failure = Some((reason, false)),
+                }
+                return;
+            }
         };
         let same_content = self.last_content.as_deref() == Some(content.as_str());
         let saved_again = modified.is_some() && modified != self.last_modified;

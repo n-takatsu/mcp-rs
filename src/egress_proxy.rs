@@ -454,8 +454,14 @@ async fn connect(
         ));
     }
     let mut last_error = String::new();
+    // つなぐ先が幾つあっても、全体で1つの期限にする（PR #865のレビュー）
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     for address in addresses {
-        match tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect(address)).await {
+        if tokio::time::Instant::now() >= deadline {
+            last_error = "timed out".to_string();
+            break;
+        }
+        match tokio::time::timeout_at(deadline, TcpStream::connect(address)).await {
             Ok(Ok(upstream)) => return Ok((format!("{host}:{port}"), upstream, leftover)),
             Ok(Err(e)) => last_error = e.to_string(),
             Err(_) => last_error = "timed out".to_string(),
@@ -473,6 +479,14 @@ async fn read_head(client: &mut TcpStream) -> Result<(String, Vec<u8>), Refusal>
     let mut chunk = [0u8; 1024];
     loop {
         if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            // 終わりが見つかっても、ヘッダーの大きさを確かめる（後ろのトンネルの
+            // 分は数えない。PR #865のレビュー）
+            if end + 4 > MAX_REQUEST_HEAD_BYTES {
+                return Err(refuse(
+                    "431 Request Header Fields Too Large",
+                    "the request headers are too large",
+                ));
+            }
             let leftover = buffer.split_off(end + 4);
             let head = String::from_utf8(buffer)
                 .map_err(|_| refuse("400 Bad Request", "the request is not text"))?;

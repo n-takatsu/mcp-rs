@@ -772,7 +772,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 知らせる
 fn report_plugin_cleanups(cleanups: &crate::plugin_proxy::CleanupReport, report: &mut Report) {
     const ITEM: &str = "plugin cleanup";
-    const HOW: &str = "check for any left over with docker ps -a --filter label=mcp-rs.plugin / kubectl get jobs,secrets -l mcp-rs.plugin (with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)";
+    const HOW: &str = "check for any left over with docker ps -a --filter label=mcp-rs.plugin / kubectl get jobs,pods,secrets,networkpolicies -l mcp-rs.plugin (with the --context and --namespace of the plugin; if the plugin sets docker_command or kubectl_command, such as podman, use that command instead)";
     for failure in &cleanups.failures {
         report.push(Status::Warn, ITEM, format!("{failure}; {HOW}"));
     }
@@ -1333,7 +1333,7 @@ mod tests {
             "{shown}"
         );
         assert!(
-            shown.contains("kubectl get jobs,secrets -l mcp-rs.plugin"),
+            shown.contains("kubectl get jobs,pods,secrets,networkpolicies -l mcp-rs.plugin"),
             "{shown}"
         );
         // 既定と違う接続先のJobを見落とさない（#774）

@@ -1,6 +1,8 @@
 //! プラグインに、本体に登録したWordPressのサイトを使わせる（#787）。
 //!
-//! プラグインには、サイトのURL・資格情報を渡さない。プラグインは、ツールの
+//! プラグインには、サイトのURL・資格情報を渡さない（ただし、サイトの応答の
+//! `link`のヘッダー・本文のリンクには、サイトのURLが出る。URLを秘密にする
+//! 仕組みではない。PR #865のレビュー）。プラグインは、ツールの
 //! 呼び出しの最中に、MCPの接続（標準入出力）で`mcp-rs/wordpress/request`の
 //! 要求を本体に送り、本体が資格情報を付けて、そのサイトのREST API
 //! （`/wp-json/...`）へ送る。プラグインの通信（`network`）を開けずに済み、
@@ -49,13 +51,20 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// プラグインに返す、WordPressの応答のヘッダー
 const RESPONSE_HEADERS: &[&str] = &["content-type", "link", "x-wp-total", "x-wp-totalpages"];
 
-/// `query`に書けない名前（#859）
-const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp"];
+/// `query`に書けない名前（#859）。`rest_route`は、パスの代わりに送り先の
+/// ルートを決める（パスの確かめと監査ログをすり抜ける。PR #865のレビュー）
+const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp", "rest_route"];
+
+/// 送らないルートの区切り。`application-passwords`は、サイトに入れる新しい
+/// パスワードを作り、応答で返す（プラグインが、中継を通らずにサイトへ入れる
+/// ようになる。PR #865のレビュー）
+const BLOCKED_PATH_SEGMENTS: &[&str] = &["application-passwords"];
 
 /// JSON-RPCのエラーの番号
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const RATE_LIMITED: i64 = -32000;
+const CANCELLED: i64 = -32800;
 
 /// 本体で使っているWordPressのサイト（名前と、資格情報を解決した設定）。
 /// プラグインの`wordpress_sites`は、この中から選ぶ
@@ -231,8 +240,15 @@ impl PluginWordPress {
     }
 
     /// プラグインの要求（`params`）を、サイトへ送る。返すのは、JSON-RPCの
-    /// `result`か`error`。`ticket`は、監査ログに残し終えてから落とす
-    pub async fn relay(&self, params: &Value, ticket: RelayTicket) -> Result<Value, Value> {
+    /// `result`か`error`。`ticket`は、監査ログに残し終えてから落とす。
+    /// `cancel`が送る前に取り消されていたら、送らない（PR #865のレビュー）。
+    /// 送り始めた要求は、取り消されても終わりまで進め、監査ログに残す
+    pub async fn relay(
+        &self,
+        params: &Value,
+        ticket: RelayTicket,
+        cancel: Option<crate::mcp::CallCancellation>,
+    ) -> Result<Value, Value> {
         let _ticket = ticket;
         let started = std::time::Instant::now();
         let request = match Request::parse(params, &self.sites) {
@@ -252,6 +268,10 @@ impl PluginWordPress {
             .await
         {
             Err(e) => Err(error(RATE_LIMITED, format!("rate limit exceeded: {e}"))),
+            // 回数の制限で待つ間に取り消されたら、送らない
+            Ok(()) if cancel.as_ref().is_some_and(|c| c.is_cancelled()) => {
+                return Err(error(CANCELLED, "the tool call was cancelled"));
+            }
             Ok(()) => self.send(site, request).await,
         };
         self.audit(&target, &result, started).await;
@@ -471,6 +491,7 @@ impl Request {
             .and_then(Value::as_str)
             .ok_or("path is required (such as /wp-json/wp/v2/posts)")?;
         check_path(path)?;
+        check_route(path, &method)?;
         let mut url = url::Url::parse(&format!(
             "{}{}",
             entry.base.as_str().trim_end_matches('/'),
@@ -510,8 +531,17 @@ impl Request {
                     }
                     match value {
                         Value::Array(items) => {
+                            // PHPは、同じ名前が続くと最後の値だけを残す。`include[]`の
+                            // 形で送り、すべての値を渡す（PR #865のレビュー）。`meta[key]`の
+                            // ように添字だけの名前も、`meta[key][]`にする（同じ添字への
+                            // 代入になり、最後の値だけが残るため）
+                            let name = if key.ends_with("[]") {
+                                key.clone()
+                            } else {
+                                format!("{key}[]")
+                            };
                             for item in items {
-                                pairs.append_pair(key, &scalar(key, item)?);
+                                pairs.append_pair(&name, &scalar(key, item)?);
                             }
                         }
                         value => {
@@ -596,6 +626,55 @@ fn check_path(path: &str) -> Result<(), String> {
         if (segment.is_empty() && i != last) || *segment == "." || *segment == ".." {
             return Err("path must not contain empty, . or .. segments".to_string());
         }
+    }
+    Ok(())
+}
+
+/// サイトに入るための資格情報を、プラグインが作り・変えられるルートを断る
+/// （PR #865のレビュー）。WordPressは、`%`で書いた文字を戻し、大文字・小文字を
+/// 区別せずにルートを選ぶので、同じ形にしてから比べる
+/// - `application-passwords`の区切りのあるパス（新しいパスワードを作る）
+/// - `batch`（中で、ほかのルートへの要求をまとめて送れる。ここの確かめを
+///   すり抜ける）
+/// - `wp/v2/users`への`GET`以外（ユーザーのパスワード・メールアドレスを変えられる）
+/// - WooCommerceの`wc/<版>/customers`への`GET`以外（顧客のパスワードを変えられる。
+///   `customers/batch`も含む。PR #868のレビュー）
+fn check_route(path: &str, method: &reqwest::Method) -> Result<(), String> {
+    let decoded = urlencoding::decode(path)
+        .map_err(|_| "path: the %-encoded characters are not UTF-8".to_string())?
+        .to_lowercase();
+    let segments: Vec<&str> = decoded[REST_PREFIX.len()..]
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if let Some(segment) = segments
+        .iter()
+        .find(|segment| BLOCKED_PATH_SEGMENTS.contains(segment))
+    {
+        return Err(format!(
+            "path must not contain {segment}: mcp-rs does not let plugins create or read the site's credentials"
+        ));
+    }
+    if segments.first() == Some(&"batch") {
+        return Err(
+            "path: the batch API cannot be used through mcp-rs (send each request on its own)"
+                .to_string(),
+        );
+    }
+    if segments.starts_with(&["wp", "v2", "users"]) && *method != reqwest::Method::GET {
+        return Err(
+            "path: only GET can be sent to /wp-json/wp/v2/users (a plugin must not change the users' passwords or e-mail addresses)"
+                .to_string(),
+        );
+    }
+    if segments.first() == Some(&"wc")
+        && segments.get(2) == Some(&"customers")
+        && *method != reqwest::Method::GET
+    {
+        return Err(
+            "path: only GET can be sent to /wp-json/wc/*/customers (a plugin must not change the customers' passwords)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -700,7 +779,36 @@ mod tests {
         assert_eq!(request.method, reqwest::Method::GET);
         assert_eq!(
             request.url.as_str(),
-            "https://example.com/shop/wp-json/wc/v3/products?per_page=10&status=publish&include=1&include=2&x=true"
+            "https://example.com/shop/wp-json/wc/v3/products?per_page=10&status=publish&include%5B%5D=1&include%5B%5D=2&x=true"
+        );
+        // PHPには、配列として2つとも届く（同じ名前を2回送ると、最後だけが残る）
+        let include: Vec<String> = request
+            .url
+            .query_pairs()
+            .filter(|(k, _)| k == "include[]")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(include, ["1", "2"]);
+        // 名前が`[]`で終われば、そのまま使う
+        let request = parse(json!({
+            "site": "shop",
+            "method": "GET",
+            "path": "/wp-json/wc/v3/products",
+            "query": { "include[]": ["1", "2"] }
+        }))
+        .unwrap();
+        assert_eq!(request.url.query(), Some("include%5B%5D=1&include%5B%5D=2"));
+        // 添字だけの名前は`[]`を足す（同じ添字への代入では、最後だけが残る）
+        let request = parse(json!({
+            "site": "shop",
+            "method": "GET",
+            "path": "/wp-json/wc/v3/products",
+            "query": { "meta[key]": ["a", "b"] }
+        }))
+        .unwrap();
+        assert_eq!(
+            request.url.query(),
+            Some("meta%5Bkey%5D%5B%5D=a&meta%5Bkey%5D%5B%5D=b")
         );
         assert!(request.body.is_none());
         let request = parse(json!({
@@ -736,10 +844,54 @@ mod tests {
             "/wp-json/a b",
             "/wp-json/a\\b",
             "/wp-json/\u{3042}",
+            "/wp-json/wp/v2/users/me/application-passwords",
+            "/wp-json/wp/v2/users/1/Application-Passwords/introspect",
+            "/wp-json/wp/v2/users/me/%61pplication-passwords",
+            "/wp-json/batch/v1",
+            "/wp-json/Batch/v1",
         ] {
             let e = parse(json!({ "site": "blog", "method": "GET", "path": path })).unwrap_err();
             assert!(e.starts_with("path"), "{path}: {e}");
         }
+        // ユーザーは読めるが、変えられない（パスワードを変えて、中継を通らずに
+        // 入れないように。PR #865のレビュー）
+        for path in [
+            "/wp-json/wp/v2/users/me",
+            "/wp-json/wp/v2/users/1",
+            "/wp-json/WP/V2/Users/1",
+            "/wp-json/wp/v2/%75sers/1",
+        ] {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let e =
+                    parse(json!({ "site": "blog", "method": method, "path": path })).unwrap_err();
+                assert!(e.contains("only GET"), "{method} {path}: {e}");
+            }
+        }
+        assert!(parse(
+            json!({ "site": "blog", "method": "GET", "path": "/wp-json/wp/v2/users/me" })
+        )
+        .is_ok());
+        // WooCommerceの顧客も、読めるが変えられない（PR #868のレビュー）
+        for path in [
+            "/wp-json/wc/v3/customers",
+            "/wp-json/wc/v3/customers/5",
+            "/wp-json/wc/v3/customers/batch",
+            "/wp-json/WC/v2/Customers/5",
+        ] {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let e =
+                    parse(json!({ "site": "blog", "method": method, "path": path })).unwrap_err();
+                assert!(e.contains("only GET"), "{method} {path}: {e}");
+            }
+        }
+        assert!(parse(
+            json!({ "site": "blog", "method": "GET", "path": "/wp-json/wc/v3/customers/5" })
+        )
+        .is_ok());
+        assert!(parse(
+            json!({ "site": "blog", "method": "PUT", "path": "/wp-json/wc/v3/products/5" })
+        )
+        .is_ok());
         let long = format!("/wp-json/{}", "a".repeat(MAX_PATH_LEN));
         assert!(parse(json!({ "site": "blog", "method": "GET", "path": long })).is_err());
     }
@@ -788,6 +940,11 @@ mod tests {
             (
                 json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_jsonp": "f" } }),
                 "query: '_jsonp' cannot be sent",
+            ),
+            // 送り先のルートを変える`rest_route`（PR #865のレビュー）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "rest.route": "/wp/v2/users" } }),
+                "query: 'rest.route' cannot be sent",
             ),
             // PHPが`_method`に変える名前（PR #862のレビュー）
             (
@@ -856,12 +1013,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_relay_does_not_send_after_the_call_is_cancelled() {
+        // 送る前に取り消された要求は、送らず、監査ログにも残さない（PR #865の
+        // レビュー）。example.comには送らない（送れば、つながらない誤りになる）
+        let wp = wordpress("https://example.com", &["blog"]);
+        let e = wp
+            .relay(
+                &json!({ "site": "blog", "method": "POST", "path": "/wp-json/wp/v2/posts" }),
+                wp.start_relay(),
+                Some(crate::mcp::CallCancellation::already_cancelled()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e["code"], json!(CANCELLED));
+        assert!(wp.audit_logger.get_all_entries().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_relay_rejects_before_sending_and_audits() {
         let wp = wordpress("https://example.com", &["blog"]);
         let e = wp
             .relay(
                 &json!({ "method": "GET", "path": "/wp-admin/" }),
                 wp.start_relay(),
+                None,
             )
             .await
             .unwrap_err();

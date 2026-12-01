@@ -706,16 +706,24 @@ pub enum PluginEntry {
 /// The entry named `name`, or `None` if there is none.
 pub fn plugin_entry(store: &dyn SecretStore, name: &str) -> Result<Option<PluginEntry>, String> {
     let name = check_name(name).map_err(|e| e.to_string())?;
-    match read_plugin_entry(store, name) {
-        Ok(None) => Ok(None),
-        Ok(Some(stored)) => Ok(Some(PluginEntry::Plugin {
-            runs: stored.runs.clone(),
-            names: stored.env.keys().cloned().collect(),
-        })),
-        Err(_) if store.get(name).map_err(|e| e.to_string())?.is_some() => {
-            Ok(Some(PluginEntry::Other))
+    // 1回だけ読み、その中身で決める。読めなかったときは、そのエラーを返す
+    // （2回目に読めても、別の種類とは扱わない。PR #865のレビュー）
+    let Some(secret) = store.get(name).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<StoredPluginCredentials>(&secret) {
+        Ok(stored) => {
+            let stored = Zeroizing::new(stored);
+            if stored.kind == STORED_PLUGIN_KIND {
+                Ok(Some(PluginEntry::Plugin {
+                    runs: stored.runs.clone(),
+                    names: stored.env.keys().cloned().collect(),
+                }))
+            } else {
+                Ok(Some(PluginEntry::Other))
+            }
         }
-        Err(e) => Err(e),
+        Err(_) => Ok(Some(PluginEntry::Other)),
     }
 }
 
