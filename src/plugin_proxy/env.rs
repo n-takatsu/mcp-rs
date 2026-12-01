@@ -1,0 +1,410 @@
+//! プラグインに渡す環境変数（`env`・`keyring`・本体から引き継ぐもの）と、ログで伏せる値
+
+use super::*;
+
+/// `env_clear`しても引き継ぐ本体の環境変数。Windowsでは、`SystemRoot`が
+/// 無いと起動できないプログラムがある（ソケットの初期化等）。
+#[cfg(windows)]
+pub(super) const INHERITED_ENV_VARS: &[&str] = &["SystemRoot"];
+
+#[cfg(not(windows))]
+pub(super) const INHERITED_ENV_VARS: &[&str] = &[];
+
+/// コンテナで起動する場合に、dockerコマンド自体に渡す本体の環境変数
+/// （dockerの設定ファイルの場所・接続先等）。コンテナには渡らない。
+/// このほか`DOCKER_`で始まるものも渡す。
+pub(super) const DOCKER_CLI_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+];
+
+pub(super) fn is_docker_cli_env_var(key: &str) -> bool {
+    DOCKER_CLI_ENV_VARS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
+        || key.to_ascii_uppercase().starts_with("DOCKER_")
+}
+
+/// プラグインに渡す環境変数（設定の`env`の`${VAR}`を展開したもの）。
+/// 参照先が見つからない値・`${`の書き方がおかしい値は渡さない（#454）。
+/// 名前順。
+pub(super) fn plugin_env(config: &PluginConfig) -> Result<Vec<(String, String)>, String> {
+    plugin_env_with(config, &crate::security::keyring_store::OsKeyring)
+}
+
+/// 2つの環境変数の名前が同じか。Windowsでは、大文字・小文字を区別しない
+/// （子プロセスにも`docker`等にも、同じ変数として渡るため。PR #843のレビュー）
+pub fn same_env_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// `keyring`の項目が読め、このプラグインに渡せるか（`mcp-rs check`。#616）。
+/// `keyring`が無ければ確かめない
+pub fn check_keyring(config: &PluginConfig) -> Result<(), String> {
+    if config.keyring.is_none() {
+        return Ok(());
+    }
+    plugin_env(config).map(|_| ())
+}
+
+/// `wordpress_sites`に書いたサイトを使えるか（`mcp-rs check`。#787）。
+/// 書いていなければ確かめない
+pub fn check_wordpress_sites(
+    config: &PluginConfig,
+    sites: &PluginWordPressSites,
+) -> Result<(), String> {
+    if config.wordpress_sites.is_empty() {
+        return Ok(());
+    }
+    wordpress::check(config, sites)?;
+    // 起動のときと同じく、mcp-rsが使う環境変数の名前を確かめる（PR #856の
+    // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含め、
+    // `${VAR}`を展開できずに渡さない変数は除いて確かめる
+    if plugin_env(config)?
+        .iter()
+        .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
+    {
+        return Err(reserved_sites_env_error());
+    }
+    Ok(())
+}
+
+pub(super) fn reserved_sites_env_error() -> String {
+    format!(
+        "env: {} is set by mcp-rs for wordpress_sites. Remove it from env or the keyring entry",
+        wordpress::SITES_ENV_VAR
+    )
+}
+
+/// `plugin_env`の本体。`keyring`があれば、`store`からその項目の環境変数を
+/// 読んで足す（#616）。項目が、このプラグインの動かすもの
+/// （`keyring_binding`）に結び付いていなければ、起動しない
+pub(super) fn plugin_env_with(
+    config: &PluginConfig,
+    store: &dyn crate::security::keyring_store::SecretStore,
+) -> Result<Vec<(String, String)>, String> {
+    let mut env = plugin_env_from_config(config);
+    let Some(name) = config.keyring.as_deref() else {
+        return Ok(env);
+    };
+    config
+        .keyring_requirements()
+        .map_err(|e| format!("keyring: {e}"))?;
+    let credentials = crate::security::keyring_store::load_plugin_credentials(
+        store,
+        name,
+        &config.keyring_binding(),
+    )
+    .map_err(|e| format!("keyring: {e}"))?;
+    for (key, value) in &credentials.env {
+        if config
+            .env
+            .keys()
+            .any(|existing| same_env_name(existing, key))
+        {
+            return Err(format!(
+                "keyring: the environment variable {key} is both in env and in the keyring entry '{}'. Remove it from one of them",
+                name.trim()
+            ));
+        }
+        env.push((key.clone(), value.to_string()));
+    }
+    // 項目の名前も、`env`と同じくコンテナ・Kubernetesで使えるかを確かめる
+    // （`DOCKER_HOST`・`PATH`等。`mcp-rs check`でも分かるように。
+    // PR #843のレビュー）。値は確かめに使わない
+    if config.container.is_some() || config.kubernetes.is_some() {
+        let mut merged = config.clone();
+        merged.env.extend(
+            credentials
+                .env
+                .keys()
+                .map(|key| (key.clone(), String::new())),
+        );
+        launcher_program(&merged).map_err(|e| format!("keyring '{}': {e}", name.trim()))?;
+    }
+    env.sort();
+    Ok(env)
+}
+
+/// `env`に書いた環境変数（`${VAR}`を展開したもの）
+pub(super) fn plugin_env_from_config(config: &PluginConfig) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for (key, value) in &config.env {
+        match McpConfig::expand_env_vars(value) {
+            Ok(expanded) => env.push((key.clone(), expanded)),
+            Err(e) => warn!(
+                "Plugin '{}': environment variable '{}' is not passed ({})",
+                config.name, key, e
+            ),
+        }
+    }
+    env.sort();
+    env
+}
+
+/// dockerコマンド自体に渡す、本体の環境変数
+pub(super) fn docker_cli_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(key, _)| is_docker_cli_env_var(key))
+        .collect()
+}
+
+/// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
+/// 関係の無い文字まで伏せるので除く。`MCP_RS_WORDPRESS_SITES`（サイトの名前）も
+/// 秘密ではないので除く。長い順（重なる値の、長い方を先に伏せる）
+pub(super) fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
+    let mut secrets: Vec<String> = env
+        .iter()
+        .filter(|(key, _)| !same_env_name(key, wordpress::SITES_ENV_VAR))
+        // 改行のある値は、行ごとにも伏せる（標準エラーは1行ずつ読むため。
+        // PR #864のレビュー）
+        .flat_map(|(_, value)| {
+            std::iter::once(value.clone()).chain(
+                value
+                    .lines()
+                    .filter(|line| line.len() < value.len())
+                    .map(|line| line.trim_end_matches('\r').to_string()),
+            )
+        })
+        .filter(|value| value.chars().count() >= MIN_REDACTED_SECRET_CHARS)
+        .collect();
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    secrets.dedup();
+    Arc::new(secrets)
+}
+
+/// `line`の中の`secrets`を`***`にする（#861。プラグインが、渡された値を
+/// エラー等で標準エラーに書いても、mcp-rsのログに残さない）
+pub(super) fn redact_secrets(line: &str, secrets: &[String]) -> String {
+    let mut line = line.to_string();
+    for secret in secrets {
+        if line.contains(secret.as_str()) {
+            line = line.replace(secret.as_str(), "***");
+        }
+    }
+    line
+}
+
+/// ログで伏せる値の、最も短い長さ（文字数）
+pub(super) const MIN_REDACTED_SECRET_CHARS: usize = 6;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PluginMountConfig;
+    use crate::plugin_proxy::tests::*;
+
+    /// Windowsでは、環境変数の名前の大文字・小文字を区別しない（PR #843のレビュー）
+    #[test]
+    fn test_same_env_name() {
+        assert!(same_env_name("TOKEN", "TOKEN"));
+        assert_eq!(same_env_name("token", "TOKEN"), cfg!(windows));
+        assert!(!same_env_name("TOKEN", "TOKENS"));
+    }
+
+    /// `keyring`の環境変数は、同じものを動かすプラグインにだけ渡す。`env`と
+    /// 同じ名前は断る（#616）
+    #[test]
+    fn test_plugin_env_reads_the_keyring() {
+        use crate::security::keyring_store::{
+            store_plugin_credentials, MemoryStore, PluginKeyringCredentials,
+        };
+        let store = MemoryStore::default();
+        let mut config = test_plugin_config("p");
+        config.env = HashMap::from([("PLAIN".to_string(), "v".to_string())]);
+        // `keyring`が無ければ、`env`だけ
+        assert_eq!(
+            plugin_env_with(&config, &store).unwrap(),
+            vec![("PLAIN".to_string(), "v".to_string())]
+        );
+        config.keyring = Some("p".to_string());
+        let err = plugin_env_with(&config, &store).unwrap_err();
+        assert!(
+            err.starts_with("keyring: no plugin environment variables"),
+            "{err}"
+        );
+        let env = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), zeroize::Zeroizing::new(v.to_string())))
+                .collect()
+        };
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_env_with(&config, &store).unwrap(),
+            vec![
+                ("PLAIN".to_string(), "v".to_string()),
+                ("TOKEN".to_string(), "secret".to_string())
+            ]
+        );
+        // 別のコマンドを動かす設定には渡さない
+        let mut other = config.clone();
+        other.command = "evil".to_string();
+        let err = plugin_env_with(&other, &store).unwrap_err();
+        assert!(err.contains("not passed to another program"), "{err}");
+        assert!(!err.contains("secret"));
+        // `env`と同じ名前
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("PLAIN", "x")]),
+            },
+        )
+        .unwrap();
+        let err = plugin_env_with(&config, &store).unwrap_err();
+        assert!(
+            err.contains("both in env and in the keyring entry"),
+            "{err}"
+        );
+        assert!(!err.contains("\"x\""));
+        // 引数が違うときのエラーに、引数（トークンのことがある）を出さない
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        let mut with_token = config.clone();
+        with_token.args[0] = "--token=ghp_secret".to_string();
+        let err = plugin_env_with(&with_token, &store).unwrap_err();
+        assert!(err.contains("(with other settings)"), "{err}");
+        assert!(!err.contains("ghp_secret"), "{err}");
+        // マウント元だけを変えた設定には渡さない（PR #843のレビュー）
+        let sources = tempfile::tempdir().unwrap();
+        let source = |name: &str| {
+            let dir = sources.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.to_string_lossy().into_owned()
+        };
+        let mut mounted = test_plugin_config("m");
+        mounted.command = String::new();
+        mounted.args = Vec::new();
+        mounted.env = HashMap::new();
+        mounted.keyring = Some("m".to_string());
+        let mut container: PluginContainerConfig =
+            toml::from_str("image = \"example/server:1\"").unwrap();
+        container.mounts = vec![PluginMountConfig {
+            source: source("app"),
+            target: "/app".to_string(),
+            read_only: None,
+        }];
+        mounted.container = Some(container);
+        store_plugin_credentials(
+            &store,
+            "m",
+            &PluginKeyringCredentials {
+                runs: mounted.keyring_binding(),
+                env: env(&[("TOKEN", "secret")]),
+            },
+        )
+        .unwrap();
+        assert!(plugin_env_with(&mounted, &store).is_ok());
+        let mut other_source = mounted.clone();
+        other_source.container.as_mut().unwrap().mounts[0].source = source("evil");
+        let err = plugin_env_with(&other_source, &store).unwrap_err();
+        assert!(err.contains("not passed to another program"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        // コンテナでは、項目の名前も`env`と同じく確かめる（PR #843のレビュー）
+        let mut container = test_plugin_config("c");
+        container.command = String::new();
+        container.args = Vec::new();
+        container.env = HashMap::new();
+        container.keyring = Some("c".to_string());
+        container.container = Some(toml::from_str("image = \"example/server:1\"").unwrap());
+        for (key, ok) in [("TOKEN", true), ("DOCKER_HOST", false), ("PATH", false)] {
+            store_plugin_credentials(
+                &store,
+                "c",
+                &PluginKeyringCredentials {
+                    runs: container.keyring_binding(),
+                    env: env(&[(key, "v")]),
+                },
+            )
+            .unwrap();
+            assert_eq!(plugin_env_with(&container, &store).is_ok(), ok, "{key}");
+        }
+    }
+
+    /// プラグインに渡した値は、標準エラーのログで伏せる。短い値とサイトの
+    /// 名前は伏せない（#861）
+    #[test]
+    fn test_secrets_are_redacted_from_stderr() {
+        let env = vec![
+            ("API_KEY".to_string(), "sk-secret-123".to_string()),
+            ("TOKEN".to_string(), "sk-secret-123456".to_string()),
+            ("REGION".to_string(), "eu".to_string()),
+            ("MCP_RS_WORDPRESS_SITES".to_string(), "blogsite".to_string()),
+        ];
+        let secrets = secrets_to_redact(&env);
+        assert_eq!(
+            *secrets,
+            vec!["sk-secret-123456".to_string(), "sk-secret-123".to_string()]
+        );
+        assert_eq!(
+            redact_secrets(
+                "bad key sk-secret-123456 and sk-secret-123 in eu for blogsite",
+                &secrets
+            ),
+            "bad key *** and *** in eu for blogsite"
+        );
+    }
+
+    /// `mcp-rs check`は、`env`の`MCP_RS_WORDPRESS_SITES`を、起動せずに
+    /// 知らせる（PR #856のレビュー）
+    #[test]
+    fn test_check_wordpress_sites_finds_reserved_env() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"
+username = \"user\"
+password = \"secret\"
+",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let mut config = test_plugin_config("wpcheck");
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+        config.wordpress_sites = vec!["blog".to_string()];
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+        config
+            .env
+            .insert("MCP_RS_WORDPRESS_SITES".to_string(), "x".to_string());
+        let e = check_wordpress_sites(&config, &sites).unwrap_err();
+        assert!(e.contains("is set by mcp-rs"), "{e}");
+        // 展開できずに渡さない値は、起動と同じく衝突にしない（PR #856のレビュー）
+        config.env.insert(
+            "MCP_RS_WORDPRESS_SITES".to_string(),
+            "${MCP_RS_TEST_SURELY_UNSET_VAR}".to_string(),
+        );
+        assert!(check_wordpress_sites(&config, &sites).is_ok());
+    }
+}
