@@ -490,6 +490,13 @@ impl Request {
                     if key.is_empty() {
                         return Err("query: a name is empty".to_string());
                     }
+                    // NUL等の制御文字は、PHPがそこで名前を切る（`_method\0x`が
+                    // `_method`になる）ので、名前に使わせない（PR #862のレビュー）
+                    if key.chars().any(char::is_control) {
+                        return Err(format!(
+                            "query: the name {key:?} must not contain control characters"
+                        ));
+                    }
                     // WordPressが、要求の扱いを変える名前（#859）。`_method`は
                     // メソッドを上書きする（`GET`で書き込める）。`_envelope`・
                     // `_jsonp`は、答えの形を変える
@@ -794,6 +801,11 @@ mod tests {
             (
                 json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_method[x]": "DELETE" } }),
                 "query: '_method[x]' cannot be sent",
+            ),
+            // PHPはNULで名前を切る（PR #862のレビュー）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_method\u{0}x": "DELETE" } }),
+                "must not contain control characters",
             ),
         ] {
             let e = parse(params).unwrap_err();
