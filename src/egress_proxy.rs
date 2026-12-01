@@ -296,42 +296,65 @@ fn refuse(status: &'static str, reason: impl Into<String>) -> Refusal {
 }
 
 /// 両方の向きにバイト列を渡す。両方が閉じるか、`idle`の間どちらにも何も
-/// 流れなければ終える（#860）
+/// 流れなければ終える（#860）。2つの向きは別々に進め、片方の書き込みが
+/// 詰まっても、もう片方と無通信の見張りは止めない（PR #863のレビュー）
 async fn relay_until_idle(client: &mut TcpStream, upstream: &mut TcpStream, idle: Duration) {
+    let started = tokio::time::Instant::now();
+    // 最後に何か流れた時刻（`started`からのミリ秒）
+    let last_activity = std::sync::atomic::AtomicU64::new(0);
+    let touch = || {
+        let elapsed = started.elapsed().as_millis() as u64;
+        last_activity.store(elapsed, std::sync::atomic::Ordering::Relaxed);
+    };
     let (mut client_read, mut client_write) = client.split();
     let (mut upstream_read, mut upstream_write) = upstream.split();
-    let mut from_client = vec![0u8; 16 * 1024];
-    let mut from_upstream = vec![0u8; 16 * 1024];
-    let mut client_open = true;
-    let mut upstream_open = true;
-    while client_open || upstream_open {
-        // 何か流れるたびに、待ち始めからやり直す
-        tokio::select! {
-            read = client_read.read(&mut from_client), if client_open => match read {
-                Ok(0) | Err(_) => {
-                    client_open = false;
-                    let _ = upstream_write.shutdown().await;
-                }
-                Ok(n) => {
-                    if upstream_write.write_all(&from_client[..n]).await.is_err() {
-                        return;
-                    }
-                }
-            },
-            read = upstream_read.read(&mut from_upstream), if upstream_open => match read {
-                Ok(0) | Err(_) => {
-                    upstream_open = false;
-                    let _ = client_write.shutdown().await;
-                }
-                Ok(n) => {
-                    if client_write.write_all(&from_upstream[..n]).await.is_err() {
-                        return;
-                    }
-                }
-            },
-            _ = tokio::time::sleep(idle) => {
-                eprintln!("closed a tunnel with no traffic for {} seconds", idle.as_secs());
+    let both = async {
+        tokio::join!(
+            pump(&mut client_read, &mut upstream_write, &touch),
+            pump(&mut upstream_read, &mut client_write, &touch),
+        )
+    };
+    let watch = async {
+        loop {
+            let last =
+                Duration::from_millis(last_activity.load(std::sync::atomic::Ordering::Relaxed));
+            let quiet = started.elapsed().saturating_sub(last);
+            if quiet >= idle {
+                eprintln!(
+                    "closed a tunnel with no traffic for {} seconds",
+                    idle.as_secs()
+                );
                 return;
+            }
+            tokio::time::sleep(idle - quiet).await;
+        }
+    };
+    tokio::select! {
+        _ = both => {}
+        () = watch => {}
+    }
+}
+
+/// 1つの向きに、読めなくなるまで渡す。読み書きのたびに`touch`を呼ぶ。読み終えたら
+/// 書く側を閉じる
+async fn pump<R, W>(read: &mut R, write: &mut W, touch: &impl Fn())
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        match read.read(&mut buffer).await {
+            Ok(0) | Err(_) => {
+                let _ = write.shutdown().await;
+                return;
+            }
+            Ok(n) => {
+                touch();
+                if write.write_all(&buffer[..n]).await.is_err() {
+                    return;
+                }
+                touch();
             }
         }
     }

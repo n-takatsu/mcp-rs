@@ -825,13 +825,16 @@ impl Cleanup {
             .spawn()
             .map_err(|e| format!("could not run `{}`: {}", self.command_line(), e))?;
         // 標準エラーは別のスレッドで読む（読まずに待つと、多く書いたときに止まる）
-        let reader = child.stderr.take().map(|mut stderr| {
+        // 終わった後も、標準エラーを受け継いだ子孫が残ると読み終わらないので、
+        // 受け取るのにも期限を付ける（PR #863のレビュー）
+        let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+        if let Some(mut stderr) = child.stderr.take() {
             std::thread::spawn(move || {
                 let mut text = Vec::new();
                 let _ = std::io::Read::read_to_end(&mut stderr, &mut text);
-                text
-            })
-        });
+                let _ = stderr_sender.send(text);
+            });
+        }
         // 返らないコマンドで、後の後片付けまで止めない（#860）。期限を過ぎたら
         // 止めて失敗とし、呼ぶ側（`execute`）が次のコマンドへ進む
         let started = std::time::Instant::now();
@@ -860,8 +863,8 @@ impl Cleanup {
         if status.success() {
             return Ok(());
         }
-        let stderr_bytes = reader
-            .and_then(|reader| reader.join().ok())
+        let stderr_bytes = stderr_receiver
+            .recv_timeout(CLEANUP_STDERR_TIMEOUT)
             .unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         if self.ignore_already_removed && is_already_removed(&stderr) {
@@ -915,6 +918,10 @@ impl Drop for CleanupOnDrop {
 /// 準備の途中で落とされたときに、もう1度消すまでの時間。`check`等が後片付けを
 /// 待つ時間（10秒）に収まるようにする
 const CLEANUP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 後片付けのコマンドが終わった後、標準エラーを読み終えるのを待つ時間（PR #863の
+/// レビュー）
+const CLEANUP_STDERR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 後片付けの1つのコマンド（`docker rm -f`・`kubectl delete`等）を待つ時間（#860）。
 /// テストでは短くする
