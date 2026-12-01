@@ -14,8 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ツールの振り分け（`dispatch.rs`）・ツールの定義の一覧（`tool_definitions.rs`）・
   REST APIとのやりとり（`client.rs`）・機能ごとのツールの処理（`posts.rs`・
   `media.rs`・`comments.rs`等）。テストも、それぞれのファイルへ移した。
-  ライブラリとして使う名前（`mcp_rs::handlers::wordpress::WordPressHandler`等）は
-  変わらない
+  ライブラリとして使う名前（`mcp_rs::handlers::wordpress::WordPressHandler`等）と
+  ツールの動きは変わらない。ログの`target`は、移したファイルの名前が付く
+  （REST APIとのやりとりのログは`mcp_rs::handlers::wordpress`から
+  `mcp_rs::handlers::wordpress::client`へ、等）。`target`で絞り込んでいる場合は、
+  `mcp_rs::handlers::wordpress`で始まるものを選ぶ
 
 ### Fixed
 
