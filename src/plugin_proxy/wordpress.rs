@@ -495,7 +495,7 @@ impl Request {
                     // `_jsonp`は、答えの形を変える
                     if RESERVED_QUERY_NAMES
                         .iter()
-                        .any(|reserved| key.eq_ignore_ascii_case(reserved))
+                        .any(|reserved| php_variable_name(key).eq_ignore_ascii_case(reserved))
                     {
                         return Err(format!(
                             "query: '{key}' cannot be sent, because WordPress uses it to change how the request is handled"
@@ -532,6 +532,19 @@ impl Request {
             body,
         })
     }
+}
+
+/// PHPが、問い合わせの名前を変数の名前にするときの形（`php_register_variable_ex`。
+/// PR #862のレビュー）。先頭の空白を除き、最初の`[`より後ろを捨て、空白と`.`を
+/// `_`にする。` _method`・`.method`・`_method[]`も、WordPressには`_method`に見える
+fn php_variable_name(key: &str) -> String {
+    key.trim_start_matches(' ')
+        .split('[')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c == ' ' || c == '.' { '_' } else { c })
+        .collect()
 }
 
 /// 問い合わせの値（文字列・数・真偽値）
@@ -768,6 +781,19 @@ mod tests {
             (
                 json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_jsonp": "f" } }),
                 "query: '_jsonp' cannot be sent",
+            ),
+            // PHPが`_method`に変える名前（PR #862のレビュー）
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { ".method": "DELETE" } }),
+                "query: '.method' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { " _method": "DELETE" } }),
+                "query: ' _method' cannot be sent",
+            ),
+            (
+                json!({ "site": "blog", "method": "GET", "path": "/wp-json/", "query": { "_method[x]": "DELETE" } }),
+                "query: '_method[x]' cannot be sent",
             ),
         ] {
             let e = parse(params).unwrap_err();
