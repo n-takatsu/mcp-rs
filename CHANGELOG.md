@@ -290,7 +290,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - WordPressへの中継: 送る前に呼び出しが取り消されたら、送らない（回数の制限で
     待つ間に取り消されたときも）。`query`の`rest_route`（パスの代わりに送り先の
     ルートを決める）を断る。`application-passwords`のあるパス（サイトに入れる
-    新しいパスワードを作る）を断る。`query`の配列は`name[]=a&name[]=b`の形で
+    新しいパスワードを作る）、バッチのAPI（`/wp-json/batch/v1`。中に、ほかの
+    ルートへの要求を入れられる）、`/wp-json/wp/v2/users`への`GET`以外（ユーザーの
+    パスワードを変えられる）を断る。パスは`%`を戻し、大文字・小文字を区別せずに
+    比べる。`query`の配列は`name[]=a&name[]=b`の形で
     送る（同じ名前を続けると、PHPは最後の値だけを残していた）
   - `mcp-rs plugin keyring set`: `wordpress_sites`のあるプラグインでは、
     `MCP_RS_WORDPRESS_SITES`を値を聞く前に断る。質問の間に設定ファイルが

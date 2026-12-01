@@ -117,8 +117,9 @@ v0.32.0のリリースのPR（#865）のレビュー（CodeRabbit）の指摘を
 
 - **WordPressへの中継**: 送る前に呼び出しが取り消されたら、送らない。
   `query`の`rest_route`（送り先のルートを変える）と、`application-passwords`の
-  あるパス（サイトに入れる新しいパスワードを作り、プラグインが中継を通らずに
-  入れるようになる）を断る。`query`の配列は、WordPressにすべての値が届く
+  あるパス・ユーザーを変える要求（`/wp-json/wp/v2/users`への`GET`以外）・
+  バッチのAPI（サイトに入れる新しいパスワードを作ったり、パスワードを変えたり
+  して、プラグインが中継を通らずに入れるようになる）を断る。`query`の配列は、WordPressにすべての値が届く
   `name[]=`の形で送る
 - **`mcp-rs plugin keyring set`**: 質問の間に設定ファイルが変わっていたら、
   保存しない。`wordpress_sites`のあるプラグインの`MCP_RS_WORDPRESS_SITES`を、

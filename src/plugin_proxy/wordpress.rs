@@ -57,8 +57,7 @@ const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp", "rest_
 
 /// 送らないルートの区切り。`application-passwords`は、サイトに入れる新しい
 /// パスワードを作り、応答で返す（プラグインが、中継を通らずにサイトへ入れる
-/// ようになる。PR #865のレビュー）。WordPressは、ルートの大文字・小文字を
-/// 区別しない
+/// ようになる。PR #865のレビュー）
 const BLOCKED_PATH_SEGMENTS: &[&str] = &["application-passwords"];
 
 /// JSON-RPCのエラーの番号
@@ -492,6 +491,7 @@ impl Request {
             .and_then(Value::as_str)
             .ok_or("path is required (such as /wp-json/wp/v2/posts)")?;
         check_path(path)?;
+        check_route(path, &method)?;
         let mut url = url::Url::parse(&format!(
             "{}{}",
             entry.base.as_str().trim_end_matches('/'),
@@ -624,14 +624,44 @@ fn check_path(path: &str) -> Result<(), String> {
         if (segment.is_empty() && i != last) || *segment == "." || *segment == ".." {
             return Err("path must not contain empty, . or .. segments".to_string());
         }
-        if BLOCKED_PATH_SEGMENTS
-            .iter()
-            .any(|blocked| segment.eq_ignore_ascii_case(blocked))
-        {
-            return Err(format!(
-                "path must not contain {segment}: mcp-rs does not let plugins create or read the site's credentials"
-            ));
-        }
+    }
+    Ok(())
+}
+
+/// サイトに入るための資格情報を、プラグインが作り・変えられるルートを断る
+/// （PR #865のレビュー）。WordPressは、`%`で書いた文字を戻し、大文字・小文字を
+/// 区別せずにルートを選ぶので、同じ形にしてから比べる
+/// - `application-passwords`の区切りのあるパス（新しいパスワードを作る）
+/// - `batch`（中で、ほかのルートへの要求をまとめて送れる。ここの確かめを
+///   すり抜ける）
+/// - `wp/v2/users`への`GET`以外（ユーザーのパスワード・メールアドレスを変えられる）
+fn check_route(path: &str, method: &reqwest::Method) -> Result<(), String> {
+    let decoded = urlencoding::decode(path)
+        .map_err(|_| "path: the %-encoded characters are not UTF-8".to_string())?
+        .to_lowercase();
+    let segments: Vec<&str> = decoded[REST_PREFIX.len()..]
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if let Some(segment) = segments
+        .iter()
+        .find(|segment| BLOCKED_PATH_SEGMENTS.contains(segment))
+    {
+        return Err(format!(
+            "path must not contain {segment}: mcp-rs does not let plugins create or read the site's credentials"
+        ));
+    }
+    if segments.first() == Some(&"batch") {
+        return Err(
+            "path: the batch API cannot be used through mcp-rs (send each request on its own)"
+                .to_string(),
+        );
+    }
+    if segments.starts_with(&["wp", "v2", "users"]) && *method != reqwest::Method::GET {
+        return Err(
+            "path: only GET can be sent to /wp-json/wp/v2/users (a plugin must not change the users' passwords or e-mail addresses)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -791,10 +821,31 @@ mod tests {
             "/wp-json/\u{3042}",
             "/wp-json/wp/v2/users/me/application-passwords",
             "/wp-json/wp/v2/users/1/Application-Passwords/introspect",
+            "/wp-json/wp/v2/users/me/%61pplication-passwords",
+            "/wp-json/batch/v1",
+            "/wp-json/Batch/v1",
         ] {
             let e = parse(json!({ "site": "blog", "method": "GET", "path": path })).unwrap_err();
             assert!(e.starts_with("path"), "{path}: {e}");
         }
+        // ユーザーは読めるが、変えられない（パスワードを変えて、中継を通らずに
+        // 入れないように。PR #865のレビュー）
+        for path in [
+            "/wp-json/wp/v2/users/me",
+            "/wp-json/wp/v2/users/1",
+            "/wp-json/WP/V2/Users/1",
+            "/wp-json/wp/v2/%75sers/1",
+        ] {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let e =
+                    parse(json!({ "site": "blog", "method": method, "path": path })).unwrap_err();
+                assert!(e.contains("only GET"), "{method} {path}: {e}");
+            }
+        }
+        assert!(parse(
+            json!({ "site": "blog", "method": "GET", "path": "/wp-json/wp/v2/users/me" })
+        )
+        .is_ok());
         let long = format!("/wp-json/{}", "a".repeat(MAX_PATH_LEN));
         assert!(parse(json!({ "site": "blog", "method": "GET", "path": long })).is_err());
     }
