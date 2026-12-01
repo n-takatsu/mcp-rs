@@ -312,7 +312,8 @@ fn set(
         printable(plugin),
         printable(&describe_plugin_binding(&runs))
     ));
-    let mut changed = false;
+    // 入力した変数（保存の直前に、そのときの項目へ足す。#861）
+    let mut entered: Vec<(String, Zeroizing<String>)> = Vec::new();
     loop {
         let variable = io.ask("Environment variable name (empty to finish): ")?;
         if variable.is_empty() {
@@ -344,14 +345,31 @@ fn set(
         }
         // Windowsでは、大文字・小文字だけが違う名前を置き換える
         env.retain(|existing, _| !same(existing));
-        env.insert(variable, value);
-        changed = true;
+        entered.retain(|(existing, _)| !same(existing));
+        env.insert(variable.clone(), value.clone());
+        entered.push((variable, value));
     }
-    if !changed {
+    if entered.is_empty() {
         io.say("Nothing was stored.");
         return Ok(());
     }
+    // 保存の直前に、設定ファイルのロックの中で項目を読み直し、入力した変数だけを
+    // 足す（#861。同時に動いた別の`set`が保存した変数を、質問の前に読んだ一覧で
+    // 消さない）。同じ動かし方の項目でなくなっていれば、入力した変数だけにする
+    let lock = lock_config(path).map_err(|e| e.to_string())?;
+    let mut env: BTreeMap<String, Zeroizing<String>> = match plugin_entry(store, &name)? {
+        Some(PluginEntry::Other) => return Err(not_plugin(&name).into()),
+        Some(PluginEntry::Plugin { runs: stored, .. }) if stored == runs => {
+            load_plugin_credentials(store, &name, &runs)?.env
+        }
+        _ => BTreeMap::new(),
+    };
+    for (variable, value) in entered {
+        env.retain(|existing, _| !crate::plugin_proxy::same_env_name(existing, &variable));
+        env.insert(variable, value);
+    }
     store_plugin_credentials(store, &name, &PluginKeyringCredentials { runs, env })?;
+    drop(lock);
     io.say(&format!(
         "Stored the environment variables of the plugin '{}' as '{}'.",
         printable(plugin),
@@ -615,6 +633,53 @@ args = ["server.js"]
             vec!["GITHUB_TOKEN", "OTHER"]
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    }
+
+    /// 質問の間に、別の`set`が同じ項目へ保存した変数を消さない（#861）
+    #[test]
+    fn test_set_keeps_variables_stored_during_the_questions() {
+        /// 値を聞かれたときに、別の`set`が`REGION`を保存する
+        struct Concurrent<'a> {
+            script: Script,
+            store: &'a MemoryStore,
+            runs: String,
+        }
+        impl Prompt for Concurrent<'_> {
+            fn ask(&mut self, question: &str) -> std::io::Result<String> {
+                self.script.ask(question)
+            }
+            fn ask_hidden(&mut self, question: &str) -> std::io::Result<Zeroizing<String>> {
+                let mut env = BTreeMap::new();
+                env.insert("REGION".to_string(), Zeroizing::new("eu".to_string()));
+                store_plugin_credentials(
+                    self.store,
+                    "local",
+                    &PluginKeyringCredentials {
+                        runs: self.runs.clone(),
+                        env,
+                    },
+                )
+                .unwrap();
+                self.script.ask_hidden(question)
+            }
+            fn say(&mut self, text: &str) {
+                self.script.say(text)
+            }
+        }
+        let (_folder, path) = write_config(CONFIG);
+        let store = MemoryStore::default();
+        let runs = runs_of(&path, "local");
+        let mut io = Concurrent {
+            script: Script::new(&["MODE", "fast", "", "n"]),
+            store: &store,
+            runs: runs.clone(),
+        };
+        set(&mut io, &store, "local", &path).unwrap();
+        let stored = load_plugin_credentials(&store, "local", &runs).unwrap();
+        assert_eq!(
+            stored.env.keys().collect::<Vec<_>>(),
+            vec!["MODE", "REGION"]
+        );
     }
 
     /// 子プロセスのプラグインは、コマンドと引数に結び付く。`keyring`を

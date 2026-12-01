@@ -3023,24 +3023,57 @@ impl Uses {
 /// 資格情報の項目の名前（WordPressのサイト等。PR #671のレビュー）。
 /// 入れる前の項目の中身も返す（無ければ・入れなければ`None`）。入れて
 /// 読み戻せなかったら、前の中身に戻す（PR #782のレビュー）
+#[cfg(test)]
 pub(crate) fn ask_database(
     io: &mut dyn Prompt,
     store: &dyn SecretStore,
     entry: Option<&str>,
     reserved: &[String],
 ) -> Result<(DatabaseAnswers, PreviousEntry), Box<dyn std::error::Error>> {
-    let questions = ask_database_questions(io, store, entry, reserved)?;
-    let mut previous = None;
-    if let Some(entry) = &questions.answers.keyring {
-        check_database_entry(store, entry, questions.new_name)?;
-        previous = store.get(entry.trim()).map_err(|e| e.to_string())?;
-        if let Err(e) =
-            store_database_password(io, store, &questions.answers, entry, questions.password)
-        {
-            return Err(put_back_entry(store, entry, previous, e));
-        }
+    ask_database_unstored(io, store, entry, reserved)?.store(io, store)
+}
+
+/// `ask_database`と同じく聞くが、まだ資格情報ストアに入れない（#861）。
+/// 呼ぶ側が、設定ファイルのロックの中で`store`を呼ぶため
+pub(crate) fn ask_database_unstored(
+    io: &mut dyn Prompt,
+    store: &dyn SecretStore,
+    entry: Option<&str>,
+    reserved: &[String],
+) -> Result<PendingDatabase, Box<dyn std::error::Error>> {
+    Ok(PendingDatabase(ask_database_questions(
+        io, store, entry, reserved,
+    )?))
+}
+
+/// 聞き終えて、まだ資格情報ストアに入れていない`[database]`の答え（#861）
+pub(crate) struct PendingDatabase(DatabaseQuestions);
+
+impl PendingDatabase {
+    pub(crate) fn answers(&self) -> &DatabaseAnswers {
+        &self.0.answers
     }
-    Ok((questions.answers, previous))
+
+    /// パスワードを資格情報ストアに入れる。入れる前の項目の中身も返す。入れて
+    /// 読み戻せなかったら、前の中身に戻す（PR #782のレビュー）
+    pub(crate) fn store(
+        self,
+        io: &mut dyn Prompt,
+        store: &dyn SecretStore,
+    ) -> Result<(DatabaseAnswers, PreviousEntry), Box<dyn std::error::Error>> {
+        let questions = self.0;
+        let mut previous = None;
+        if let Some(entry) = &questions.answers.keyring {
+            check_database_entry(store, entry, questions.new_name)?;
+            previous = store.get(entry.trim()).map_err(|e| e.to_string())?;
+            if let Err(e) =
+                store_database_password(io, store, &questions.answers, entry, questions.password)
+            {
+                return Err(put_back_entry(store, entry, previous, e));
+            }
+        }
+        Ok((questions.answers, previous))
+    }
 }
 
 /// 資格情報の項目の、入れる前の中身（無ければ`None`）
