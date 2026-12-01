@@ -254,6 +254,20 @@ fn set(
             // ファイル・フォルダが作られることもあるので、無くてもロックする
             // （`lock_config`がフォルダを作る）。ロックできなければ入れない
             let lock = lock_config(path)?;
+            // 質問の間に、設定ファイルが変わった・作られたなら、入れない
+            // （PR #864のレビュー。別の`set`が書いた`[database]`と、資格情報の
+            // つなぐ先が食い違わないように）
+            match &content {
+                Some(content) => check_unchanged(path, content, "database-keyring set")?,
+                None if path.exists() => {
+                    return Err(format!(
+                        "{} was created while mcp-rs database-keyring set was asking. Run mcp-rs database-keyring set again",
+                        path.display()
+                    )
+                    .into())
+                }
+                None => {}
+            }
             let (answers, _) = pending.store(io, store)?;
             drop(lock);
             io.say("Add this to the config file:\n");
