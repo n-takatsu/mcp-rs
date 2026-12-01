@@ -532,8 +532,10 @@ impl Request {
                     match value {
                         Value::Array(items) => {
                             // PHPは、同じ名前が続くと最後の値だけを残す。`include[]`の
-                            // 形で送り、すべての値を渡す（PR #865のレビュー）
-                            let name = if key.contains('[') {
+                            // 形で送り、すべての値を渡す（PR #865のレビュー）。`meta[key]`の
+                            // ように添字だけの名前も、`meta[key][]`にする（同じ添字への
+                            // 代入になり、最後の値だけが残るため）
+                            let name = if key.ends_with("[]") {
                                 key.clone()
                             } else {
                                 format!("{key}[]")
@@ -776,7 +778,16 @@ mod tests {
             .map(|(_, v)| v.into_owned())
             .collect();
         assert_eq!(include, ["1", "2"]);
-        // 名前に`[`があれば、そのまま使う
+        // 名前が`[]`で終われば、そのまま使う
+        let request = parse(json!({
+            "site": "shop",
+            "method": "GET",
+            "path": "/wp-json/wc/v3/products",
+            "query": { "include[]": ["1", "2"] }
+        }))
+        .unwrap();
+        assert_eq!(request.url.query(), Some("include%5B%5D=1&include%5B%5D=2"));
+        // 添字だけの名前は`[]`を足す（同じ添字への代入では、最後だけが残る）
         let request = parse(json!({
             "site": "shop",
             "method": "GET",
@@ -784,7 +795,10 @@ mod tests {
             "query": { "meta[key]": ["a", "b"] }
         }))
         .unwrap();
-        assert_eq!(request.url.query(), Some("meta%5Bkey%5D=a&meta%5Bkey%5D=b"));
+        assert_eq!(
+            request.url.query(),
+            Some("meta%5Bkey%5D%5B%5D=a&meta%5Bkey%5D%5B%5D=b")
+        );
         assert!(request.body.is_none());
         let request = parse(json!({
             "site": "blog",
