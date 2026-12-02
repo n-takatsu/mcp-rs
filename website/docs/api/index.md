@@ -247,7 +247,7 @@ Lists available tools.
 
 `annotations` are hints for the client, such as whether to ask before running the tool (versions `2025-06-18` and later). The WordPress tools have them:
 
-- `get_*` and `wordpress_health_check`: `readOnlyHint: true`
+- `get_*`, `compare_revisions` and `wordpress_health_check`: `readOnlyHint: true`
 - `create_*` and `upload_media`: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` (they add new items, and each call adds another one)
 - `update_*`, `set_*`, `delete_*`, and `restore_revision`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` (they change or delete existing items)
 - All WordPress tools: `openWorldHint: false` (they work only with the configured WordPress site)

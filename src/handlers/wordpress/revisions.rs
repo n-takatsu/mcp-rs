@@ -44,7 +44,249 @@ pub(super) fn revision_post_type_arg(
     }
 }
 
+/// `compare_revisions`が返す差分の上限（#811）。長い記事を丸ごと書き換えた
+/// 差分で、AIのクライアントが読む量を増やしすぎない
+pub(super) const DIFF_MAX_LINES: usize = 400;
+pub(super) const DIFF_MAX_BYTES: usize = 32 * 1024;
+
+/// 比べる版の1つ。タイトル・本文・抜粋は、編集用の原文（無ければ表示用の
+/// HTML）。投稿タイプが対応していない項目は`None`（#811）
+pub(super) struct ComparedVersion {
+    pub(super) label: String,
+    pub(super) title: Option<String>,
+    pub(super) content: Option<String>,
+    pub(super) excerpt: Option<String>,
+    /// 原文が無く、表示用のHTMLで比べた項目
+    pub(super) rendered_fields: Vec<&'static str>,
+}
+
+impl ComparedVersion {
+    pub(super) fn new(
+        label: String,
+        title: Option<&WordPressContent>,
+        content: Option<&WordPressContent>,
+        excerpt: Option<&WordPressContent>,
+    ) -> Self {
+        let mut rendered_fields = Vec::new();
+        let mut source = |field: &'static str, value: Option<&WordPressContent>| {
+            value.map(|value| match &value.raw {
+                Some(raw) => raw.clone(),
+                None => {
+                    rendered_fields.push(field);
+                    value.rendered.clone()
+                }
+            })
+        };
+        let title = source("title", title);
+        let content = source("content", content);
+        let excerpt = source("excerpt", excerpt);
+        Self {
+            label,
+            title,
+            content,
+            excerpt,
+            rendered_fields,
+        }
+    }
+
+    fn field(&self, field: &str) -> Option<&str> {
+        match field {
+            "title" => self.title.as_deref(),
+            "content" => self.content.as_deref(),
+            _ => self.excerpt.as_deref(),
+        }
+    }
+}
+
+/// 1つの項目のunified diff。行ごとに比べ、前後3行を添える。同じなら`None`。
+/// 改行はLFにそろえ、最後の行にも改行を付けて比べる（最後の改行の有無だけの
+/// 差を出さない）
+pub(super) fn field_diff(
+    field: &str,
+    old: &ComparedVersion,
+    new: &ComparedVersion,
+) -> Option<String> {
+    let normalize = |text: Option<&str>| {
+        let mut text = text.unwrap_or_default().replace("\r\n", "\n");
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text
+    };
+    let old_text = normalize(old.field(field));
+    let new_text = normalize(new.field(field));
+    if old_text == new_text {
+        return None;
+    }
+    let diff = similar::TextDiff::from_lines(&old_text, &new_text);
+    Some(
+        diff.unified_diff()
+            .context_radius(3)
+            .missing_newline_hint(false)
+            .header(
+                &format!("{} ({})", field, old.label),
+                &format!("{} ({})", field, new.label),
+            )
+            .to_string(),
+    )
+}
+
+/// 差分を、行数・バイト数の上限で切る。切ったら（見せた行数, 全体の行数）を
+/// 返す。1行が上限を超えるときは、その行を文字の境目で切って見せる
+pub(super) fn truncate_diff(
+    diff: &str,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (String, Option<(usize, usize)>) {
+    let total = diff.lines().count();
+    let mut shown = String::new();
+    let mut count = 0;
+    for line in diff.lines() {
+        if count == max_lines {
+            break;
+        }
+        let room = max_bytes.saturating_sub(shown.len());
+        if line.len() + 1 > room {
+            if room > 1 {
+                let mut end = room - 1;
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                shown.push_str(&line[..end]);
+                shown.push('\n');
+                count += 1;
+            }
+            return (shown, Some((count, total)));
+        }
+        shown.push_str(line);
+        shown.push('\n');
+        count += 1;
+    }
+    if count < total {
+        (shown, Some((count, total)))
+    } else {
+        (shown, None)
+    }
+}
+
+/// `compare_revisions`の結果の文（#811）
+pub(super) fn compare_versions_text(
+    post_type: &str,
+    post_id: u64,
+    old: &ComparedVersion,
+    new: &ComparedVersion,
+) -> String {
+    let mut changed = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut diff = String::new();
+    for field in ["title", "content", "excerpt"] {
+        // 両方に無い項目（投稿タイプが対応していない）は、比べたことにしない
+        if old.field(field).is_none() && new.field(field).is_none() {
+            continue;
+        }
+        match field_diff(field, old, new) {
+            Some(field_diff) => {
+                changed.push(field);
+                diff.push_str(&field_diff);
+            }
+            None => unchanged.push(field),
+        }
+    }
+    let mut text = format!(
+        "Comparing {} {}: {} -> {}\n",
+        post_type, post_id, old.label, new.label
+    );
+    if changed.is_empty() {
+        text.push_str(&format!(
+            "No differences in the {}.",
+            if unchanged.is_empty() {
+                "title, content and excerpt (neither version has them)".to_string()
+            } else {
+                unchanged.join(", ")
+            }
+        ));
+    } else {
+        text.push_str(&format!("Changed: {}.", changed.join(", ")));
+        if !unchanged.is_empty() {
+            text.push_str(&format!(" Unchanged: {}.", unchanged.join(", ")));
+        }
+    }
+    for version in [old, new] {
+        if !version.rendered_fields.is_empty() {
+            text.push_str(&format!(
+                "\nNote: the {} of {} was compared as rendered HTML, because WordPress did not return its source (this needs credentials with edit permission).",
+                version.rendered_fields.join(", "),
+                version.label
+            ));
+        }
+    }
+    if !diff.is_empty() {
+        let (shown, truncated) = truncate_diff(&diff, DIFF_MAX_LINES, DIFF_MAX_BYTES);
+        text.push_str("\n\n");
+        text.push_str(&shown);
+        if let Some((shown_lines, total_lines)) = truncated {
+            text.push_str(&format!(
+                "\n[Diff truncated: showed {shown_lines} of {total_lines} lines (limit {DIFF_MAX_LINES} lines or {DIFF_MAX_BYTES} bytes). Read the full versions with get_revision and get_post.]"
+            ));
+        }
+    }
+    text.trim_end().to_string()
+}
+
 impl WordPressHandler {
+    /// 2つの版を読む（#811）。`to_revision_id`が無ければ、今の記事と比べる
+    pub(super) async fn compare_revisions(
+        &self,
+        post_id: u64,
+        from_revision_id: u64,
+        to_revision_id: Option<u64>,
+        post_type: &str,
+    ) -> Result<(ComparedVersion, ComparedVersion), McpError> {
+        let revision_version = |revision: &WordPressRevision| {
+            ComparedVersion::new(
+                format!(
+                    "revision {}, {}",
+                    revision.id,
+                    revision.date.as_deref().unwrap_or("unknown date")
+                ),
+                revision.title.as_ref(),
+                revision.content.as_ref(),
+                revision.excerpt.as_ref(),
+            )
+        };
+        let from = self
+            .get_revision(post_id, from_revision_id, post_type)
+            .await?;
+        let old = revision_version(&from);
+        let new = match to_revision_id {
+            Some(to_revision_id) => {
+                let to = self
+                    .get_revision(post_id, to_revision_id, post_type)
+                    .await?;
+                revision_version(&to)
+            }
+            None => {
+                let post = self.get_post(post_id, post_type, true).await?;
+                // 投稿タイプが`title`に対応していないと、`title`は空として
+                // 読まれる。リビジョンにも無ければ、比べない
+                let title = (from.title.is_some()
+                    || !post.title.rendered.is_empty()
+                    || post.title.raw.is_some())
+                .then_some(&post.title);
+                ComparedVersion::new(
+                    format!(
+                        "current, modified {}",
+                        post.modified.as_deref().unwrap_or("unknown")
+                    ),
+                    title,
+                    post.content.as_ref(),
+                    post.excerpt.as_ref(),
+                )
+            }
+        };
+        Ok((old, new))
+    }
+
     /// 投稿・固定ページのリビジョンの一覧（#641）。新しい順
     pub(super) async fn get_revisions(
         &self,
@@ -496,6 +738,230 @@ mod tests {
                 Some("5".to_string())
             );
         }
+    }
+
+    /// 今の記事と比べる: 変わった項目だけを、原文の行ごとのunified diffで返す（#811）
+    #[tokio::test]
+    async fn test_compare_revisions_with_current_post() {
+        let current = serde_json::json!({
+            "id": 7,
+            "status": "publish",
+            "type": "post",
+            "modified": "2026-11-20T10:00:00",
+            "title": {"raw": "新しい題", "rendered": "新しい題"},
+            "content": {
+                "raw": "<!-- wp:paragraph -->\n<p>前の本文</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:paragraph -->\n<p>足した段落</p>\n<!-- /wp:paragraph -->",
+                "rendered": "<p>前の本文</p><p>足した段落</p>"
+            },
+            "excerpt": {"raw": "前の抜粋", "rendered": "<p>前の抜粋</p>"}
+        });
+        let mut revision = revision_json(11, 7);
+        revision["content"]["raw"] =
+            serde_json::json!("<!-- wp:paragraph -->\n<p>前の本文</p>\n<!-- /wp:paragraph -->");
+        let base = spawn_routing_server(vec![
+            (
+                "/wp-json/wp/v2/posts/7/revisions/11?context=edit",
+                "200 OK",
+                revision.to_string(),
+            ),
+            ("/wp-json/wp/v2/posts/7", "200 OK", current.to_string()),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "compare_revisions",
+            serde_json::json!({"post_id": 7, "from_revision_id": 11}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(
+            text.starts_with(
+                "Comparing post 7: revision 11, 2026-11-18T09:00:00 -> current, modified 2026-11-20T10:00:00\nChanged: title, content. Unchanged: excerpt.\n\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("--- title (revision 11, 2026-11-18T09:00:00)\n+++ title (current, modified 2026-11-20T10:00:00)\n@@ -1 +1 @@\n-前の題\n+新しい題\n"), "{text}");
+        assert!(text.contains(" <!-- /wp:paragraph -->\n+\n+<!-- wp:paragraph -->\n+<p>足した段落</p>\n+<!-- /wp:paragraph -->"), "{text}");
+        assert!(!text.contains("--- excerpt"), "{text}");
+        // 表示用のHTMLではなく、原文で比べた
+        assert!(!text.contains("rendered HTML"), "{text}");
+    }
+
+    /// 2つのリビジョンを比べる。同じなら、差が無いことだけを返す。原文が
+    /// 無ければ、表示用のHTMLで比べたことを書く（#811）
+    #[tokio::test]
+    async fn test_compare_two_revisions() {
+        let mut newer = revision_json(12, 7);
+        newer["date"] = serde_json::json!("2026-11-19T09:00:00");
+        let base = spawn_routing_server(vec![
+            (
+                "/wp-json/wp/v2/posts/7/revisions/11?context=edit",
+                "200 OK",
+                revision_json(11, 7).to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/posts/7/revisions/12?context=edit",
+                "200 OK",
+                newer.to_string(),
+            ),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "compare_revisions",
+            serde_json::json!({"post_id": 7, "from_revision_id": 11, "to_revision_id": 12}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tool_text(&result),
+            "Comparing post 7: revision 11, 2026-11-18T09:00:00 -> revision 12, 2026-11-19T09:00:00\nNo differences in the title, content, excerpt."
+        );
+
+        let mut no_source = revision_json(12, 7);
+        no_source["content"] = serde_json::json!({"rendered": "<p>新しい本文</p>"});
+        let base = spawn_routing_server(vec![
+            (
+                "/wp-json/wp/v2/posts/7/revisions/11?context=edit",
+                "200 OK",
+                revision_json(11, 7).to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/posts/7/revisions/12?context=edit",
+                "200 OK",
+                no_source.to_string(),
+            ),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "compare_revisions",
+            serde_json::json!({"post_id": 7, "from_revision_id": 11, "to_revision_id": 12}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(text.contains("Changed: content. Unchanged: title, excerpt.\nNote: the content of revision 12, 2026-11-18T09:00:00 was compared as rendered HTML"), "{text}");
+        assert!(text.ends_with("\n+<p>新しい本文</p>"), "{text}");
+    }
+
+    /// 別の投稿のリビジョンとは比べない
+    #[tokio::test]
+    async fn test_compare_revisions_refuses_another_posts_revision() {
+        let base = spawn_routing_server(vec![(
+            "/wp-json/wp/v2/posts/7/revisions/11?context=edit",
+            "200 OK",
+            revision_json(11, 8).to_string(),
+        )])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "compare_revisions",
+            serde_json::json!({"post_id": 7, "from_revision_id": 11}),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg == "revision 11 belongs to post 8, not 7"),
+            "{:?}",
+            result
+        );
+    }
+
+    /// 差分は、行数・バイト数の上限で切り、切ったことを返す。1行が上限を
+    /// 超えるときは、文字の境目で切る（#811）
+    #[test]
+    fn test_truncate_diff() {
+        let diff = "a\nb\nc\n";
+        assert_eq!(truncate_diff(diff, 10, 100), (diff.to_string(), None));
+        assert_eq!(
+            truncate_diff(diff, 2, 100),
+            ("a\nb\n".to_string(), Some((2, 3)))
+        );
+        assert_eq!(
+            truncate_diff(diff, 10, 4),
+            ("a\nb\n".to_string(), Some((2, 3)))
+        );
+        // 「あ」は3バイト。6バイトに収まるのは「+あ」と改行
+        assert_eq!(
+            truncate_diff("+あああ\n", 10, 6),
+            ("+あ\n".to_string(), Some((1, 1)))
+        );
+
+        // 長い記事の差分は、上限の行数で切る
+        let old = ComparedVersion::new(
+            "revision 1, d".to_string(),
+            None,
+            Some(&WordPressContent {
+                rendered: String::new(),
+                raw: Some(String::new()),
+                protected: false,
+            }),
+            None,
+        );
+        let long: String = (0..DIFF_MAX_LINES * 2)
+            .map(|i| format!("<p>{i}</p>\n"))
+            .collect();
+        let new = ComparedVersion::new(
+            "current".to_string(),
+            None,
+            Some(&WordPressContent {
+                rendered: String::new(),
+                raw: Some(long),
+                protected: false,
+            }),
+            None,
+        );
+        let text = compare_versions_text("post", 7, &old, &new);
+        assert!(
+            text.ends_with(&format!(
+                "[Diff truncated: showed {DIFF_MAX_LINES} of {} lines (limit {DIFF_MAX_LINES} lines or {DIFF_MAX_BYTES} bytes). Read the full versions with get_revision and get_post.]",
+                DIFF_MAX_LINES * 2 + 3
+            )),
+            "{}",
+            &text[text.len().saturating_sub(300)..]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compare_revisions_checks_arguments() {
+        let handler = handler_for_local_server("http://127.0.0.1:9".to_string());
+        for (args, message) in [
+            (
+                serde_json::json!({"from_revision_id": 11}),
+                "Missing post_id",
+            ),
+            (
+                serde_json::json!({"post_id": 7}),
+                "Missing from_revision_id",
+            ),
+            (
+                serde_json::json!({"post_id": 7, "from_revision_id": 11, "to_revision_id": 0}),
+                "to_revision_id must be a positive integer",
+            ),
+        ] {
+            let result = call_tool_with(&handler, "compare_revisions", args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
+                "{args}: {:?}",
+                result
+            );
+        }
+        assert_eq!(
+            wordpress_tool_annotations("compare_revisions").read_only_hint,
+            Some(true)
+        );
+        let args: HashMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({"post_id": 7, "from_revision_id": 11}))
+                .unwrap();
+        assert_eq!(
+            extract_target_id("compare_revisions", &Some(args)),
+            Some("7".to_string())
+        );
     }
 
     // ---- #642: カスタム投稿タイプと独自のタクソノミー ----

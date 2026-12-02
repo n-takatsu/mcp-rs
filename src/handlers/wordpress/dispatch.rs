@@ -1212,6 +1212,28 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "compare_revisions" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let from_revision_id =
+                    positive_id_arg(&args, "from_revision_id")?.ok_or_else(|| {
+                        McpError::InvalidParams("Missing from_revision_id".to_string())
+                    })?;
+                let to_revision_id = positive_id_arg(&args, "to_revision_id")?;
+                let post_type = revision_post_type_arg(&args)?;
+
+                let (old, new) = self
+                    .compare_revisions(post_id, from_revision_id, to_revision_id, post_type)
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": compare_versions_text(post_type, post_id, &old, &new)
+                    }],
+                    "isError": false
+                }))
+            }
             "restore_revision" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = positive_id_arg(&args, "post_id")?

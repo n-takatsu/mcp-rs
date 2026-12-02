@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   トークンらしい値（`sk-`・`ghp_`・`github_pat_`・`glpat-`・`xoxb-`・`AKIA`等で
   始まる値）を警告し、`mcp-rs plugin keyring set`へ移す案内を出すようにした
   （#866）。値は出さない。起動しないプラグイン（`enabled = false`）も確かめる
+- WordPressの記事・固定ページの2つの版の差分を返すツール`compare_revisions`を
+  足した（#811）。リビジョンと今の記事、または2つのリビジョンの、タイトル・
+  本文・抜粋を、編集用の原文（ブロックのコメントを含むHTML）のまま行ごとに
+  比べ、unified diffで返す。変わらなかった項目は、名前だけを返す。差分が
+  400行か32KBを超えたら切り、切ったことを返す。これまでは、AIのクライアントが
+  `get_revision`と`get_post`で2つの版の全文を読み比べていた。
+  `restore_revision`の説明に、戻す前に`compare_revisions`で確かめるよう書いた。
+  WordPressのツールは38個になった
 
 ### Changed
 
