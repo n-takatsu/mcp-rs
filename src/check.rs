@@ -161,7 +161,8 @@ when it starts:
   - [database]: the settings (engine, ssl_mode, ssl_root_cert, ${{VAR}}),
     and that mcp-rs can connect and sign in. Weak TLS settings are warned
   - [[plugins]]: the command can be found, and each plugin starts and
-    answers MCP initialize and tools/list. It is stopped afterwards
+    answers MCP initialize and tools/list. It is stopped afterwards.
+    ${{VAR}} in env (deprecated) and API keys written in env are warned
   - where the log and the audit log are written
 Passwords, tokens and WordPress user names are not shown. For [database],
 the user name is shown with the server (such as reader@127.0.0.1:5432/app).
@@ -702,6 +703,11 @@ async fn check_plugins(
     let mut seen = std::collections::HashSet::new();
     for plugin in plugins {
         let item = format!("plugin '{}'", plugin.name);
+        // `env`の`${VAR}`と、直接書いたAPIキーらしい値（#866）。起動しない
+        // プラグインでも、値は設定ファイルにあるので知らせる
+        for warning in crate::plugin_proxy::env_warnings(plugin) {
+            report.push(Status::Warn, &item, warning);
+        }
         if !plugin.enabled.unwrap_or(true) {
             report.push(Status::Skip, &item, "enabled = false");
             continue;
@@ -1281,6 +1287,41 @@ mod tests {
         assert_eq!(report.find("plugin 'bad name'").unwrap().0, Status::Error);
     }
 
+    /// `env`の`${VAR}`と、直接書いたAPIキーらしい値を警告する。起動しない
+    /// プラグインでも警告し、値は出さない（#866）
+    #[tokio::test]
+    async fn test_plugin_env_warnings() {
+        let config = config_with(
+            "[[plugins]]\nname = \"old\"\ncommand = \"mcp-rs-surely-missing-command\"\nenabled = false\n\
+             env = { API_KEY = \"${MCP_RS_TEST_PLUGIN_API_KEY}\", TOKEN = \"ghp_0123456789abcdefghij\", REGION = \"eu\" }\n",
+        );
+        let mut report = Report::default();
+        check_plugins(
+            &config.plugins,
+            &crate::plugin_proxy::PluginWordPressSites::default(),
+            true,
+            &mut report,
+        )
+        .await;
+        let statuses: Vec<Status> = report.items.iter().map(|(status, _, _)| *status).collect();
+        assert_eq!(statuses, [Status::Warn, Status::Warn, Status::Skip]);
+        let rendered = report.render();
+        assert!(
+            rendered.contains("env: API_KEY reads an environment variable"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("MCP_RS_TEST_PLUGIN_API_KEY"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("mcp-rs plugin keyring set old"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("ghp_0123456789"), "{rendered}");
+        assert!(!rendered.contains("REGION"), "{rendered}");
+    }
+
     /// 起動して、ツールの一覧を受け取り、止める
     #[tokio::test]
     async fn test_plugin_starts_and_stops() {
@@ -1296,8 +1337,18 @@ mod tests {
             &mut report,
         )
         .await;
-        let (status, detail) = report.find("plugin 'echo'").unwrap();
-        assert_eq!(status, Status::Ok, "{detail}");
+        // テスト用のプラグインは`env`に`${PATH}`を書いているので、先に警告が出る（#866）
+        assert!(report.items.iter().any(|(status, item, detail)| {
+            *status == Status::Warn
+                && item == "plugin 'echo'"
+                && detail.starts_with("env: PLUGIN_TOKEN reads an environment variable")
+        }));
+        let (status, _, detail) = report
+            .items
+            .iter()
+            .rfind(|(_, item, _)| item == "plugin 'echo'")
+            .unwrap();
+        assert_eq!(*status, Status::Ok, "{detail}");
         assert!(detail.starts_with("started and answered with"), "{detail}");
         assert!(detail.ends_with("stopped"), "{detail}");
     }

@@ -59,7 +59,7 @@ pub use self::cleanup::{wait_for_cleanups, CleanupReport};
 use self::connection::*;
 use self::container::*;
 use self::env::*;
-pub use self::env::{check_keyring, check_wordpress_sites, same_env_name};
+pub use self::env::{check_keyring, check_wordpress_sites, env_warnings, same_env_name};
 use crate::mcp::{
     InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolAnnotations,
     ToolCallParams, LATEST_PROTOCOL_VERSION,

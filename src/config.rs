@@ -693,7 +693,8 @@ pub struct PluginConfig {
     #[serde(default)]
     pub args: Vec<String>,
     /// プラグインに渡す環境変数。本体の環境変数は引き継がず、ここに
-    /// 書いたものだけを渡す。値の`${VAR}`は本体の環境変数で展開する
+    /// 書いたものだけを渡す。値の`${VAR}`は本体の環境変数で展開する（非推奨。
+    /// APIキーは`keyring`へ。`mcp-rs check`が警告する。#866）
     #[serde(default)]
     pub env: HashMap<String, String>,
     /// OSの資格情報ストアの項目の名前（#616）。書くと、その項目の環境変数
