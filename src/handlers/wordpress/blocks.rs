@@ -119,6 +119,7 @@ fn parse_delimiter_body(body: &str) -> Option<(String, serde_json::Value, bool, 
 pub(super) fn delimiters(content: &str) -> Vec<Delimiter> {
     let mut found = Vec::new();
     let mut from = 0;
+    let mut attr_ends: Option<Vec<usize>> = None;
     while let Some(offset) = content[from..].find("<!--") {
         let start = from + offset;
         let body_start = start + 4;
@@ -127,28 +128,18 @@ pub(super) fn delimiters(content: &str) -> Vec<Delimiter> {
         };
         let mut body_end = body_start + close;
         let mut parsed = parse_delimiter_body(&content[body_start..body_end]);
-        // 属性のJSONの文字列の中の`-->`で切れたかもしれない。WordPressと
-        // 同じく、後ろの`-->`まで延ばして読めるか試す（PR #874のレビュー）。
-        // 次の`<!--`より後ろへは延ばさない
+        // 属性のJSONの文字列の中の`-->`で切れたかもしれない。WordPressの
+        // 正規表現では、属性は最初の「`}`・空白・（`/`）・`-->`」で終わる
+        // ので、その`-->`まで延ばして読めるか試す（PR #874のレビュー）。
+        // その位置は、本文を1回だけ見て集めておき、二分探索で探す
         if parsed.is_none() && looks_like_opener_with_attrs(&content[body_start..body_end]) {
-            let limit = content[body_start..]
-                .find("<!--")
-                .map_or(content.len(), |i| body_start + i);
-            let mut search = body_end + 3;
-            // 試す数にも上限を置く（読むのに時間のかかる本文を避ける）
-            let mut tries = 0;
-            while let Some(next) = content[search..limit.max(search)].find("-->") {
-                tries += 1;
-                if tries > 16 {
-                    break;
-                }
-                let candidate = search + next;
+            let ends = attr_ends.get_or_insert_with(|| attrs_end_positions(content));
+            let next = ends.partition_point(|&p| p <= body_end);
+            if let Some(&candidate) = ends.get(next) {
                 if let Some(found) = parse_delimiter_body(&content[body_start..candidate]) {
                     body_end = candidate;
                     parsed = Some(found);
-                    break;
                 }
-                search = candidate + 3;
             }
         }
         let end = body_end + 3;
@@ -165,6 +156,30 @@ pub(super) fn delimiters(content: &str) -> Vec<Delimiter> {
         from = end;
     }
     found
+}
+
+/// 属性の終わりになりうる`-->`の位置（`}`・1つ以上の空白・`/`（無くて
+/// よい）の直後）を、出てくる順に集める
+fn attrs_end_positions(content: &str) -> Vec<usize> {
+    let bytes = content.as_bytes();
+    let mut positions = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = content[from..].find("-->") {
+        let at = from + offset;
+        let mut i = at;
+        if i > 0 && bytes[i - 1] == b'/' {
+            i -= 1;
+        }
+        let spaces_end = i;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i < spaces_end && i > 0 && bytes[i - 1] == b'}' {
+            positions.push(at);
+        }
+        from = at + 3;
+    }
+    positions
 }
 
 /// 属性の付いた開始の区切り（`wp:name {`）で始まるか
@@ -737,6 +752,20 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].attrs, serde_json::json!({"a": "1-->2"}));
         assert_eq!(blocks[0].end, content.len());
+        // `-->`がいくつあっても読む（PR #874のレビュー）
+        let many = format!(
+            "<!-- wp:x {{\"a\":\"{}\"}} -->
+<p>x</p>
+<!-- /wp:x -->",
+            "-->".repeat(40)
+        );
+        let blocks = parse_blocks(&many).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].attrs["a"], "-->".repeat(40));
+        // `/-->`で閉じるブロックも
+        let void = "<!-- wp:x {\"a\":\"-->\"} /-->";
+        let blocks = parse_blocks(void).unwrap();
+        assert_eq!((blocks.len(), blocks[0].end), (1, void.len()));
         // 深すぎる入れ子は読まない
         let deep = format!(
             "{}{}",
