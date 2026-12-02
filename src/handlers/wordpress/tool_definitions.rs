@@ -168,37 +168,8 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "create_post".to_string(),
-            title: Some("Create a post".to_string()),
-            description: "Create a WordPress post with a title and content only. It is a draft unless status says otherwise, so nothing is published by accident. Use create_post_with_categories_tags to also set categories, tags or a featured image, and create_advanced_post for pages, custom post types, scheduling, custom taxonomies or SEO fields. Returns the new post's ID, status and slug.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "The post title"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Body of the post as HTML or Gutenberg block markup (the format get_post returns)"
-                    },
-                    "status": {
-                        "type": "string",
-                        "description": "Post status: 'draft' (the default, to avoid accidental publication), 'publish', 'pending', 'private', or a custom status registered on the site (for example by a plugin). 'future' is not available because this tool has no date parameter.",
-                        "default": "draft"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "URL slug (optional). If omitted, WordPress generates one from the title (a Japanese title gives a Japanese slug). Use it to set an ASCII slug, e.g. 'my-first-post'. WordPress may change it (for example, appending '-2' if the slug is already used); the result shows the actual slug"
-                    }
-                },
-                "required": ["title", "content"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "create_advanced_post".to_string(),
-            title: Some("Create a post or page with all options".to_string()),
-            description: "Create a WordPress post, page, or custom post type item with every option: categories, tags, terms of custom taxonomies, featured image, SEO meta fields, slug, excerpt, and a publish date for scheduling (status 'future'). It is a draft unless status says otherwise. Use it to schedule a post or to create a page; create_post is enough for a plain draft post. Returns the new item's ID, status and slug.".to_string(),
+            title: Some("Create a post or page".to_string()),
+            description: "Create a WordPress post, page or custom post type item. Only title and content are required. Optionally set categories, tags, terms of custom taxonomies, a featured image (a media ID from upload_media or get_media), SEO meta fields, slug, excerpt, and a publish date for scheduling (status 'future'). It is a draft unless status says otherwise, so nothing is published by accident. To add images or videos by URL as embeds, use create_post_with_embeds. Returns the new item's ID, status and slug.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -233,16 +204,16 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "categories": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Category IDs (optional). A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
+                        "description": "Category IDs from get_categories (optional). Without it, WordPress puts a post in the default category. A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
                     },
                     "tags": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Tag IDs (optional). A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
+                        "description": "Tag IDs from get_tags (optional). A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
                     },
                     "featured_media_id": {
                         "type": "number",
-                        "description": "Featured image media ID"
+                        "description": "Featured image media ID from upload_media or get_media (optional). If WordPress does not set it (for example, the media ID does not exist), the item is still created and the result says so"
                     },
                     "meta": {
                         "type": "object",
@@ -293,7 +264,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_taxonomies".to_string(),
             title: Some("List taxonomies".to_string()),
-            description: "List the site's taxonomies (categories, tags, and custom ones such as product categories) with the post types they belong to and the rest_base to use as the key in the terms argument of create_advanced_post and update_post. Use get_terms next to get the term IDs of one taxonomy.".to_string(),
+            description: "List the site's taxonomies (categories, tags, and custom ones such as product categories) with the post types they belong to and the rest_base to use as the key in the terms argument of create_post and update_post. Use get_terms next to get the term IDs of one taxonomy.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -309,7 +280,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_terms".to_string(),
             title: Some("List the terms of a taxonomy".to_string()),
-            description: "List the terms of one taxonomy (for example the product categories of a shop): ID, name, slug, parent and number of posts. Use the IDs in the terms argument of create_advanced_post and update_post. For the built-in categories and tags, get_categories and get_tags return the same with descriptions.".to_string(),
+            description: "List the terms of one taxonomy (for example the product categories of a shop): ID, name, slug, parent and number of posts. Use the IDs in the terms argument of create_post and update_post. For the built-in categories and tags, get_categories and get_tags return the same with descriptions.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -595,42 +566,9 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "create_post_with_featured_image".to_string(),
-            title: Some("Create a post with a featured image".to_string()),
-            description: "Create a WordPress post with a title, content and a featured image (the media ID from upload_media or get_media). It is a draft unless status says otherwise. To add a featured image to an existing post, use set_featured_image instead. Returns the new post's ID, status and slug.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "The post title"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Body of the post as HTML or Gutenberg block markup (the format get_post returns)"
-                    },
-                    "featured_media_id": {
-                        "type": "number",
-                        "description": "Media ID for featured image"
-                    },
-                    "status": {
-                        "type": "string",
-                        "description": "Post status: 'draft' (the default, so nothing is published unintentionally), 'publish', 'pending', 'private', or a custom status registered on the site (for example by a plugin). 'future' is not available because this tool has no date parameter.",
-                        "default": "draft"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "URL slug (optional). If omitted, WordPress generates one from the title (a Japanese title gives a Japanese slug). Use it to set an ASCII slug, e.g. 'my-first-post'. WordPress may change it (for example, appending '-2' if the slug is already used); the result shows the actual slug"
-                    }
-                },
-                "required": ["title", "content", "featured_media_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "set_featured_image".to_string(),
             title: Some("Set a post's featured image".to_string()),
-            description: "Set or replace the featured image (thumbnail) of an existing post, using a media ID from upload_media or get_media. Only the featured image is changed. Returns the post ID.".to_string(),
+            description: "Set or replace the featured image (thumbnail) of an existing post, using a media ID from upload_media or get_media, for example right after uploading it. Only the featured image is changed; to change it together with other fields, use update_post with featured_media_id. Returns the post ID.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -818,81 +756,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     }
                 },
                 "required": ["tag_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "create_post_with_categories_tags".to_string(),
-            title: Some("Create a post with categories and tags".to_string()),
-            description: "Create a WordPress post with categories, tags and optionally a featured image, by their IDs (from get_categories, get_tags and upload_media). It is a draft unless status says otherwise. Use create_advanced_post to schedule it or for pages and custom post types. Returns the new post's ID, status, slug, categories and tags.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "The post title"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Body of the post as HTML or Gutenberg block markup (the format get_post returns)"
-                    },
-                    "status": {
-                        "type": "string",
-                        "description": "Post status: 'draft' (the default, to avoid accidental publication), 'publish', 'pending', 'private', or a custom status registered on the site (for example by a plugin). 'future' is not available because this tool has no date parameter.",
-                        "default": "draft"
-                    },
-                    "categories": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": "Category IDs from get_categories (optional). Without it, WordPress uses the default category"
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": "Tag IDs from get_tags (optional)"
-                    },
-                    "featured_media_id": {
-                        "type": "number",
-                        "description": "Featured image media ID (optional)"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "URL slug (optional). If omitted, WordPress generates one from the title (a Japanese title gives a Japanese slug). Use it to set an ASCII slug, e.g. 'my-first-post'. WordPress may change it (for example, appending '-2' if the slug is already used); the result shows the actual slug"
-                    }
-                },
-                "required": ["title", "content"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "update_post_categories_tags".to_string(),
-            title: Some("Change a post's categories and tags".to_string()),
-            description: "Replace the categories and/or tags of an existing post. Each list given replaces the post's current list, so include the IDs to keep; a list not given is not changed. Nothing else of the post is changed. Use update_post to change other fields at the same time. Returns the post ID with its new categories and tags.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
-                        "type": "number",
-                        "description": "Post or page ID to update"
-                    },
-                    "post_type": {
-                        "type": "string",
-                        "enum": ["post", "page"],
-                        "description": "Content type being updated. Defaults to 'post'.",
-                        "default": "post"
-                    },
-                    "categories": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": "Category IDs from get_categories (optional). Replaces all of the post's current categories, so include the ones to keep; [] removes them all. A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": "Tag IDs from get_tags (optional). Replaces all of the post's current tags, so include the ones to keep; [] removes them all. A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
-                    }
-                },
-                "required": ["post_id"]
             }),
             ..Default::default()
         },

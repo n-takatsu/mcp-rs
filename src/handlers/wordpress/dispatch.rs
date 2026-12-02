@@ -9,6 +9,40 @@ impl WordPressHandler {
     /// 構造的に保証する）。
     pub(super) async fn dispatch_tool(
         &self,
+        mut params: ToolCallParams,
+    ) -> Result<serde_json::Value, McpError> {
+        // 一覧に出さなくなった、前の版のツールの名前（#795）。今のツールとして
+        // 動かし、結果に、次の版でなくなることと、代わりのツールを書き添える
+        let Some(current) = current_tool_name(&params.name) else {
+            return self.dispatch_listed_tool(params).await;
+        };
+        let old = std::mem::replace(&mut params.name, current.to_string());
+        // 以前の`create_post_with_featured_image`は、画像が必須だった
+        if old == "create_post_with_featured_image"
+            && params
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("featured_media_id"))
+                .and_then(|v| v.as_u64())
+                .is_none()
+        {
+            return Err(McpError::InvalidParams(
+                "Missing featured_media_id".to_string(),
+            ));
+        }
+        let mut result = self.dispatch_listed_tool(params).await?;
+        let note = format!(
+            "\n\nNote: the tool {old} will be removed in the next version of mcp-rs. Use {current} instead, with the same arguments"
+        );
+        if let Some(text) = result["content"][0]["text"].as_str() {
+            result["content"][0]["text"] = serde_json::json!(format!("{text}{note}"));
+        }
+        Ok(result)
+    }
+
+    /// 一覧に出すツールを、名前に応じて実行する
+    async fn dispatch_listed_tool(
+        &self,
         params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
         match params.name.as_str() {
@@ -281,39 +315,6 @@ impl WordPressHandler {
                     .get("content")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
-                let status = post_status_or_draft(&args)?;
-                let slug = optional_slug_arg(&args)?;
-
-                let post = self
-                    .create_advanced_post(PostCreateParams {
-                        title: title.to_string(),
-                        content: content.to_string(),
-                        status,
-                        slug,
-                        ..Default::default()
-                    })
-                    .await?;
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Created post with ID: {} (Status: {}, Slug: {})",
-                            post.id.map(|id| id.to_string()).unwrap_or_else(|| "N/A".to_string()),
-                            post.status,
-                            post_slug_label(&post))
-                    }],
-                    "isError": false
-                }))
-            }
-            "create_advanced_post" => {
-                let args = params.arguments.unwrap_or_default();
-                let title = args
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
-                let content = args
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
 
                 let post_type = args
                     .get("post_type")
@@ -380,6 +381,18 @@ impl WordPressHandler {
                 } else {
                     ""
                 };
+                // 無いメディアのIDでも、WordPressは投稿を保存して201を返す
+                // （#750）。作り直させないよう、成功として投稿のIDを返し、
+                // 画像は付いていないことを伝える（以前の
+                // `create_post_with_featured_image`と同じ。#795）
+                let featured_note = match featured_media_id {
+                    Some(id) if post.featured_media != Some(id) => format!(
+                        ". WordPress did not set media {} as its featured image (featured_media is {}); the media ID may not exist. The item is saved, so do not create it again: check the media ID with get_media, then use set_featured_image with this ID",
+                        id,
+                        display_opt_id(post.featured_media)
+                    ),
+                    _ => String::new(),
+                };
 
                 // 要求した値ではなく、WordPressが実際に設定したステータスを
                 // 示す（権限不足でpendingに落とされる場合等がある）
@@ -387,12 +400,13 @@ impl WordPressHandler {
                     "content": [{
                         "type": "text",
                         "text": format!(
-                            "Created {} with ID: {} (Status: {}, Slug: {}){}",
+                            "Created {} with ID: {} (Status: {}, Slug: {}){}{}",
                             if post_type == "page" { "page" } else { "post" },
                             display_opt_id(post.id),
                             post.status,
                             post_slug_label(&post),
-                            excerpt_note
+                            excerpt_note,
+                            featured_note
                         )
                     }],
                     "isError": false
@@ -618,62 +632,6 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
-            "create_post_with_featured_image" => {
-                let args = params.arguments.unwrap_or_default();
-                let title = args
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
-                let content = args
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
-                let featured_media_id = args
-                    .get("featured_media_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| {
-                        McpError::InvalidParams("Missing featured_media_id".to_string())
-                    })?;
-                let status = post_status_or_draft(&args)?;
-                let slug = optional_slug_arg(&args)?;
-
-                let post = self
-                    .create_post_with_featured_image(
-                        title.to_string(),
-                        content.to_string(),
-                        featured_media_id,
-                        status,
-                        slug,
-                    )
-                    .await?;
-                // 無いメディアのIDでも、WordPressは投稿を保存して201を返す
-                // （#750）。作り直させないよう、成功として投稿のIDを返し、
-                // 画像は付いていないことを伝える
-                let text = if post.featured_media == Some(featured_media_id) {
-                    format!(
-                        "Created post with featured image. Post ID: {}, Status: {}, Slug: {}",
-                        display_opt_id(post.id),
-                        post.status,
-                        post_slug_label(&post)
-                    )
-                } else {
-                    format!(
-                        "Created post, but WordPress did not set media {} as its featured image (featured_media is {}); the media ID may not exist. Post ID: {}, Status: {}, Slug: {}. The post is saved, so do not create it again: check the media ID with get_media, then use set_featured_image with this post ID",
-                        featured_media_id,
-                        display_opt_id(post.featured_media),
-                        display_opt_id(post.id),
-                        post.status,
-                        post_slug_label(&post)
-                    )
-                };
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": text
-                    }],
-                    "isError": false
-                }))
-            }
             "set_featured_image" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = args
@@ -687,8 +645,8 @@ impl WordPressHandler {
 
                 let post = self.set_featured_image(post_id, media_id).await?;
                 // WordPressは、画像を設定できなくても投稿の更新の応答を返す
-                // ことがある（#759）。`create_post_with_featured_image`と
-                // 同じく、応答の`featured_media`で確かめる
+                // ことがある（#759）。`create_post`と同じく、応答の
+                // `featured_media`で確かめる
                 if post.featured_media != Some(media_id) {
                     return Ok(serde_json::json!({
                         "content": [{
@@ -859,84 +817,6 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
-            "create_post_with_categories_tags" => {
-                let args = params.arguments.unwrap_or_default();
-                let title = args
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
-                let content = args
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
-
-                let status = post_status_or_draft(&args)?;
-
-                let categories = term_ids_arg(&args, "categories")?;
-
-                let tags = term_ids_arg(&args, "tags")?;
-
-                let featured_media_id = args.get("featured_media_id").and_then(|v| v.as_u64());
-                let slug = optional_slug_arg(&args)?;
-
-                let post = self
-                    .create_advanced_post(PostCreateParams {
-                        title: title.to_string(),
-                        content: content.to_string(),
-                        status,
-                        categories,
-                        tags,
-                        featured_media_id,
-                        slug,
-                        ..Default::default()
-                    })
-                    .await?;
-
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Created post '{}' with ID: {} (Status: {}, Slug: {}), categories: {}, tags: {}",
-                            title,
-                            post.id.map(|id| id.to_string()).unwrap_or_else(|| "N/A".to_string()),
-                            post.status,
-                            post_slug_label(&post),
-                            post.categories.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()),
-                            post.tags.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()))
-                    }],
-                    "isError": false
-                }))
-            }
-            "update_post_categories_tags" => {
-                let args = params.arguments.unwrap_or_default();
-                let post_id = args
-                    .get("post_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
-                let post_type = args
-                    .get("post_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("post");
-
-                let categories = term_ids_arg(&args, "categories")?;
-
-                let tags = term_ids_arg(&args, "tags")?;
-
-                let post = self
-                    .update_post_categories_tags(post_id, post_type, categories, tags)
-                    .await?;
-
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Updated {} ID {} with categories: {}, tags: {}",
-                            post_type,
-                            post_id,
-                            post.categories.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()),
-                            post.tags.as_deref().map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "-".to_string()))
-                    }],
-                    "isError": false
-                }))
-            }
             "update_post" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = args
@@ -971,7 +851,7 @@ impl WordPressHandler {
 
                 let featured_media_id = args.get("featured_media_id").and_then(|v| v.as_u64());
                 let slug = optional_slug_arg(&args)?;
-                // 抜粋（#774）。`create_advanced_post`と同じく、文字列だけ受ける
+                // 抜粋（#774）。`create_post`と同じく、文字列だけ受ける
                 let excerpt = match args.get("excerpt") {
                     None | Some(serde_json::Value::Null) => None,
                     Some(serde_json::Value::String(excerpt)) => Some(excerpt.clone()),
@@ -1025,7 +905,7 @@ impl WordPressHandler {
                     .await?;
 
                 // 抜粋に対応しない投稿タイプでは、WordPressは抜粋を黙って捨てる
-                // （`create_advanced_post`と同じ）
+                // （`create_post`と同じ）
                 let excerpt_dropped = excerpt_given && post.excerpt.is_none();
                 // アイキャッチ画像は、応答に反映されたときだけ数える（対応しない
                 // 投稿タイプでは、WordPressは黙って無視する。PR #781のレビュー）

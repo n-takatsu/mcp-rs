@@ -791,7 +791,7 @@ mod tests {
                 "categories: no term with ID 99 in 'categories'. WordPress would skip it and still remove the other terms. See get_categories",
             ),
             (
-                "create_advanced_post",
+                "create_post",
                 serde_json::json!({"title": "題", "content": "本文", "tags": [99]}),
                 "tags: no term with ID 99 in 'tags'",
             ),
@@ -1070,7 +1070,7 @@ mod tests {
                 }),
             ),
             (
-                "create_advanced_post",
+                "create_post",
                 serde_json::json!({
                     "title": "マグカップ",
                     "content": "説明",
@@ -1364,7 +1364,7 @@ mod tests {
         let handler = handler_for_local_server(base_url);
         for (tool, args) in [
             (
-                "update_post_categories_tags",
+                "update_post",
                 serde_json::json!({"post_id": 5, "tags": [7, 7.5]}),
             ),
             (
@@ -1372,11 +1372,11 @@ mod tests {
                 serde_json::json!({"post_id": 5, "categories": [3, 0]}),
             ),
             (
-                "create_advanced_post",
+                "create_post",
                 serde_json::json!({"title": "t", "content": "c", "tags": [7, 7.5]}),
             ),
             (
-                "create_post_with_categories_tags",
+                "create_post",
                 serde_json::json!({"title": "t", "content": "c", "categories": ["3"]}),
             ),
             (
@@ -1412,7 +1412,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 10, "{checked}");
+        assert!(checked >= 8, "{checked}");
     }
 
     /// `categories`と`terms.categories`のように、同じ分類を2つの引数で
@@ -1434,7 +1434,7 @@ mod tests {
         let handler = handler_for_local_server("http://127.0.0.1:9".to_string());
         for (tool, args) in [
             (
-                "create_advanced_post",
+                "create_post",
                 serde_json::json!({"title": "t", "content": "c", "tags": [3], "terms": {"tags": [4]}}),
             ),
             (
@@ -1469,7 +1469,7 @@ mod tests {
         let handler = handler_for_local_server(base_url);
         for (tool, args, message) in [
             (
-                "update_post_categories_tags",
+                "update_post",
                 serde_json::json!({"post_id": 5, "post_type": "page", "tags": [3]}),
                 "tags: post type 'page' has no tags taxonomy",
             ),
@@ -1479,7 +1479,7 @@ mod tests {
                 "categories: post type 'page' has no categories taxonomy",
             ),
             (
-                "create_advanced_post",
+                "create_post",
                 serde_json::json!({"title": "t", "content": "c", "post_type": "page", "categories": [3]}),
                 "categories: post type 'page' has no categories taxonomy",
             ),
@@ -1526,7 +1526,7 @@ mod tests {
         let handler = handler_for_local_server(base_url);
         call_tool_with(
             &handler,
-            "create_advanced_post",
+            "create_post",
             serde_json::json!({
                 "title": "マグカップ",
                 "content": "説明",
@@ -1546,7 +1546,7 @@ mod tests {
 
         call_tool_with(
             &handler,
-            "update_post_categories_tags",
+            "update_post",
             serde_json::json!({"post_id": 7, "tags": []}),
         )
         .await

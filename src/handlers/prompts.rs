@@ -89,7 +89,7 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
                 argument("topic", "What the post is about", true),
                 argument("notes", "Points to include, audience, tone or length", false),
             ],
-            &["get_categories", "get_tags", "create_advanced_post"],
+            &["get_categories", "get_tags", "create_post"],
         ),
         spec(
             "review_post_seo",
@@ -133,7 +133,7 @@ pub fn wordpress_prompt(
                 "Write a draft post for my WordPress site.\n\nTopic: {topic}\n{notes}\n\
                  1. Read the existing categories and tags with get_categories and get_tags, and choose from them. If none fits, suggest new ones and ask me before creating any.\n\
                  2. Write a title, the content and a short excerpt.\n\
-                 3. Create the post with create_advanced_post and status \"draft\". Do not publish or schedule it.\n\
+                 3. Create the post with create_post and status \"draft\". Do not publish or schedule it.\n\
                  4. Tell me the draft's ID, title, slug, categories and tags, and suggest a featured image. Do not upload images unless I give them to you.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
             )
