@@ -1,6 +1,7 @@
 name: CI
 
-# 文章だけの変更ではRustのビルド・テストに影響しないため実行しない
+# 文章だけの変更と、CodeRabbitの設定（.coderabbit.yaml）だけの変更では、
+# Rustのビルド・テストに影響しないため実行しない
 # （RustのコードがMarkdown等をinclude_str!で取り込んでいないことは確認済み。
 # 取り込む場合はここから外すこと）。コードと文章の両方を変更した場合は
 # 通常どおり実行される。
@@ -12,6 +13,7 @@ on:
       - 'docs/**'
       - 'project-docs/**'
       - 'website/**'
+      - '.coderabbit.yaml'
   pull_request:
     branches: [ main, develop ]  # developブランチへのPRも含める
     paths-ignore:
@@ -19,6 +21,7 @@ on:
       - 'docs/**'
       - 'project-docs/**'
       - 'website/**'
+      - '.coderabbit.yaml'
 
 # 同じコミットに対する重複実行を取り消し
 concurrency:
