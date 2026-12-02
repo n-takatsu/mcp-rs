@@ -116,9 +116,9 @@ post_types = ["product"]
 
 - `post` and `page` are always allowed. With `sites`, a site without its own `post_types` uses the one in `[handlers.wordpress]`, and a site with `post_types = []` uses only `post` and `page`. The `post_type` argument of the tools lists the types allowed on any of the sites; each site accepts only its own
 - `get_post_types` lists the site's post types and taxonomies, and shows which ones mcp-rs may use
-- A listed type can be passed as `post_type` to `get_posts`, `get_post`, `create_advanced_post`, `update_post`, `delete_post` and the revision tools. The tools show only the allowed types in `post_type`
+- A listed type can be passed as `post_type` to `get_posts`, `get_post`, `create_post`, `update_post`, `delete_post` and the revision tools. The tools show only the allowed types in `post_type`
 - The post type must be in the REST API under `/wp/v2` (the type's `show_in_rest`). Types with their own API, such as WooCommerce products in `wc/v3` on some sites, are refused with the reason
-- `get_taxonomies` lists the taxonomies with their `rest_base`, and `get_terms` lists the terms of one. `create_advanced_post` and `update_post` take `terms`, such as `{"product_cat": [12, 15]}`, to set the terms of the listed taxonomies. A taxonomy that is not registered for the post type is refused with the valid ones (WordPress would ignore it). A term ID that is not in the taxonomy is refused too, before the post is changed: WordPress would skip it and still remove the other terms (v0.30.0 and later). `get_post` shows them for a custom post type. `get_terms` takes the taxonomy's name or `rest_base`; if a name of one taxonomy is the `rest_base` of another, the one with that `rest_base` is read. Creating and changing terms of custom taxonomies is not supported yet
+- `get_taxonomies` lists the taxonomies with their `rest_base`, and `get_terms` lists the terms of one. `create_post` and `update_post` take `terms`, such as `{"product_cat": [12, 15]}`, to set the terms of the listed taxonomies. A taxonomy that is not registered for the post type is refused with the valid ones (WordPress would ignore it). A term ID that is not in the taxonomy is refused too, before the post is changed: WordPress would skip it and still remove the other terms (v0.30.0 and later). `get_post` shows them for a custom post type. `get_terms` takes the taxonomy's name or `rest_base`; if a name of one taxonomy is the `rest_base` of another, the one with that `rest_base` is read. Creating and changing terms of custom taxonomies is not supported yet
 - A post type without the editor (no `content`) can be used too. `get_post` then says that the type has no content field instead of showing empty content
 - The WordPress user's capabilities still apply: the Application Password user must be allowed to edit the post type
 
@@ -184,18 +184,41 @@ The content the AI client writes comes partly from what it reads: a web page, a 
 
 ## Available Tools
 
+### Tools renamed in v0.33.0
+
+v0.33.0 merged the tools that create a post into `create_post`, and the tool that changed only categories and tags into `update_post`, so that the AI client does not have to choose between tools that do the same thing:
+
+| Up to v0.32.0 | From v0.33.0 |
+|---------------|--------------|
+| `create_advanced_post` | `create_post` (same parameters) |
+| `create_post_with_categories_tags` | `create_post` |
+| `create_post_with_featured_image` | `create_post` with `featured_media_id` |
+| `update_post_categories_tags` | `update_post` |
+
+The old names are no longer listed, but v0.33.0 still accepts them with the same arguments, and the result ends with a note to use the new name. Arguments that the old tool did not take are ignored, as before (for example, `update_post_categories_tags` still changes only the categories and tags). They will be removed in the next version, so change prompts, scripts and API key `tools` lists that name them. An API key or access token whose `tools` lists only the new names cannot use the old ones. An API key or access token that lists `create_post` can now also do what `create_advanced_post` did: create pages and allowed custom post types, schedule posts with `date`, and set `meta`. mcp-rs cannot limit a key to creating posts with a title and content only. To keep the AI client from publishing, scheduling or creating pages, give the WordPress user the Contributor role: WordPress then refuses them, since a Contributor has neither `publish_posts` nor `edit_pages`. An Author can publish and schedule posts (see [Setting up Application Passwords](#setting-up-application-passwords)). After the old names are removed, changing only the categories and tags needs `update_post`, which can also change the content and the status.
+
 ## Core Content Management
 
 ### `create_post`
 
-Create a new WordPress post (basic version).
+Create a WordPress post, page or custom post type item. Only `title` and `content` are required; the other parameters are optional.
+
+From v0.33.0, this one tool replaces `create_advanced_post`, `create_post_with_categories_tags` and `create_post_with_featured_image`, with the parameters of `create_advanced_post`. See [Tools renamed in v0.33.0](#tools-renamed-in-v0330).
 
 **Parameters:**
-- `title` (string): Post title
-- `content` (string): Post content (HTML supported)
+- `title` (string): Post/page title
+- `content` (string): Post/page content (HTML or Gutenberg block markup)
+- `post_type` (string, optional): "post" (投稿) or "page" (固定ページ), or a type listed in [`post_types`](#custom-post-types) [default: "post"]
+- `status` (string, optional): "publish" (公開), "draft" (下書き), "pending" (レビュー待ち), "private" (非公開), "future" (予約投稿、`date`が必須), or a custom status registered on the site (for example by a plugin) [default: "draft"]
+- `date` (string, optional): Publication date (ISO8601 format, required for "future" status)
+- `categories` (array of IDs, optional): Category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
+- `tags` (array of IDs, optional): Tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
+- `featured_media_id` (number, optional): Featured image media ID, from `upload_media` or `get_media`. If WordPress does not set it (for example, the ID does not exist), the item is still created: the result says so and gives the ID. Do not create it again; check the media ID and use `set_featured_image`
+- `meta` (object, optional): Meta fields for SEO (e.g., Yoast SEO fields)
 - `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
+- `excerpt` (string, optional): A short summary of the post, shown in post lists and often used as the meta description. If omitted, WordPress makes one from the content (v0.30.0 and later). Posts and pages keep it. Custom post types without excerpt support do not: WordPress ignores it, and the result says that the excerpt was not saved. The item is still created, so do not create it again
 
-**Example Usage:**
+**Example Usage:** a draft post with only a title and content:
 
 ```json
 {
@@ -208,28 +231,11 @@ Create a new WordPress post (basic version).
 
 ```
 
-### `create_advanced_post`
-
-Create a new WordPress post or page with advanced options.
-
-**Parameters:**
-- `title` (string): Post/page title
-- `content` (string): Post/page content
-- `post_type` (string): "post" (投稿) or "page" (固定ページ) [default: "post"]
-- `status` (string, optional): "publish" (公開), "draft" (下書き), "pending" (レビュー待ち), "private" (非公開), "future" (予約投稿、`date`が必須), or a custom status registered on the site (for example by a plugin) [default: "draft"]
-- `date` (string, optional): Publication date (ISO8601 format, required for "future" status)
-- `categories` (array of IDs, optional): Category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `tags` (array of IDs, optional): Tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `featured_media_id` (number, optional): Featured image media ID
-- `meta` (object, optional): Meta fields for SEO (e.g., Yoast SEO fields)
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
-- `excerpt` (string, optional): A short summary of the post, shown in post lists and often used as the meta description. If omitted, WordPress makes one from the content (v0.30.0 and later). Posts and pages keep it. Custom post types without excerpt support do not: WordPress ignores it, and the result says that the excerpt was not saved. The item is still created, so do not create it again
-
-**Example Usage:**
+With categories, tags, a featured image and SEO fields:
 
 ```json
 {
-  "tool": "create_advanced_post",
+  "tool": "create_post",
   "arguments": {
     "title": "SEO-Optimized Post",
     "content": "<p>Content with SEO optimization</p>",
@@ -539,20 +545,9 @@ Delete WordPress media file.
 
 WordPress does not support moving media to the trash unless the site enables it (`MEDIA_TRASH`), so `force: true` is usually required. Without it, WordPress returns `rest_trash_not_supported`.
 
-### `create_post_with_featured_image`
-
-Create a post with a featured image in one operation.
-
-**Parameters:**
-- `title` (string): Post title
-- `content` (string): Post content
-- `featured_media_id` (number): Media ID from uploaded image. If WordPress does not set it (for example, the ID does not exist), the post is still created: the result says so and gives the post ID. Do not create the post again; check the media ID and use `set_featured_image`
-- `status` (string, optional): `publish`, `draft`, `pending`, `private`, or a custom status registered on the site (for example by a plugin). Defaults to `draft`. `future` (scheduled) is not available because this tool has no date parameter
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
-
 ### `set_featured_image`
 
-Set featured image for an existing post.
+Set the featured image of an existing post, for example right after `upload_media`. Only the featured image is changed; to change it together with other fields, use `update_post` with `featured_media_id`.
 
 **Parameters:**
 - `post_id` (number): ID of the post to update
@@ -862,55 +857,17 @@ Delete a WordPress tag permanently. WordPress has no trash for tags, so `force` 
 
 ```
 
-## `create_post_with_categories_tags`
-
-Create a new WordPress post with categories and tags.
-
-**Parameters:**
-- `title` (string): Post title
-- `content` (string): Post content
-- `categories` (array of IDs, optional): Array of category IDs. See [Category and tag IDs](#category-and-tag-ids)
-- `tags` (array of IDs, optional): Array of tag IDs. See [Category and tag IDs](#category-and-tag-ids)
-- `featured_media_id` (number, optional): Featured image media ID
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
-
-**Example Usage:**
-
-```json
-{
-  "tool": "create_post_with_categories_tags",
-  "arguments": {
-    "title": "Complete Guide to Rust",
-    "content": "<p>This comprehensive guide covers Rust programming...</p>",
-    "categories": [5, 12],
-    "tags": [23, 45, 67],
-    "featured_media_id": 89
-  }
-}
-
-```
-
-## `update_post_categories_tags`
-
-Update categories and tags for an existing WordPress post.
-
-**Parameters:**
-- `post_id` (number): ID of post to update
-- `post_type` (string, optional): `post` (default), `page`, or a type listed in [`post_types`](#custom-post-types). Non-empty `categories` or `tags` are refused for a type without them on the site (pages have neither, unless a plugin adds them)
-- `categories` (array of IDs, optional): Array of category IDs to set. It replaces the current categories; `[]` removes them all
-- `tags` (array of IDs, optional): Array of tag IDs to set. It replaces the current tags; `[]` removes them all
-
-### Category and tag IDs
+## Category and tag IDs
 
 `categories` and `tags` take the IDs that `get_categories` and `get_tags` list, as positive integers. From v0.30.0, a list with any other value (such as `7.5`, `0` or `"7"`) is rejected; up to v0.29.0, mcp-rs dropped that value and sent the rest, so replacing the list could remove a category or tag the post had. An empty list (`[]`) is still accepted, and `7.0` is read as `7`.
 
-From v0.30.0, a non-empty `categories` or `tags` for a post type that does not have those taxonomies on the site is rejected: mcp-rs looks up the post type's taxonomies, and does not send the post. This is the case for a page (`"post_type": "page"`), unless a plugin registers categories or tags for pages, and for a custom post type that has its own taxonomies instead. WordPress would ignore them and report success. `get_taxonomies` with `post_type` shows the taxonomies; posts always have both. Custom taxonomies are set with `terms`, which `update_post` (to change a post) and `create_advanced_post` (to create one) take; `update_post_categories_tags` does not take `terms`. Passing the same taxonomy both directly and in `terms` (such as `categories` and `terms.categories`) is rejected. Up to v0.29.0, `update_post` and `update_post_categories_tags` sent them anyway, and the tools that create a post dropped them for anything but a post.
+From v0.30.0, a non-empty `categories` or `tags` for a post type that does not have those taxonomies on the site is rejected: mcp-rs looks up the post type's taxonomies, and does not send the post. This is the case for a page (`"post_type": "page"`), unless a plugin registers categories or tags for pages, and for a custom post type that has its own taxonomies instead. WordPress would ignore them and report success. `get_taxonomies` with `post_type` shows the taxonomies; posts always have both. Custom taxonomies are set with `terms`, which `update_post` (to change a post) and `create_post` (to create one) take. Passing the same taxonomy both directly and in `terms` (such as `categories` and `terms.categories`) is rejected. Up to v0.29.0, `update_post` and `update_post_categories_tags` (now `update_post`) sent them anyway, and the tools that create a post dropped them for anything but a post.
 
-**Example Usage:**
+**Example Usage:** replace the categories and tags of a post with `update_post`:
 
 ```json
 {
-  "tool": "update_post_categories_tags",
+  "tool": "update_post",
   "arguments": {
     "post_id": 123,
     "categories": [5, 8],
@@ -988,7 +945,7 @@ AI automatically:
 
 AI automatically:
 1. Uses upload_media with base64 image data
-2. Uses create_post_with_featured_image with returned media ID
+2. Uses create_post with the returned media ID as featured_media_id
 3. Creates complete post with featured image
 
 ```
@@ -1046,14 +1003,14 @@ AI intelligently:
 1. Uses get_categories to find existing categories
 2. Finds "Technology" category (avoids creating duplicates)
 3. Suggests relevant tags from get_tags
-4. Uses create_post_with_categories_tags with proper taxonomy
+4. Uses create_post with the category and tag IDs
 5. Creates well-organized content
 
 User: "Add the 'tutorial' tag to post #456"
 AI automatically:
 1. Gets current post categories/tags using get_posts
 2. Adds new tag to existing taxonomy
-3. Uses update_post_categories_tags to preserve existing data
+3. Uses update_post with all the tags to keep
 4. Confirms successful update
 
 ```

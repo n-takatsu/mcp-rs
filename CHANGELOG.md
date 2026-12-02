@@ -33,8 +33,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   移した。ライブラリとして使う名前（`mcp_rs::plugin_proxy::PluginHandler`等）と
   プラグインの動きは変わらない。ログの`target`には、移したファイルの名前が付く
   （`mcp_rs::plugin_proxy::connection`等）
+- WordPressの記事を作るツールを`create_post`の1つにまとめた（#795）。
+  `create_post`は、`create_advanced_post`の引数（`post_type`・`date`・
+  `categories`・`tags`・`terms`・`featured_media_id`・`meta`・`excerpt`）を
+  受け付ける。題と本文だけのときに送る内容は、これまでの`create_post`と同じ。
+  `featured_media_id`の画像をWordPressが設定しなかったときは、作ったことと
+  あわせて結果に書く。カテゴリー・タグだけを変える`update_post_categories_tags`は
+  `update_post`にまとめた。`set_featured_image`は、アップロードの直後に使う
+  ツールとして残す。ツールは41個から37個になる。AIが、同じことをする
+  ツールのどれを使うか迷わないようにするため（TDQSの見分けやすさの指摘）
+- 互換性: `draft_post`のプロンプトが使うツールを、`create_advanced_post`から
+  `create_post`にした。HTTPモードで、APIキー・アクセストークンの`tools`に
+  `create_advanced_post`だけを書いていると、このプロンプトは一覧に出ない。
+  `create_post`を足す
+- 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に`create_post`を
+  書いていると、そのキーで、これまでの`create_advanced_post`にできたこと
+  （固定ページ・許したカスタム投稿タイプの作成、`date`を付けた予約投稿、
+  `meta`等）もできるようになる（#795）。mcp-rsでは、キーを題と本文だけの
+  作成に限ることはできない。公開・予約・固定ページの作成をさせたくないときは、
+  WordPressのユーザーを寄稿者（Contributor）にする（`publish_posts`・
+  `edit_pages`が無いので、WordPressが断る）。投稿者（Author）は、公開も
+  予約もできる
 
 ### Deprecated
+
+- WordPressの`create_advanced_post`・`create_post_with_categories_tags`・
+  `create_post_with_featured_image`・`update_post_categories_tags`（#795）。
+  ツールの一覧には出さないが、v0.33.0のあいだは同じ引数で受け付け、
+  代わりのツール（`create_post`・`update_post`）として動かし、結果に
+  次の版でなくなることを書き添える。APIキー・アクセストークンの`tools`は、
+  古い名前で判定する（新しい名前だけを書いたキーでは、古い名前は使えない）。
+  古い名前で呼ばれたら、前の版のツールに無かった引数は、前の版と同じく使わない。
+  `update_post_categories_tags`だけを許したキーでは本文・公開状態を変えられず、
+  `create_post_with_featured_image`・`create_post_with_categories_tags`だけを
+  許したキーでは固定ページ・予約投稿等を作れない。`create_advanced_post`は
+  前の版から`create_post`と同じ引数を受け付けていたので、これまでどおり
+  固定ページ等も作れる。古い名前が無くなった後、カテゴリー・タグの変更には
+  `update_post`を許す。`update_post`は、本文・公開状態等も変えられる。
+  `update_post`は、カテゴリー・タグを渡したとき、保存されたIDを結果に出す。
+  プロンプト・スクリプト・`tools`の古い名前は、新しい名前に替える
 
 - プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の参照）を非推奨にした（#866）。
   Claude Desktop等のMCPのクライアントはmcp-rsに環境変数を渡さず、変数が無いと

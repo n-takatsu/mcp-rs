@@ -118,14 +118,14 @@ pub(super) fn validate_post_status(status: &str, date: Option<&str>) -> Result<(
     let has_date = date.is_some_and(|d| !d.trim().is_empty());
     if status == "future" && !has_date {
         return Err(McpError::InvalidParams(
-            "status 'future' (scheduled) requires a publish date; without it WordPress publishes the post immediately. Pass 'date' (ISO8601, site time) with create_advanced_post or update_post; with other tools, use 'draft' instead".to_string(),
+            "status 'future' (scheduled) requires a publish date; without it WordPress publishes the post immediately. Pass 'date' (ISO8601, site time) with create_post or update_post; with other tools, use 'draft' instead".to_string(),
         ));
     }
     Ok(())
 }
 
 /// 投稿作成系ツールの`status`引数。未指定時は、意図しない公開を避けるため
-/// `draft`とする（`create_post`・`create_post_with_categories_tags`と同じ
+/// `draft`とする（`create_post`・`create_post_with_embeds`と同じ
 /// 方針）。値の検証は`validate_post_status`で行う。
 pub(super) fn post_status_or_draft(
     args: &HashMap<String, serde_json::Value>,
@@ -508,36 +508,6 @@ impl WordPressHandler {
             .await
             .insert(post_type.to_string(), endpoint.clone());
         Ok(endpoint)
-    }
-
-    /// Create post with featured image
-    ///
-    /// 送信内容を独自に組み立てず、ほかの投稿作成系ツールと同じ
-    /// `create_advanced_post`（`advanced_post_body`）を経由する。以前は
-    /// 読み取り用の`WordPressPost`をそのまま送っており、タイトル・本文が
-    /// WordPressに読まれず常にHTTP 400になっていた。
-    ///
-    /// 再送は`create_advanced_post`（`send_with_retry`）に任せる。POSTなので、
-    /// WordPressに届いていない`429`・接続の失敗だけ再送し、5xx・期限切れは
-    /// 再送しない（1回目が実は成功していた場合に、投稿が重複しうるため）。
-    pub(super) async fn create_post_with_featured_image(
-        &self,
-        title: String,
-        content: String,
-        featured_media_id: u64,
-        status: String,
-        slug: Option<String>,
-    ) -> Result<WordPressPost, McpError> {
-        info!("Creating post with featured image: {}", featured_media_id);
-        self.create_advanced_post(PostCreateParams {
-            title,
-            content,
-            status,
-            featured_media_id: Some(featured_media_id),
-            slug,
-            ..Default::default()
-        })
-        .await
     }
 
     /// Create post with categories and tags
@@ -1159,7 +1129,7 @@ mod tests {
     /// 無いメディアのIDでも、WordPressは投稿を保存する（#750）。投稿は
     /// 作ったと返し、画像は付いていないことと`set_featured_image`を伝える
     #[tokio::test]
-    async fn test_create_post_with_featured_image_reports_unset_image() {
+    async fn test_create_post_reports_unset_featured_image() {
         async fn call(handler: &WordPressHandler) -> Result<serde_json::Value, McpError> {
             let args: HashMap<String, serde_json::Value> = serde_json::from_value(
                 serde_json::json!({"title": "t", "content": "c", "featured_media_id": 42}),
@@ -1167,7 +1137,7 @@ mod tests {
             .unwrap();
             handler
                 .call_tool(ToolCallParams {
-                    name: "create_post_with_featured_image".to_string(),
+                    name: "create_post".to_string(),
                     arguments: Some(args),
                 })
                 .await
@@ -1184,7 +1154,7 @@ mod tests {
         let result = call(&handler).await.unwrap();
         let text = tool_text(&result);
         assert!(
-            text.contains("did not set media 42") && text.contains("Post ID: 7"),
+            text.contains("did not set media 42") && text.contains("with ID: 7"),
             "got: {text}"
         );
         assert!(text.contains("set_featured_image"), "got: {text}");
@@ -1194,11 +1164,149 @@ mod tests {
         let (base_url, _) = spawn_body_capturing_server(post_with_media(42)).await;
         let handler = handler_for_local_server(base_url);
         let result = call(&handler).await.unwrap();
+        let text = tool_text(&result);
+        assert!(text.starts_with("Created post with ID: 7"), "got: {text}");
+        assert!(!text.contains("did not set"), "got: {text}");
+    }
+
+    /// 前の版のツールの名前は、今のツールとして動かし、次の版でなくなることと
+    /// 代わりのツールを結果に書き添える。以前の`create_post_with_featured_image`
+    /// は、画像が無ければ送らずに断る（#795）
+    #[tokio::test]
+    async fn test_renamed_tools_still_work() {
+        let (base_url, captured) = spawn_body_capturing_server(post_response_json("t")).await;
+        let handler = handler_for_local_server(base_url);
+        for (old, current, args) in [
+            (
+                "create_advanced_post",
+                "create_post",
+                serde_json::json!({"title": "t", "content": "c", "post_type": "page"}),
+            ),
+            (
+                "create_post_with_categories_tags",
+                "create_post",
+                serde_json::json!({"title": "t", "content": "c"}),
+            ),
+            (
+                "create_post_with_featured_image",
+                "create_post",
+                serde_json::json!({"title": "t", "content": "c", "featured_media_id": 0}),
+            ),
+            (
+                "update_post_categories_tags",
+                "update_post",
+                serde_json::json!({"post_id": 7, "tags": []}),
+            ),
+        ] {
+            let result = call_tool_with(&handler, old, args).await.unwrap();
+            let text = tool_text(&result);
+            assert!(
+                text.ends_with(&format!(
+                    "Note: the tool {old} will be removed in the next version of mcp-rs. Use {current} instead, with the same arguments"
+                )),
+                "{old}: {text}"
+            );
+        }
+        assert_eq!(captured.lock().await.len(), 4);
+        // 一覧には出さない
+        let tools = handler.list_tools().await.unwrap();
+        for old in [
+            "create_advanced_post",
+            "create_post_with_categories_tags",
+            "create_post_with_featured_image",
+            "update_post_categories_tags",
+        ] {
+            assert!(tools.iter().all(|tool| tool.name != old), "{old}");
+        }
+
+        let result = call_tool_with(
+            &handler,
+            "create_post_with_featured_image",
+            serde_json::json!({"title": "t", "content": "c"}),
+        )
+        .await;
         assert!(
-            tool_text(&result).starts_with("Created post with featured image. Post ID: 7"),
-            "got: {}",
-            tool_text(&result)
+            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg == "Missing featured_media_id"),
+            "{result:?}"
         );
+        assert_eq!(captured.lock().await.len(), 4);
+    }
+
+    /// 前の版の名前で呼ばれたら、前の版のツールに無かった引数は使わない。
+    /// APIキーは前の版の名前で判定するので、そのツールにできなかったことを
+    /// させない（PR #872のレビュー）
+    #[tokio::test]
+    async fn test_renamed_tools_ignore_arguments_they_did_not_take() {
+        let (base_url, captured) = spawn_body_capturing_server(post_response_json("t")).await;
+        let handler = handler_for_local_server(base_url);
+        let result = call_tool_with(
+            &handler,
+            "update_post_categories_tags",
+            serde_json::json!({
+                "post_id": 7,
+                "tags": [],
+                "content": "書き換え",
+                "status": "publish",
+                "title": "x"
+            }),
+        )
+        .await
+        .unwrap();
+        // 以前と同じく、保存されたカテゴリー・タグを結果に出す
+        let text = tool_text(&result);
+        assert!(
+            text.contains(", Categories: ") && text.contains(", Tags: "),
+            "{text}"
+        );
+        call_tool_with(
+            &handler,
+            "create_post_with_categories_tags",
+            serde_json::json!({
+                "title": "t",
+                "content": "c",
+                "date": "2030-01-01T00:00:00",
+                "meta": {"_yoast_wpseo_metadesc": "x"},
+                "excerpt": "e"
+            }),
+        )
+        .await
+        .unwrap();
+        let bodies = captured.lock().await;
+        let sent: Vec<serde_json::Value> = bodies
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(sent[0], serde_json::json!({"tags": []}));
+        for key in ["date", "meta", "excerpt"] {
+            assert!(sent[1].get(key).is_none(), "{key}: {}", sent[1]);
+        }
+        assert_eq!(sent[1]["title"], "t");
+    }
+
+    /// 画像を設定できなかった固定ページには、`set_featured_image`（投稿だけを
+    /// 変える）ではなく`update_post`を案内する（PR #872のレビュー）
+    #[tokio::test]
+    async fn test_create_page_without_featured_image_points_to_update_post() {
+        let (base_url, _) = spawn_body_capturing_server(post_response_json("t")).await;
+        let handler = handler_for_local_server(base_url);
+        let result = call_tool_with(
+            &handler,
+            "create_post",
+            serde_json::json!({
+                "title": "t",
+                "content": "c",
+                "post_type": "page",
+                "featured_media_id": 42
+            }),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(
+            text.contains("use update_post with this ID, post_type 'page' and featured_media_id"),
+            "{text}"
+        );
+        assert!(!text.contains("set_featured_image"), "{text}");
     }
 
     #[tokio::test]
@@ -1254,14 +1362,7 @@ mod tests {
     async fn test_post_tools_declare_slug_argument() {
         let handler = handler_for_local_server("http://127.0.0.1:1".to_string());
         let tools = handler.list_tools().await.unwrap();
-        for name in [
-            "create_post",
-            "create_advanced_post",
-            "create_post_with_featured_image",
-            "create_post_with_categories_tags",
-            "create_post_with_embeds",
-            "update_post",
-        ] {
+        for name in ["create_post", "create_post_with_embeds", "update_post"] {
             let tool = tools.iter().find(|t| t.name == name).unwrap();
             assert_eq!(
                 tool.input_schema["properties"]["slug"]["type"],
@@ -1308,7 +1409,7 @@ mod tests {
             assert!(
                 matches!(
                     validate_post_status("future", date),
-                    Err(McpError::InvalidParams(ref msg)) if msg.contains("create_advanced_post")
+                    Err(McpError::InvalidParams(ref msg)) if msg.contains("create_post")
                 ),
                 "date: {:?}",
                 date
@@ -1358,11 +1459,7 @@ mod tests {
             .list_tools()
             .await
             .unwrap();
-        for name in [
-            "create_advanced_post",
-            "create_post_with_embeds",
-            "create_post_with_featured_image",
-        ] {
+        for name in ["create_post", "create_post_with_embeds"] {
             let tool = tools.iter().find(|t| t.name == name).unwrap();
             assert_eq!(
                 tool.input_schema["properties"]["status"]["default"],
@@ -1805,14 +1902,14 @@ mod tests {
         let handler = handler_for_local_server(base_url);
         call_tool_with(
             &handler,
-            "create_advanced_post",
+            "create_post",
             serde_json::json!({"title": "t", "content": "c", "excerpt": "短い要約"}),
         )
         .await
         .unwrap();
         let result = call_tool_with(
             &handler,
-            "create_advanced_post",
+            "create_post",
             serde_json::json!({"title": "t", "content": "c", "excerpt": 1}),
         )
         .await;
@@ -1828,7 +1925,7 @@ mod tests {
         let tools = handler.list_tools().await.unwrap();
         let tool = tools
             .iter()
-            .find(|tool| tool.name == "create_advanced_post")
+            .find(|tool| tool.name == "create_post")
             .unwrap();
         assert!(tool.input_schema["properties"]["excerpt"].is_object());
     }
@@ -1880,7 +1977,7 @@ mod tests {
         // 応答に`excerpt`が無い（抜粋に対応しない投稿タイプの応答を再現）
         let (base_url, captured) = spawn_body_capturing_server(post_response_json("t")).await;
         let handler = handler_for_local_server(base_url);
-        let result = call_tool_with(&handler, "create_advanced_post", args.clone())
+        let result = call_tool_with(&handler, "create_post", args.clone())
             .await
             .unwrap();
         let text = tool_text(&result);
@@ -1898,9 +1995,7 @@ mod tests {
         post["excerpt"] = serde_json::json!({"raw": "要約", "rendered": "<p>要約</p>"});
         let (base_url, _) = spawn_body_capturing_server(post.to_string()).await;
         let handler = handler_for_local_server(base_url);
-        let result = call_tool_with(&handler, "create_advanced_post", args)
-            .await
-            .unwrap();
+        let result = call_tool_with(&handler, "create_post", args).await.unwrap();
         assert!(
             !tool_text(&result).contains("excerpt"),
             "{}",

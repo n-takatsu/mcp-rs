@@ -141,9 +141,8 @@ fn provide_recommendations(health: &mcp_rs::handlers::wordpress::WordPressHealth
             "🎉 Congratulations! Your WordPress environment is fully configured and ready to use."
         );
         println!("\n💡 You can now use the following MCP tools:");
-        println!("   • create_post - Create new blog posts");
+        println!("   • create_post - Create posts and pages (categories, tags, featured image)");
         println!("   • upload_media - Upload images and files");
-        println!("   • create_post_with_featured_image - Create posts with featured images");
         println!("   • set_featured_image - Add featured images to existing posts");
         println!("   • get_posts - Retrieve existing posts");
         println!("   • get_comments - View post comments");

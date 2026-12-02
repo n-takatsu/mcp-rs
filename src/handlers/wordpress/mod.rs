@@ -114,6 +114,44 @@ fn is_mutating_tool(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
+/// 一覧に出さなくなった、前の版のツールの名前から、代わりのツールの名前
+/// （#795）。記事を作るツールを`create_post`の1つにまとめ、カテゴリー・
+/// タグだけを変えるツールを`update_post`にまとめた。前の版の名前は、
+/// 1つの版のあいだ、一覧に出さずに受け付ける
+pub(super) fn current_tool_name(name: &str) -> Option<&'static str> {
+    match name {
+        "create_advanced_post"
+        | "create_post_with_categories_tags"
+        | "create_post_with_featured_image" => Some("create_post"),
+        "update_post_categories_tags" => Some("update_post"),
+        _ => None,
+    }
+}
+
+/// 前の版のツールが受け付けていた引数（#795）。`None`は全部（今のツールと
+/// 同じ引数）。前の版の名前で呼ばれたら、ほかの引数は、前の版と同じく
+/// 使わない。APIキー・トークンの`tools`は前の版の名前で判定するので、
+/// 前の版のツールだけを許したキーで、そのツールにできなかったこと（本文・
+/// 公開状態の変更、固定ページの作成等）をさせない（PR #872のレビュー）
+pub(super) fn renamed_tool_arguments(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "create_post_with_featured_image" => {
+            Some(&["title", "content", "featured_media_id", "status", "slug"])
+        }
+        "create_post_with_categories_tags" => Some(&[
+            "title",
+            "content",
+            "status",
+            "categories",
+            "tags",
+            "featured_media_id",
+            "slug",
+        ]),
+        "update_post_categories_tags" => Some(&["post_id", "post_type", "categories", "tags"]),
+        _ => None,
+    }
+}
+
 /// ツールが操作の対象のIDに使う引数のキー（監査ログ用。#755）。対象の
 /// IDを持たないツール（作成・一覧等）は`None`。`get_comments`の`post_id`は
 /// 絞り込み、`create_comment`の`post_id`は作るコメントの関連先で、操作の
@@ -435,6 +473,10 @@ impl McpHandler for WordPressHandler {
 
     async fn status(&self) -> Option<String> {
         Some(format!("WordPress site {}", self.base_url))
+    }
+
+    fn renamed_tool(&self, name: &str) -> Option<String> {
+        current_tool_name(name).map(str::to_string)
     }
 
     /// 各リソースは、同じデータを読めるツールと同じ扱いにする（#538）。

@@ -273,6 +273,10 @@ impl McpHandler for WordPressSites {
         self.default_site().resource_tool(uri)
     }
 
+    fn renamed_tool(&self, name: &str) -> Option<String> {
+        self.default_site().renamed_tool(name)
+    }
+
     fn trusts_read_only_hints(&self) -> bool {
         self.sites
             .iter()

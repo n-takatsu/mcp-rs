@@ -435,7 +435,7 @@ Prompts are ready-made requests that the user picks in the client (for example f
 | `moderate_comments` | `post_id` | WordPress is configured. Changes comments only after you decide |
 | `summarize_table` | `table` (required) | `[database]` is configured. Only reads |
 
-With more than one WordPress site, the WordPress prompts also take `site`. In HTTP mode, a prompt is listed and returned only when the API key or access token may use all the tools it asks the AI to use (for example, `draft_post` needs `create_advanced_post`); a denied `prompts/get` is recorded in the audit log. Plugins' prompts are not relayed.
+With more than one WordPress site, the WordPress prompts also take `site`. In HTTP mode, a prompt is listed and returned only when the API key or access token may use all the tools it asks the AI to use (for example, `draft_post` needs `create_post`); a denied `prompts/get` is recorded in the audit log. Plugins' prompts are not relayed.
 
 #### `prompts/list`
 
