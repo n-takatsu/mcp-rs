@@ -132,16 +132,17 @@ function Test-WordPressTools {
 
         if ($response.result -and $response.result.tools) {
             $tools = $response.result.tools
-            $wpTools = $tools | Where-Object { $_.name -like "*wordpress*" }
+            # WordPressのツールの名前に、wordpressは付かない（get_terms等）
+            $wpTools = $tools
 
-            Write-TestResult "WordPress Tools List" $true "Found $($wpTools.Count) WordPress tools"
+            Write-TestResult "WordPress Tools List" $true "Found $($wpTools.Count) tools"
 
             # 期待されるWordPressツールをチェック
             $expectedTools = @(
-                "wordpress_get_categories",
-                "wordpress_get_posts",
-                "wordpress_create_post",
-                "wordpress_search_posts"
+                "get_terms",
+                "get_posts",
+                "create_post",
+                "wordpress_health_check"
             )
 
             $foundTools = @()
@@ -170,19 +171,20 @@ function Test-WordPressToolCall {
     Write-TestHeader "WordPress Tool Call Test"
 
     try {
-        # wordpress_get_categories ツールを呼び出し
+        # get_terms ツールでカテゴリーを読む
         $response = Invoke-MCPRequest "tools/call" @{
-            "name" = "wordpress_get_categories"
-            "arguments" = @{}
+            "name" = "get_terms"
+            "arguments" = @{ "taxonomy" = "category" }
         } 4
 
         if ($response.result) {
             Write-TestResult "WordPress Get Categories Tool" $true "Tool executed successfully"
 
             # レスポンスの内容をチェック
-            if ($response.result.content -and $response.result.content[0].text) {
-                $categories = $response.result.content[0].text | ConvertFrom-Json
-                Write-TestResult "Tool Response Data" $true "Found $($categories.Count) categories via tool call"
+            # get_termsは、JSONではなく「Found N terms in categories:」で始まる文を返す
+            $text = if ($response.result.content) { $response.result.content[0].text } else { $null }
+            if (-not $response.result.isError -and $text -and $text.StartsWith("Found ") -and $text.Contains(" terms in categories:")) {
+                Write-TestResult "Tool Response Data" $true ($text -split "`n")[0]
                 return $true
             } else {
                 Write-TestResult "Tool Response Data" $false "No category data in tool response"

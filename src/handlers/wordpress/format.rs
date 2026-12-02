@@ -19,20 +19,6 @@ pub(super) fn decode_slug_for_display(slug: &str) -> String {
         .unwrap_or_else(|_| slug.to_string())
 }
 
-/// JSON配列（カテゴリ/タグ一覧など）内の各要素の"slug"キーを表示用に
-/// パーセントデコードする。配列でない場合はそのまま返す。
-pub(super) fn decode_slugs_for_display(mut value: serde_json::Value) -> serde_json::Value {
-    if let Some(arr) = value.as_array_mut() {
-        for item in arr.iter_mut() {
-            if let Some(slug) = item.get("slug").and_then(|v| v.as_str()) {
-                let decoded = decode_slug_for_display(slug);
-                item["slug"] = serde_json::Value::String(decoded);
-            }
-        }
-    }
-    value
-}
-
 /// WordPressのHTML（投稿本文・抜粋など）をプレーンテキストに変換する。
 /// タグを除去し、HTMLエンティティ（`&#8230;`等）はパース過程で実際の
 /// 文字にデコードされる。AIへ渡す用途ではHTML構文自体がトークンの
@@ -116,17 +102,6 @@ mod tests {
     #[test]
     fn test_decode_slug_for_display_passes_through_plain_slug() {
         assert_eq!(decode_slug_for_display("hello-world"), "hello-world");
-    }
-
-    #[test]
-    fn test_decode_slugs_for_display_on_array() {
-        let value = serde_json::json!([
-            {"slug": "%e3%82%a6%e3%82%a7%e3%83%96", "name": "a"},
-            {"slug": "plain-slug", "name": "b"}
-        ]);
-        let decoded = decode_slugs_for_display(value);
-        assert_eq!(decoded[0]["slug"], "ウェブ");
-        assert_eq!(decoded[1]["slug"], "plain-slug");
     }
 
     #[test]

@@ -11,23 +11,29 @@ impl WordPressHandler {
         &self,
         mut params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
-        // 一覧に出さなくなった、前の版のツールの名前（#795）。今のツールとして
-        // 動かし、結果に、次の版でなくなることと、代わりのツールを書き添える
-        let Some(current) = current_tool_name(&params.name) else {
+        // 一覧に出さなくなった、前の版のツールの名前（#795、#876）。今の
+        // ツールとして動かし、結果に、次の版でなくなることと、代わりの
+        // ツールの使い方を書き添える
+        let Some(renamed) = renamed_tool(&params.name) else {
             return self.dispatch_listed_tool(params).await;
         };
-        let old = std::mem::replace(&mut params.name, current.to_string());
-        if let (Some(allowed), Some(args)) =
-            (renamed_tool_arguments(&old), params.arguments.as_mut())
-        {
+        let old = std::mem::replace(&mut params.name, renamed.current.to_string());
+        let args = params.arguments.get_or_insert_with(HashMap::new);
+        if let Some(allowed) = renamed.arguments {
             args.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+        for (old_key, new_key) in renamed.renamed_arguments {
+            if let Some(value) = args.remove(*old_key) {
+                args.insert(new_key.to_string(), value);
+            }
+        }
+        for (key, value) in renamed.fixed_arguments {
+            args.insert(key.to_string(), serde_json::json!(value));
         }
         // 以前の`create_post_with_featured_image`は、画像が必須だった
         if old == "create_post_with_featured_image"
-            && params
-                .arguments
-                .as_ref()
-                .and_then(|args| args.get("featured_media_id"))
+            && args
+                .get("featured_media_id")
                 .and_then(|v| v.as_u64())
                 .is_none()
         {
@@ -37,7 +43,8 @@ impl WordPressHandler {
         }
         let mut result = self.dispatch_listed_tool(params).await?;
         let note = format!(
-            "\n\nNote: the tool {old} will be removed in the next version of mcp-rs. Use {current} instead, with the same arguments"
+            "\n\nNote: the tool {old} will be removed in the next version of mcp-rs. {}",
+            renamed.usage()
         );
         if let Some(text) = result["content"][0]["text"].as_str() {
             result["content"][0]["text"] = serde_json::json!(format!("{text}{note}"));
@@ -138,22 +145,45 @@ impl WordPressHandler {
                     "isError": !health.error_details.is_empty()
                 }))
             }
-            "get_posts" | "get_pages" => {
+            "get_posts" => {
                 let args = params.arguments.unwrap_or_default();
-                let (endpoint, with_taxonomies) = if params.name == "get_posts" {
-                    // カスタム投稿タイプ（#642）
-                    let post_type = revision_post_type_arg(&args)?;
-                    (self.post_type_endpoint(post_type).await?, true)
-                } else {
-                    ("pages".to_string(), false)
-                };
-                let query = post_list_query_arg(&args, with_taxonomies)?;
+                // 投稿・固定ページ・カスタム投稿タイプ（#642）。`all`は、公開済みの
+                // 投稿と固定ページの全部（#876。以前の`get_all_content`）
+                let post_type = revision_post_type_arg(&args)?;
+                if post_type == "all" {
+                    if let Some(other) = args.keys().find(|key| *key != "post_type") {
+                        return Err(McpError::InvalidParams(format!(
+                            "post_type 'all' lists every published post and page, so it takes no other arguments (not {other}); list one post type to search, filter or read page by page"
+                        )));
+                    }
+                    let (posts, pages) = self.get_all_content().await?;
+                    let summary = |items: &[WordPressPost]| {
+                        serde_json::to_string_pretty(&summarize_posts(items))
+                            .unwrap_or_else(|_| "Failed to serialize the list".to_string())
+                    };
+                    return Ok(serde_json::json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!(
+                                "Found {} posts and {} pages:\nPosts:\n{}\nPages:\n{}",
+                                posts.len(),
+                                pages.len(),
+                                summary(&posts),
+                                summary(&pages)
+                            )
+                        }],
+                        "isError": false
+                    }));
+                }
+                let endpoint = self.post_type_endpoint(post_type).await?;
+                // 固定ページには、カテゴリー・タグが無い。menu_orderで並べられる
+                let query = post_list_query_arg(&args, post_type != "page")?;
                 // その分類を持たない投稿タイプでは、WordPressは絞り込みを
                 // 無視し、絞り込んでいない一覧を返す。書き込みと同じく、
                 // 送る前に確かめる（#759）
-                if params.name == "get_posts" {
+                if post_type != "page" {
                     self.check_terms_taxonomies(
-                        revision_post_type_arg(&args)?,
+                        post_type,
                         None,
                         Some(&query.categories),
                         Some(&query.tags),
@@ -166,24 +196,6 @@ impl WordPressHandler {
                     "content": [{
                         "type": "text",
                         "text": list_result_text(&endpoint, &items, page)
-                    }],
-                    "isError": false
-                }))
-            }
-            "get_all_content" => {
-                let (posts, pages) = self.get_all_content().await?;
-                let posts_summary = summarize_posts(&posts);
-                let pages_summary = summarize_posts(&pages);
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Found {} posts and {} pages:\nPosts:\n{}\nPages:\n{}",
-                            posts.len(), pages.len(),
-                            serde_json::to_string_pretty(&posts_summary)
-                                .unwrap_or_else(|_| "Failed to serialize posts".to_string()),
-                            serde_json::to_string_pretty(&pages_summary)
-                                .unwrap_or_else(|_| "Failed to serialize pages".to_string())
-                        )
                     }],
                     "isError": false
                 }))
@@ -322,6 +334,12 @@ impl WordPressHandler {
                     .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
                 // Markdownで書いた本文は、ブロックに変換して送る（#835）
                 let content = ContentFormat::parse(&args)?.convert(content)?;
+                // 本文の後ろに足す動画・SNSの埋め込み（#876。以前の
+                // `create_post_with_embeds`）
+                let youtube_urls = embed_urls_arg(&args, "youtube_urls")?;
+                let social_urls = embed_urls_arg(&args, "social_urls")?;
+                let skipped = Self::skipped_embed_urls(&youtube_urls, &social_urls);
+                let content = Self::content_with_embeds(&content, &youtube_urls, &social_urls);
                 let content = content.as_str();
 
                 let post_type = args
@@ -414,19 +432,27 @@ impl WordPressHandler {
                     _ => String::new(),
                 };
 
+                // 埋め込まなかったURLは、黙って捨てずに知らせる（#680）
+                let skipped_note = if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nNot embedded (unsupported URL): {}", skipped.join(", "))
+                };
+
                 // 要求した値ではなく、WordPressが実際に設定したステータスを
                 // 示す（権限不足でpendingに落とされる場合等がある）
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
                         "text": format!(
-                            "Created {} with ID: {} (Status: {}, Slug: {}){}{}",
+                            "Created {} with ID: {} (Status: {}, Slug: {}){}{}{}",
                             if post_type == "page" { "page" } else { "post" },
                             display_opt_id(post.id),
                             post.status,
                             post_slug_label(&post),
                             excerpt_note,
-                            featured_note
+                            featured_note,
+                            skipped_note
                         )
                     }],
                     "isError": false
@@ -689,150 +715,65 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
-            "get_categories" => {
-                let categories = self.get_categories().await?;
-                let categories_json = decode_slugs_for_display(
-                    serde_json::to_value(&categories).unwrap_or(serde_json::Value::Null),
-                );
+            "create_term" => {
+                let args = params.arguments.unwrap_or_default();
+                let taxonomy = taxonomy_arg(&args)?;
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing name".to_string()))?;
+                let fields = TermFields {
+                    name: Some(name),
+                    ..term_fields_arg(&args)
+                };
+                let (rest_base, term) = self.create_term(taxonomy, fields).await?;
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Found {} categories:\n{}",
-                            categories.len(),
-                            serde_json::to_string_pretty(&categories_json)
-                                .unwrap_or_else(|_| "Failed to serialize categories".to_string())
+                        "text": format!(
+                            "Created term '{}' in {} with ID: {}",
+                            name,
+                            rest_base,
+                            display_opt_id(term.get("id").and_then(|v| v.as_u64()))
                         )
                     }],
                     "isError": false
                 }))
             }
-            "create_category" => {
+            "update_term" => {
                 let args = params.arguments.unwrap_or_default();
-                let name = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing name".to_string()))?;
-                let description = args.get("description").and_then(|v| v.as_str());
-                let parent = args.get("parent").and_then(|v| v.as_u64());
-                let slug = args.get("slug").and_then(|v| v.as_str());
-
-                let category = self
-                    .create_category(name, description, parent, slug)
-                    .await?;
+                let taxonomy = taxonomy_arg(&args)?;
+                let term_id = positive_id_arg(&args, "term_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing term_id".to_string()))?;
+                let fields = TermFields {
+                    name: args.get("name").and_then(|v| v.as_str()),
+                    ..term_fields_arg(&args)
+                };
+                let (rest_base, term) = self.update_term(taxonomy, term_id, fields).await?;
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Created category '{}' with ID: {}", name, display_opt_id(category.id))
-                    }],
-                    "isError": false
-                }))
-            }
-            "update_category" => {
-                let args = params.arguments.unwrap_or_default();
-                let category_id = args
-                    .get("category_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing category_id".to_string()))?;
-                let name = args.get("name").and_then(|v| v.as_str());
-                let description = args.get("description").and_then(|v| v.as_str());
-                let parent = args.get("parent").and_then(|v| v.as_u64());
-                let slug = args.get("slug").and_then(|v| v.as_str());
-
-                let category = self
-                    .update_category(category_id, name, description, parent, slug)
-                    .await?;
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Updated category ID {} to '{}'", category_id, category.name)
-                    }],
-                    "isError": false
-                }))
-            }
-            "delete_category" => {
-                let args = params.arguments.unwrap_or_default();
-                let category_id = args
-                    .get("category_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing category_id".to_string()))?;
-                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-
-                self.delete_category(category_id, force).await?;
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Deleted category ID {} (force: {})", category_id, force)
-                    }],
-                    "isError": false
-                }))
-            }
-            "get_tags" => {
-                let tags = self.get_tags().await?;
-                let tags_json = decode_slugs_for_display(
-                    serde_json::to_value(&tags).unwrap_or(serde_json::Value::Null),
-                );
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Found {} tags:\n{}",
-                            tags.len(),
-                            serde_json::to_string_pretty(&tags_json)
-                                .unwrap_or_else(|_| "Failed to serialize tags".to_string())
+                        "text": format!(
+                            "Updated term ID {} in {} to '{}'",
+                            term_id,
+                            rest_base,
+                            term.get("name").and_then(|v| v.as_str()).unwrap_or("")
                         )
                     }],
                     "isError": false
                 }))
             }
-            "create_tag" => {
+            "delete_term" => {
                 let args = params.arguments.unwrap_or_default();
-                let name = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing name".to_string()))?;
-                let description = args.get("description").and_then(|v| v.as_str());
-                let slug = args.get("slug").and_then(|v| v.as_str());
-
-                let tag = self.create_tag(name, description, slug).await?;
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Created tag '{}' with ID: {}", name, display_opt_id(tag.id))
-                    }],
-                    "isError": false
-                }))
-            }
-            "update_tag" => {
-                let args = params.arguments.unwrap_or_default();
-                let tag_id = args
-                    .get("tag_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing tag_id".to_string()))?;
-                let name = args.get("name").and_then(|v| v.as_str());
-                let description = args.get("description").and_then(|v| v.as_str());
-                let slug = args.get("slug").and_then(|v| v.as_str());
-
-                let tag = self.update_tag(tag_id, name, description, slug).await?;
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Updated tag ID {} to '{}'", tag_id, tag.name)
-                    }],
-                    "isError": false
-                }))
-            }
-            "delete_tag" => {
-                let args = params.arguments.unwrap_or_default();
-                let tag_id = args
-                    .get("tag_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing tag_id".to_string()))?;
+                let taxonomy = taxonomy_arg(&args)?;
+                let term_id = positive_id_arg(&args, "term_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing term_id".to_string()))?;
                 let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-
-                self.delete_tag(tag_id, force).await?;
+                let rest_base = self.delete_term(taxonomy, term_id, force).await?;
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Deleted tag ID {} (force: {})", tag_id, force)
+                        "text": format!("Deleted term ID {} from {} (force: {})", term_id, rest_base, force)
                     }],
                     "isError": false
                 }))
@@ -1085,31 +1026,34 @@ impl WordPressHandler {
             }
             "get_terms" => {
                 let args = params.arguments.unwrap_or_default();
-                let taxonomy = args
-                    .get("taxonomy")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing taxonomy".to_string()))?;
-                let terms = self.get_terms(taxonomy).await?;
+                let taxonomy = taxonomy_arg(&args)?;
+                let (rest_base, terms) = self.get_terms(taxonomy).await?;
                 let lines: Vec<String> = terms
                     .iter()
                     .map(|term| {
                         let number =
                             |key: &str| term.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
                         let text = |key: &str| term.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                        let description = text("description").trim();
                         format!(
-                            "ID {}: {} (slug: {}, parent: {}, posts: {})",
+                            "ID {}: {} (slug: {}, parent: {}, posts: {}){}",
                             number("id"),
                             text("name"),
-                            text("slug"),
+                            decode_slug_for_display(text("slug")),
                             number("parent"),
-                            number("count")
+                            number("count"),
+                            if description.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" - {}", truncate_chars_with_ellipsis(description, 200))
+                            }
                         )
                     })
                     .collect();
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Found {} terms in {}:\n{}", lines.len(), taxonomy, lines.join("\n"))
+                        "text": format!("Found {} terms in {}:\n{}", lines.len(), rest_base, lines.join("\n"))
                     }],
                     "isError": false
                 }))
@@ -1489,93 +1433,6 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
-            "create_post_with_embeds" => {
-                let args = params.arguments.unwrap_or_default();
-                let title = args
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing title".to_string()))?;
-                let content = args
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
-
-                let youtube_urls: Vec<&str> = args
-                    .get("youtube_urls")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                    .unwrap_or_default();
-
-                let social_urls: Vec<&str> = args
-                    .get("social_urls")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                    .unwrap_or_default();
-
-                let post_type = args
-                    .get("post_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("post")
-                    .to_string();
-
-                let status = post_status_or_draft(&args)?;
-
-                let categories = term_ids_arg(&args, "categories")?;
-
-                let tags = term_ids_arg(&args, "tags")?;
-
-                let slug = optional_slug_arg(&args)?;
-
-                let params = PostCreateParams {
-                    title: title.to_string(),
-                    content: content.to_string(),
-                    post_type,
-                    status,
-                    categories,
-                    tags,
-                    slug,
-                    ..Default::default()
-                };
-
-                let skipped = Self::skipped_embed_urls(&youtube_urls, &social_urls);
-
-                let post = self
-                    .create_post_with_embeds(
-                        title,
-                        content,
-                        youtube_urls,
-                        social_urls,
-                        Some(params),
-                    )
-                    .await?;
-
-                let mut text = format!(
-                    "Created {} with embedded content - ID: {}, Title: {}, Status: {}, Slug: {}",
-                    if post.post_type.as_ref().unwrap_or(&"post".to_string()) == "page" {
-                        "page"
-                    } else {
-                        "post"
-                    },
-                    display_opt_id(post.id),
-                    post.title.rendered,
-                    post.status,
-                    post_slug_label(&post)
-                );
-                if !skipped.is_empty() {
-                    text.push_str(&format!(
-                        "\nNot embedded (unsupported URL): {}",
-                        skipped.join(", ")
-                    ));
-                }
-
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": text
-                    }],
-                    "isError": false
-                }))
-            }
             "get_settings" => {
                 let settings = self.get_settings().await?;
 
@@ -1641,47 +1498,112 @@ impl WordPressHandler {
             }
             "set_front_page" => {
                 let args = params.arguments.unwrap_or_default();
-                let page_id = args
-                    .get("page_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing page_id".to_string()))?;
-
-                let settings = self.set_front_page(page_id).await?;
-
+                let page_id = positive_id_arg(&args, "page_id")?;
+                let posts_page_id = positive_id_arg(&args, "posts_page_id")?;
+                // 固定ページ（`page_id`）か、最新の投稿（`show: "posts"`）か
+                // （#876。以前の`set_front_page_to_posts`をまとめた）。サイトの
+                // 表示を変えるので、どちらかを必ず選ばせる
+                let show = match args.get("show") {
+                    None | Some(serde_json::Value::Null) => {
+                        if page_id.is_some() {
+                            "page"
+                        } else {
+                            return Err(McpError::InvalidParams(
+                                "Missing page_id: give the static page to show, or show 'posts' to show the latest posts".to_string(),
+                            ));
+                        }
+                    }
+                    Some(serde_json::Value::String(show)) if show == "page" || show == "posts" => {
+                        show.as_str()
+                    }
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "show must be 'page' or 'posts'".to_string(),
+                        ))
+                    }
+                };
+                let text = if show == "page" {
+                    let page_id = page_id
+                        .ok_or_else(|| McpError::InvalidParams("Missing page_id".to_string()))?;
+                    if posts_page_id.is_some() {
+                        return Err(McpError::InvalidParams(
+                            "posts_page_id is used only with show 'posts'".to_string(),
+                        ));
+                    }
+                    let settings = self.set_front_page(page_id).await?;
+                    format!(
+                        "Front page set to static page ID: {} (Show on front: {})",
+                        page_id,
+                        settings.show_on_front.unwrap_or("page".to_string())
+                    )
+                } else {
+                    if page_id.is_some() {
+                        return Err(McpError::InvalidParams(
+                            "page_id is used only with show 'page'; to set the page that lists the posts, use posts_page_id".to_string(),
+                        ));
+                    }
+                    self.set_front_page_to_posts(posts_page_id).await?;
+                    format!(
+                        "Front page set to latest posts{}",
+                        posts_page_id
+                            .map(|id| format!(" (Posts page ID: {id})"))
+                            .unwrap_or_default()
+                    )
+                };
                 Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!(
-                            "Front page set to static page ID: {} (Show on front: {})",
-                            page_id,
-                            settings.show_on_front.unwrap_or("page".to_string())
-                        )
-                    }],
-                    "isError": false
-                }))
-            }
-            "set_front_page_to_posts" => {
-                let args = params.arguments.unwrap_or_default();
-                let posts_page_id = args.get("posts_page_id").and_then(|v| v.as_u64());
-
-                self.set_front_page_to_posts(posts_page_id).await?;
-
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!(
-                            "Front page set to latest posts{}",
-                            if let Some(page_id) = posts_page_id {
-                                format!(" (Posts page ID: {})", page_id)
-                            } else {
-                                String::new()
-                            }
-                        )
-                    }],
+                    "content": [{"type": "text", "text": text}],
                     "isError": false
                 }))
             }
             _ => Err(McpError::ToolNotFound(params.name)),
         }
+    }
+}
+
+/// 項目のツールの`taxonomy`（#876）。タクソノミーの名前か`rest_base`
+/// （`category`・`post_tag`・`categories`・`tags`、`get_taxonomies`の
+/// カスタムのもの）
+fn taxonomy_arg(args: &HashMap<String, serde_json::Value>) -> Result<&str, McpError> {
+    match args.get("taxonomy") {
+        Some(serde_json::Value::String(taxonomy)) if !taxonomy.trim().is_empty() => {
+            Ok(taxonomy.trim())
+        }
+        None | Some(serde_json::Value::Null) => Err(McpError::InvalidParams(
+            "Missing taxonomy: 'category', 'post_tag', or a taxonomy from get_taxonomies"
+                .to_string(),
+        )),
+        Some(_) => Err(McpError::InvalidParams(
+            "taxonomy must be a taxonomy name such as 'category' or 'post_tag'".to_string(),
+        )),
+    }
+}
+
+/// 項目のツールの、名前のほかの値（#876）
+fn term_fields_arg(args: &HashMap<String, serde_json::Value>) -> TermFields<'_> {
+    TermFields {
+        name: None,
+        description: args.get("description").and_then(|v| v.as_str()),
+        parent: args.get("parent").and_then(|v| v.as_u64()),
+        slug: args.get("slug").and_then(|v| v.as_str()),
+    }
+}
+
+/// `create_post`の`youtube_urls`・`social_urls`（#876）。URLの文字列の配列
+fn embed_urls_arg<'a>(
+    args: &'a HashMap<String, serde_json::Value>,
+    name: &str,
+) -> Result<Vec<&'a str>, McpError> {
+    match args.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| McpError::InvalidParams(format!("{name} must be URL strings")))
+            })
+            .collect(),
+        Some(_) => Err(McpError::InvalidParams(format!(
+            "{name} must be an array of URLs"
+        ))),
     }
 }

@@ -149,6 +149,40 @@ pub(super) fn term_ids_arg(
     }
 }
 
+/// WordPressのREST API（`/wp/v2/`）で、タクソノミーの項目でない経路
+/// （PR #877のレビュー）。タクソノミーの`rest_base`がこれなら使わない
+const NON_TERM_ROUTES: &[&str] = &[
+    "posts",
+    "pages",
+    "media",
+    "users",
+    "comments",
+    "settings",
+    "types",
+    "statuses",
+    "taxonomies",
+    "search",
+    "blocks",
+    "block-types",
+    "block-renderer",
+    "block-directory",
+    "themes",
+    "plugins",
+    "sidebars",
+    "widgets",
+    "widget-types",
+    "menu-items",
+    "menu-locations",
+    "navigation",
+    "templates",
+    "template-parts",
+    "global-styles",
+    "font-families",
+    "font-collections",
+    "pattern-directory",
+    "block-patterns",
+];
+
 impl WordPressHandler {
     /// `terms`のタクソノミーが、投稿タイプに登録されているかを確かめる（#684）。
     /// WordPressは登録されていないタクソノミーの項目を黙って無視するため、
@@ -413,15 +447,22 @@ impl WordPressHandler {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    /// タクソノミーの項目の一覧（#642）。`taxonomy`は、タクソノミーの名前か
-    /// `rest_base`。サイトの`/wp/v2/taxonomies`で、`wp/v2`の場所を確かめる。
-    /// 名前と`rest_base`が別々のタクソノミーに合うときは、`rest_base`の合う方を
-    /// 読む（#774。`terms`の鍵も`rest_base`で、`rest_base`は重ならないので、
-    /// どのタクソノミーも`rest_base`で選べる）。応答の先に出た方を黙って選ばない
-    pub(super) async fn get_terms(
+    /// タクソノミーの名前か`rest_base`から、`/wp/v2`での`rest_base`と、
+    /// 階層があるかを決める（#642、#876）。カテゴリー（`category`・
+    /// `categories`）とタグ（`post_tag`・`tags`）は、サイトに聞かずに決める。
+    /// ほかは、サイトの`/wp/v2/taxonomies`で確かめる。名前と`rest_base`が
+    /// 別々のタクソノミーに合うときは、`rest_base`の合う方を選ぶ（#774。
+    /// `terms`の鍵も`rest_base`で、`rest_base`は重ならないので、どの
+    /// タクソノミーも`rest_base`で選べる）。応答の先に出た方を黙って選ばない
+    pub(super) async fn resolve_taxonomy(
         &self,
         taxonomy: &str,
-    ) -> Result<Vec<serde_json::Value>, McpError> {
+    ) -> Result<(String, bool), McpError> {
+        match taxonomy {
+            "category" | "categories" => return Ok(("categories".to_string(), true)),
+            "post_tag" | "tags" => return Ok(("tags".to_string(), false)),
+            _ => {}
+        }
         if !is_slug(taxonomy) {
             return Err(McpError::InvalidParams(format!(
                 "taxonomy '{}' is not a taxonomy name",
@@ -431,7 +472,7 @@ impl WordPressHandler {
         let taxonomies: serde_json::Map<String, serde_json::Value> = self
             .fetch_json(&format!("{}/wp-json/wp/v2/taxonomies", self.base_url), None)
             .await?;
-        let in_wp_v2: Vec<(&String, &str)> = taxonomies
+        let in_wp_v2: Vec<(&String, &str, bool)> = taxonomies
             .iter()
             .filter_map(|(slug, info)| {
                 let base = info.get("rest_base").and_then(|b| b.as_str())?;
@@ -439,19 +480,56 @@ impl WordPressHandler {
                     .get("rest_namespace")
                     .and_then(|n| n.as_str())
                     .unwrap_or("wp/v2");
-                (namespace == "wp/v2" && is_slug(base)).then_some((slug, base))
+                let hierarchical = info
+                    .get("hierarchical")
+                    .and_then(|h| h.as_bool())
+                    .unwrap_or(false);
+                (namespace == "wp/v2" && is_slug(base)).then_some((slug, base, hierarchical))
             })
             .collect();
-        let rest_base = in_wp_v2
+        let (base, hierarchical) = in_wp_v2
             .iter()
-            .find(|(_, base)| *base == taxonomy)
-            .or_else(|| in_wp_v2.iter().find(|(slug, _)| *slug == taxonomy))
-            .map(|(_, base)| base.to_string())
+            .find(|(_, base, _)| *base == taxonomy)
+            .or_else(|| in_wp_v2.iter().find(|(slug, _, _)| *slug == taxonomy))
+            .map(|(_, base, hierarchical)| (*base, *hierarchical))
             .ok_or_else(|| {
                 McpError::InvalidParams(format!(
                     "taxonomy '{taxonomy}' was not found under /wp/v2 of the site's REST API (see get_taxonomies)"
                 ))
             })?;
+        // 項目を作る・変える・消す先の経路は、そのタクソノミーだけのものに
+        // 限る。2つのタクソノミーが同じ`rest_base`を名乗るときや、`rest_base`が
+        // 投稿タイプ・ユーザー等の経路のときは、どれの項目か決まらないので断る
+        // （PR #877のレビュー）
+        let sharing = in_wp_v2.iter().filter(|(_, b, _)| *b == base).count();
+        // 投稿タイプと同じ経路（`/wp/v2/types`の`rest_base`）も、そのタクソノミー
+        // だけのものではない。項目を消すつもりで、投稿を消してしまう
+        let types: serde_json::Map<String, serde_json::Value> = self
+            .fetch_json(&format!("{}/wp-json/wp/v2/types", self.base_url), None)
+            .await?;
+        let used_by_post_type = types.values().any(|info| {
+            info.get("rest_base").and_then(|b| b.as_str()) == Some(base)
+                && info
+                    .get("rest_namespace")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("wp/v2")
+                    == "wp/v2"
+        });
+        if sharing > 1 || used_by_post_type || NON_TERM_ROUTES.contains(&base) {
+            return Err(McpError::InvalidParams(format!(
+                "taxonomy '{taxonomy}' uses the REST route /wp/v2/{base}, which is not its own (another taxonomy, a post type or WordPress itself uses it), so mcp-rs does not use it"
+            )));
+        }
+        Ok((base.to_string(), hierarchical))
+    }
+
+    /// タクソノミーの項目の一覧（#642）。`taxonomy`は、タクソノミーの名前か
+    /// `rest_base`（`resolve_taxonomy`）。返すのは`rest_base`と項目
+    pub(super) async fn get_terms(
+        &self,
+        taxonomy: &str,
+    ) -> Result<(String, Vec<serde_json::Value>), McpError> {
+        let (rest_base, _) = self.resolve_taxonomy(taxonomy).await?;
         let (items, _total) = self
             .fetch_all_pages(|page| {
                 format!(
@@ -460,21 +538,77 @@ impl WordPressHandler {
                 )
             })
             .await?;
-        Ok(items)
+        Ok((rest_base, items))
+    }
+
+    /// 項目を作る（#876。以前の`create_category`・`create_tag`）。`parent`は、
+    /// 階層のあるタクソノミー（カテゴリー等）だけで使える
+    pub(super) async fn create_term(
+        &self,
+        taxonomy: &str,
+        fields: TermFields<'_>,
+    ) -> Result<(String, serde_json::Value), McpError> {
+        let (rest_base, hierarchical) = self.resolve_taxonomy(taxonomy).await?;
+        let body = fields.body(&rest_base, hierarchical)?;
+        let url = format!("{}/wp-json/wp/v2/{}", self.base_url, rest_base);
+        let mut request = self.client.post(&url).json(&body);
+        if let (Some(username), Some(password)) = (&self.username, &self.password) {
+            request = request.basic_auth(username, Some(password));
+        }
+        info!("Creating a term in {}", rest_base);
+        let term = self.execute_request_with_retry(request).await?;
+        Ok((rest_base, term))
+    }
+
+    /// 項目を変える（#876。以前の`update_category`・`update_tag`）。渡した
+    /// 項目だけを変える
+    pub(super) async fn update_term(
+        &self,
+        taxonomy: &str,
+        term_id: u64,
+        fields: TermFields<'_>,
+    ) -> Result<(String, serde_json::Value), McpError> {
+        let (rest_base, hierarchical) = self.resolve_taxonomy(taxonomy).await?;
+        let body = fields.body(&rest_base, hierarchical)?;
+        let url = format!("{}/wp-json/wp/v2/{}/{}", self.base_url, rest_base, term_id);
+        let mut request = self.client.put(&url).json(&body);
+        if let (Some(username), Some(password)) = (&self.username, &self.password) {
+            request = request.basic_auth(username, Some(password));
+        }
+        info!("Updating term {} in {}", term_id, rest_base);
+        let term = self.execute_request_with_retry(request).await?;
+        Ok((rest_base, term))
+    }
+
+    /// 項目を消す（#876。以前の`delete_category`・`delete_tag`）。項目には
+    /// ゴミ箱が無いので、WordPressは`force`が真のときだけ消す
+    pub(super) async fn delete_term(
+        &self,
+        taxonomy: &str,
+        term_id: u64,
+        force: bool,
+    ) -> Result<String, McpError> {
+        let (rest_base, _) = self.resolve_taxonomy(taxonomy).await?;
+        let url = format!("{}/wp-json/wp/v2/{}/{}", self.base_url, rest_base, term_id);
+        let mut request = self.client.delete(&url);
+        if force {
+            request = request.query(&[("force", "true")]);
+        }
+        if let (Some(username), Some(password)) = (&self.username, &self.password) {
+            request = request.basic_auth(username, Some(password));
+        }
+        info!(
+            "Deleting term {} in {} (force: {})",
+            term_id, rest_base, force
+        );
+        let _: serde_json::Value = self.execute_request_with_retry(request).await?;
+        Ok(rest_base)
     }
 
     /// Get all categories
     pub async fn get_categories(&self) -> Result<Vec<WordPressCategory>, McpError> {
-        info!("Fetching WordPress categories");
-        let (items, _total) = self
-            .fetch_all_pages(|page| {
-                format!(
-                    "{}/wp-json/wp/v2/categories?per_page=100&page={}",
-                    self.base_url, page
-                )
-            })
-            .await?;
-        Ok(items)
+        let (_, items) = self.get_terms("categories").await?;
+        term_items(items)
     }
 
     /// Create a new category
@@ -485,31 +619,13 @@ impl WordPressHandler {
         parent: Option<u64>,
         slug: Option<&str>,
     ) -> Result<WordPressCategory, McpError> {
-        let url = format!("{}/wp-json/wp/v2/categories", self.base_url);
-
-        let mut category_data = serde_json::json!({ "name": name });
-
-        if let Some(desc) = description {
-            category_data["description"] = serde_json::Value::String(desc.to_string());
-        }
-
-        if let Some(parent_id) = parent {
-            category_data["parent"] =
-                serde_json::Value::Number(serde_json::Number::from(parent_id));
-        }
-
-        if let Some(slug) = slug {
-            category_data["slug"] = serde_json::Value::String(slug.to_string());
-        }
-
-        let mut request = self.client.post(&url).json(&category_data);
-
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
-        }
-
-        info!("Creating category: {}", name);
-        self.execute_request_with_retry(request).await
+        let fields = TermFields {
+            name: Some(name),
+            description,
+            parent,
+            slug,
+        };
+        term_item(self.create_term("categories", fields).await?.1)
     }
 
     /// Update an existing category
@@ -521,82 +637,25 @@ impl WordPressHandler {
         parent: Option<u64>,
         slug: Option<&str>,
     ) -> Result<WordPressCategory, McpError> {
-        let url = format!("{}/wp-json/wp/v2/categories/{}", self.base_url, category_id);
-
-        let mut update_data = serde_json::Map::new();
-
-        if let Some(name) = name {
-            update_data.insert(
-                "name".to_string(),
-                serde_json::Value::String(name.to_string()),
-            );
-        }
-
-        if let Some(desc) = description {
-            update_data.insert(
-                "description".to_string(),
-                serde_json::Value::String(desc.to_string()),
-            );
-        }
-
-        if let Some(parent_id) = parent {
-            update_data.insert(
-                "parent".to_string(),
-                serde_json::Value::Number(serde_json::Number::from(parent_id)),
-            );
-        }
-
-        if let Some(slug) = slug {
-            update_data.insert(
-                "slug".to_string(),
-                serde_json::Value::String(slug.to_string()),
-            );
-        }
-
-        let mut request = self.client.put(&url).json(&update_data);
-
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
-        }
-
-        info!("Updating category: {}", category_id);
-        self.execute_request_with_retry(request).await
+        let fields = TermFields {
+            name,
+            description,
+            parent,
+            slug,
+        };
+        term_item(self.update_term("categories", category_id, fields).await?.1)
     }
 
     /// Delete a category
-    pub async fn delete_category(
-        &self,
-        category_id: u64,
-        force: bool,
-    ) -> Result<serde_json::Value, McpError> {
-        let url = format!("{}/wp-json/wp/v2/categories/{}", self.base_url, category_id);
-
-        let mut request = self.client.delete(&url);
-
-        if force {
-            request = request.query(&[("force", "true")]);
-        }
-
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
-        }
-
-        info!("Deleting category: {} (force: {})", category_id, force);
-        self.execute_request_with_retry(request).await
+    pub async fn delete_category(&self, category_id: u64, force: bool) -> Result<(), McpError> {
+        self.delete_term("categories", category_id, force).await?;
+        Ok(())
     }
 
     /// Get all tags
     pub async fn get_tags(&self) -> Result<Vec<WordPressTag>, McpError> {
-        info!("Fetching WordPress tags");
-        let (items, _total) = self
-            .fetch_all_pages(|page| {
-                format!(
-                    "{}/wp-json/wp/v2/tags?per_page=100&page={}",
-                    self.base_url, page
-                )
-            })
-            .await?;
-        Ok(items)
+        let (_, items) = self.get_terms("tags").await?;
+        term_items(items)
     }
 
     /// Create a new tag
@@ -606,26 +665,13 @@ impl WordPressHandler {
         description: Option<&str>,
         slug: Option<&str>,
     ) -> Result<WordPressTag, McpError> {
-        let url = format!("{}/wp-json/wp/v2/tags", self.base_url);
-
-        let mut tag_data = serde_json::json!({ "name": name });
-
-        if let Some(desc) = description {
-            tag_data["description"] = serde_json::Value::String(desc.to_string());
-        }
-
-        if let Some(slug) = slug {
-            tag_data["slug"] = serde_json::Value::String(slug.to_string());
-        }
-
-        let mut request = self.client.post(&url).json(&tag_data);
-
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
-        }
-
-        info!("Creating tag: {}", name);
-        self.execute_request_with_retry(request).await
+        let fields = TermFields {
+            name: Some(name),
+            description,
+            parent: None,
+            slug,
+        };
+        term_item(self.create_term("tags", fields).await?.1)
     }
 
     /// Update an existing tag
@@ -636,62 +682,69 @@ impl WordPressHandler {
         description: Option<&str>,
         slug: Option<&str>,
     ) -> Result<WordPressTag, McpError> {
-        let url = format!("{}/wp-json/wp/v2/tags/{}", self.base_url, tag_id);
-
-        let mut update_data = serde_json::Map::new();
-
-        if let Some(name) = name {
-            update_data.insert(
-                "name".to_string(),
-                serde_json::Value::String(name.to_string()),
-            );
-        }
-
-        if let Some(desc) = description {
-            update_data.insert(
-                "description".to_string(),
-                serde_json::Value::String(desc.to_string()),
-            );
-        }
-
-        if let Some(slug) = slug {
-            update_data.insert(
-                "slug".to_string(),
-                serde_json::Value::String(slug.to_string()),
-            );
-        }
-
-        let mut request = self.client.put(&url).json(&update_data);
-
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
-        }
-
-        info!("Updating tag: {}", tag_id);
-        self.execute_request_with_retry(request).await
+        let fields = TermFields {
+            name,
+            description,
+            parent: None,
+            slug,
+        };
+        term_item(self.update_term("tags", tag_id, fields).await?.1)
     }
 
     /// Delete a tag
-    pub async fn delete_tag(
-        &self,
-        tag_id: u64,
-        force: bool,
-    ) -> Result<serde_json::Value, McpError> {
-        let url = format!("{}/wp-json/wp/v2/tags/{}", self.base_url, tag_id);
-
-        let mut request = self.client.delete(&url);
-
-        if force {
-            request = request.query(&[("force", "true")]);
-        }
-
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
-        }
-
-        info!("Deleting tag: {} (force: {})", tag_id, force);
-        self.execute_request_with_retry(request).await
+    pub async fn delete_tag(&self, tag_id: u64, force: bool) -> Result<(), McpError> {
+        self.delete_term("tags", tag_id, force).await?;
+        Ok(())
     }
+}
+
+/// 項目を作る・変えるときに送る値（#876）
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct TermFields<'a> {
+    pub(super) name: Option<&'a str>,
+    pub(super) description: Option<&'a str>,
+    pub(super) parent: Option<u64>,
+    pub(super) slug: Option<&'a str>,
+}
+
+impl TermFields<'_> {
+    /// 送る本文。階層の無いタクソノミー（タグ等）に`parent`を渡したら断る
+    /// （WordPressは黙って無視するので、付けたつもりにさせない）
+    fn body(&self, rest_base: &str, hierarchical: bool) -> Result<serde_json::Value, McpError> {
+        if self.parent.is_some() && !hierarchical {
+            return Err(McpError::InvalidParams(format!(
+                "{rest_base} has no hierarchy, so parent cannot be used"
+            )));
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(name) = self.name {
+            body.insert("name".to_string(), serde_json::json!(name));
+        }
+        if let Some(description) = self.description {
+            body.insert("description".to_string(), serde_json::json!(description));
+        }
+        if let Some(parent) = self.parent {
+            body.insert("parent".to_string(), serde_json::json!(parent));
+        }
+        if let Some(slug) = self.slug {
+            body.insert("slug".to_string(), serde_json::json!(slug));
+        }
+        Ok(serde_json::Value::Object(body))
+    }
+}
+
+fn term_item<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, McpError> {
+    serde_json::from_value(value).map_err(|e| {
+        McpError::ExternalApi(format!(
+            "WordPress returned a term that cannot be read: {e}"
+        ))
+    })
+}
+
+fn term_items<T: serde::de::DeserializeOwned>(
+    values: Vec<serde_json::Value>,
+) -> Result<Vec<T>, McpError> {
+    values.into_iter().map(term_item).collect()
 }
 
 #[cfg(test)]
@@ -1184,6 +1237,11 @@ mod tests {
                 r#"{"product_cat":{"name":"Product categories","rest_base":"product_cat","rest_namespace":"wp/v2"}}"#.to_string(),
             ),
             (
+                "/wp-json/wp/v2/types",
+                "200 OK",
+                r#"{"post":{"rest_base":"posts","rest_namespace":"wp/v2"}}"#.to_string(),
+            ),
+            (
                 "/wp-json/wp/v2/product_cat?per_page=100&page=1",
                 "200 OK\r\nX-WP-Total: 1\r\nX-WP-TotalPages: 1",
                 r#"[{"id":12,"name":"食器","slug":"dishes","parent":0,"count":3}]"#.to_string(),
@@ -1224,6 +1282,11 @@ mod tests {
                 "/wp-json/wp/v2/taxonomies",
                 "200 OK",
                 r#"{"topics":{"name":"Book topics","rest_base":"book-topics"},"genre":{"name":"Genres","rest_base":"topics"}}"#.to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/types",
+                "200 OK",
+                r#"{"post":{"rest_base":"posts","rest_namespace":"wp/v2"}}"#.to_string(),
             ),
             (
                 "/wp-json/wp/v2/topics?per_page=100&page=1",
@@ -1412,7 +1475,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 8, "{checked}");
+        assert!(checked >= 6, "{checked}");
     }
 
     /// `categories`と`terms.categories`のように、同じ分類を2つの引数で
@@ -1646,4 +1709,249 @@ mod tests {
     }
 
     // ---- PR #763のレビュー ----
+
+    // ---- #876: カテゴリー・タグのツールを、項目のツールにまとめる ----
+
+    fn term_json(id: u64, name: &str) -> String {
+        serde_json::json!({"id": id, "name": name, "slug": "s", "parent": 0, "count": 2, "description": "説明"})
+            .to_string()
+    }
+
+    /// `taxonomy`で、カテゴリー・タグ・カスタムのタクソノミーを選ぶ
+    #[tokio::test]
+    async fn test_term_tools_choose_the_taxonomy() {
+        let taxonomies = serde_json::json!({
+            "product_cat": {"rest_base": "product_cat", "rest_namespace": "wp/v2", "hierarchical": true},
+            "product_tag": {"rest_base": "product_tag", "rest_namespace": "wp/v2", "hierarchical": false},
+            "shared_a": {"rest_base": "shared", "rest_namespace": "wp/v2", "hierarchical": false},
+            "shared_b": {"rest_base": "shared", "rest_namespace": "wp/v2", "hierarchical": false},
+            "people": {"rest_base": "users", "rest_namespace": "wp/v2", "hierarchical": false},
+            "genre": {"rest_base": "books", "rest_namespace": "wp/v2", "hierarchical": false},
+            "nav_menu": {"rest_base": "menus", "rest_namespace": "wp/v2", "hierarchical": false}
+        })
+        .to_string();
+        let (base, captured) = spawn_routing_capturing_server(vec![
+            ("/wp-json/wp/v2/taxonomies", taxonomies),
+            (
+                "/wp-json/wp/v2/types",
+                serde_json::json!({"book": {"rest_base": "books", "rest_namespace": "wp/v2"}})
+                    .to_string(),
+            ),
+            ("/wp-json/wp/v2/menus", term_json(9, "main")),
+            ("/wp-json/wp/v2/categories", term_json(5, "ニュース")),
+            ("/wp-json/wp/v2/tags", term_json(6, "rust")),
+            ("/wp-json/wp/v2/product_cat", term_json(7, "靴")),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        for (tool, args, expected_request, expected_text) in [
+            (
+                "create_term",
+                serde_json::json!({"taxonomy": "category", "name": "ニュース", "parent": 3}),
+                "POST /wp-json/wp/v2/categories",
+                "Created term 'ニュース' in categories with ID: 5",
+            ),
+            (
+                "update_term",
+                serde_json::json!({"taxonomy": "post_tag", "term_id": 6, "name": "rust"}),
+                "PUT /wp-json/wp/v2/tags/6",
+                "Updated term ID 6 in tags to 'rust'",
+            ),
+            (
+                "update_term",
+                serde_json::json!({"taxonomy": "nav_menu", "term_id": 9, "name": "main"}),
+                "PUT /wp-json/wp/v2/menus/9",
+                "Updated term ID 9 in menus to 'main'",
+            ),
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "product_cat", "term_id": 7, "force": true}),
+                "DELETE /wp-json/wp/v2/product_cat/7?force=true",
+                "Deleted term ID 7 from product_cat (force: true)",
+            ),
+        ] {
+            captured.lock().await.clear();
+            let result = call_tool_with(&handler, tool, args).await.unwrap();
+            assert_eq!(tool_text(&result), expected_text, "{tool}");
+            let requests = captured.lock().await;
+            let request = requests.last().unwrap();
+            assert_eq!(request.0, expected_request, "{tool}");
+        }
+        // 送る本文は、渡した値だけ
+        captured.lock().await.clear();
+        call_tool_with(
+            &handler,
+            "create_term",
+            serde_json::json!({"taxonomy": "categories", "name": "a", "parent": 3, "slug": "a-1"}),
+        )
+        .await
+        .unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"name": "a", "parent": 3, "slug": "a-1"})
+        );
+
+        // 一覧は、説明も返す
+        let result = call_tool_with(
+            &handler,
+            "get_terms",
+            serde_json::json!({"taxonomy": "post_tag"}),
+        )
+        .await;
+        // 1件の項目を返すサーバーなので、一覧としては読めない
+        assert!(result.is_err());
+
+        // 階層の無いタクソノミーに、親は付けられない
+        for (taxonomy, message) in [
+            ("post_tag", "tags has no hierarchy"),
+            ("product_tag", "product_tag has no hierarchy"),
+        ] {
+            let result = call_tool_with(
+                &handler,
+                "create_term",
+                serde_json::json!({"taxonomy": taxonomy, "name": "x", "parent": 1}),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
+                "{taxonomy}: {result:?}"
+            );
+        }
+        for (tool, args, message) in [
+            (
+                "create_term",
+                serde_json::json!({"name": "x"}),
+                "Missing taxonomy",
+            ),
+            (
+                "create_term",
+                serde_json::json!({"taxonomy": 1, "name": "x"}),
+                "taxonomy must be",
+            ),
+            (
+                "create_term",
+                serde_json::json!({"taxonomy": "category"}),
+                "Missing name",
+            ),
+            (
+                "update_term",
+                serde_json::json!({"taxonomy": "category"}),
+                "Missing term_id",
+            ),
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "category", "term_id": 0}),
+                "term_id",
+            ),
+            (
+                "create_term",
+                serde_json::json!({"taxonomy": "no_such", "name": "x"}),
+                "taxonomy 'no_such' was not found",
+            ),
+            // 経路がそのタクソノミーだけのものでなければ、書き換えない
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "shared_a", "term_id": 1, "force": true}),
+                "/wp/v2/shared, which is not its own",
+            ),
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "people", "term_id": 1, "force": true}),
+                "/wp/v2/users, which is not its own",
+            ),
+            // 投稿タイプと同じ経路では、項目のつもりで投稿を消してしまう
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "genre", "term_id": 1, "force": true}),
+                "/wp/v2/books, which is not its own",
+            ),
+        ] {
+            let result = call_tool_with(&handler, tool, args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
+                "{tool} {args}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_terms_lists_descriptions() {
+        let terms = serde_json::json!([
+            {"id": 5, "name": "ニュース", "slug": "%e3%83%8b", "parent": 0, "count": 2, "description": "お知らせ"},
+            {"id": 6, "name": "b", "slug": "b", "parent": 5, "count": 0, "description": ""}
+        ])
+        .to_string();
+        let base = spawn_routing_server(vec![("/wp-json/wp/v2/categories", "200 OK", terms)]).await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "get_terms",
+            serde_json::json!({"taxonomy": "category"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tool_text(&result),
+            "Found 2 terms in categories:\nID 5: ニュース (slug: ニ, parent: 0, posts: 2) - お知らせ\nID 6: b (slug: b, parent: 5, posts: 0)"
+        );
+    }
+
+    /// 前の版の名前は、決まったタクソノミーで、今のツールとして動く。渡した
+    /// `taxonomy`で、ほかのタクソノミーを変えさせない
+    #[tokio::test]
+    async fn test_previous_term_tool_names_keep_their_taxonomy() {
+        let (base, captured) = spawn_routing_capturing_server(vec![
+            ("/wp-json/wp/v2/categories", term_json(5, "c")),
+            ("/wp-json/wp/v2/tags", term_json(6, "t")),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        for (tool, args, expected_request, note) in [
+            (
+                "create_tag",
+                serde_json::json!({"name": "t", "taxonomy": "category", "parent": 3}),
+                "POST /wp-json/wp/v2/tags",
+                "Use create_term instead, with taxonomy 'post_tag'",
+            ),
+            (
+                "update_category",
+                serde_json::json!({"category_id": 5, "name": "c"}),
+                "PUT /wp-json/wp/v2/categories/5",
+                "Use update_term instead, with taxonomy 'category' and term_id in place of category_id",
+            ),
+            (
+                "delete_tag",
+                serde_json::json!({"tag_id": 6, "force": true, "term_id": 99}),
+                "DELETE /wp-json/wp/v2/tags/6?force=true",
+                "Use delete_term instead, with taxonomy 'post_tag' and term_id in place of tag_id",
+            ),
+        ] {
+            captured.lock().await.clear();
+            let result = call_tool_with(&handler, tool, args).await.unwrap();
+            let text = tool_text(&result);
+            assert!(
+                text.ends_with(&format!(
+                    "Note: the tool {tool} will be removed in the next version of mcp-rs. {note}"
+                )),
+                "{text}"
+            );
+            assert_eq!(captured.lock().await.last().unwrap().0, expected_request);
+        }
+        // 前の版のcreate_tagは、親を受け付けなかった
+        captured.lock().await.clear();
+        call_tool_with(
+            &handler,
+            "create_tag",
+            serde_json::json!({"name": "t", "parent": 3}),
+        )
+        .await
+        .unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
+        assert_eq!(sent, serde_json::json!({"name": "t"}));
+        assert_eq!(current_tool_name("get_categories"), Some("get_terms"));
+        assert_eq!(current_tool_name("get_tags"), Some("get_terms"));
+    }
 }

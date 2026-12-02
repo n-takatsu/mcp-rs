@@ -191,6 +191,28 @@ impl WordPressHandler {
             .collect()
     }
 
+    /// 本文の後ろに、動画とSNSの埋め込みを足す（#876）。動画のIDを取り
+    /// 出せないURL・対応しないSNSのURLは足さない（`skipped_embed_urls`で
+    /// 応答に出す）。SNSのURLは、WordPressのoEmbedが埋め込みにする
+    pub(super) fn content_with_embeds(
+        content: &str,
+        youtube_urls: &[&str],
+        social_urls: &[&str],
+    ) -> String {
+        let mut full_content = content.to_string();
+        for url in youtube_urls {
+            if let Some(embed) = Self::youtube_embed_for_url(url) {
+                full_content.push_str(&format!("\n\n{}", embed));
+            }
+        }
+        for url in social_urls {
+            if Self::validate_social_url(url).is_some() {
+                full_content.push_str(&format!("\n\n{}", url));
+            }
+        }
+        full_content
+    }
+
     // Create post with embedded content (YouTube, social media)
     pub async fn create_post_with_embeds(
         &self,
@@ -200,22 +222,7 @@ impl WordPressHandler {
         social_urls: Vec<&str>,
         params: Option<PostCreateParams>,
     ) -> Result<WordPressPost, McpError> {
-        let mut full_content = content.to_string();
-
-        // Add YouTube embeds
-        // 動画のIDを取り出せないURLは足さない（`skipped_embed_urls`で応答に出す）
-        for url in youtube_urls {
-            if let Some(embed) = Self::youtube_embed_for_url(url) {
-                full_content.push_str(&format!("\n\n{}", embed));
-            }
-        }
-
-        // Add social media embeds (WordPress oEmbed will handle these)
-        for url in social_urls {
-            if Self::validate_social_url(url).is_some() {
-                full_content.push_str(&format!("\n\n{}", url));
-            }
-        }
+        let full_content = Self::content_with_embeds(content, &youtube_urls, &social_urls);
 
         // Create post with the enhanced content
         if let Some(mut post_params) = params {

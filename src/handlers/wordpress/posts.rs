@@ -221,24 +221,6 @@ pub(super) fn with_allowed_post_types(tool: &mut Tool, allowed: &[String]) {
     if allowed.is_empty() {
         return;
     }
-    // get_postsは、カスタム投稿タイプを許したときだけ`post_type`を持つ
-    if tool.name == "get_posts" {
-        if let Some(properties) = tool
-            .input_schema
-            .get_mut("properties")
-            .and_then(|p| p.as_object_mut())
-        {
-            properties.insert(
-                "post_type".to_string(),
-                serde_json::json!({
-                    "type": "string",
-                    "enum": ["post"],
-                    "description": "Post type to list. Defaults to 'post'.",
-                    "default": "post"
-                }),
-            );
-        }
-    }
     let Some(post_type) = tool
         .input_schema
         .get_mut("properties")
@@ -1362,7 +1344,7 @@ mod tests {
     async fn test_post_tools_declare_slug_argument() {
         let handler = handler_for_local_server("http://127.0.0.1:1".to_string());
         let tools = handler.list_tools().await.unwrap();
-        for name in ["create_post", "create_post_with_embeds", "update_post"] {
+        for name in ["create_post", "update_post"] {
             let tool = tools.iter().find(|t| t.name == name).unwrap();
             assert_eq!(
                 tool.input_schema["properties"]["slug"]["type"],
@@ -1459,15 +1441,12 @@ mod tests {
             .list_tools()
             .await
             .unwrap();
-        for name in ["create_post", "create_post_with_embeds"] {
-            let tool = tools.iter().find(|t| t.name == name).unwrap();
-            assert_eq!(
-                tool.input_schema["properties"]["status"]["default"],
-                serde_json::json!("draft"),
-                "{} should default to draft",
-                name
-            );
-        }
+        let tool = tools.iter().find(|t| t.name == "create_post").unwrap();
+        assert_eq!(
+            tool.input_schema["properties"]["status"]["default"],
+            serde_json::json!("draft"),
+            "create_post should default to draft"
+        );
     }
 
     // ---- #625: 既存の投稿を予約投稿にする ----
@@ -2001,5 +1980,249 @@ mod tests {
             "{}",
             tool_text(&result)
         );
+    }
+
+    // ---- #876: 一覧・トップページ・埋め込みのツールをまとめる ----
+
+    /// `get_posts`の`post_type`で、固定ページと、投稿と固定ページの全部を読む
+    #[tokio::test]
+    async fn test_get_posts_lists_pages_and_all() {
+        let (base, captured) = spawn_routing_capturing_server(vec![
+            ("/wp-json/wp/v2/pages", posts_page(&[3])),
+            ("/wp-json/wp/v2/posts", posts_page(&[1, 2])),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "get_posts",
+            serde_json::json!({"post_type": "page", "orderby": "menu_order", "per_page": 5}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tool_text(&result).starts_with("Found 1 pages"),
+            "{}",
+            tool_text(&result)
+        );
+        assert!(captured.lock().await.iter().any(|(request, _)| request
+            .starts_with("GET /wp-json/wp/v2/pages?per_page=5&page=1")
+            && request.contains("orderby=menu_order")));
+
+        let result = call_tool_with(
+            &handler,
+            "get_posts",
+            serde_json::json!({"post_type": "all"}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tool_text(&result).starts_with("Found 2 posts and 1 pages:\nPosts:\n"),
+            "{}",
+            tool_text(&result)
+        );
+        // 前の版の名前
+        let result = call_tool_with(
+            &handler,
+            "get_all_content",
+            serde_json::json!({"search": "x"}),
+        )
+        .await
+        .unwrap();
+        assert!(tool_text(&result).starts_with("Found 2 posts and 1 pages"));
+        assert!(tool_text(&result).ends_with("Use get_posts instead, with post_type 'all'"));
+        let result = call_tool_with(&handler, "get_pages", serde_json::json!({"search": "x"}))
+            .await
+            .unwrap();
+        assert!(tool_text(&result).starts_with("Found 1 pages"));
+        // 前の版のget_pagesと同じく、カテゴリー・タグの絞り込みは断る
+        let result = call_tool_with(
+            &handler,
+            "get_pages",
+            serde_json::json!({"categories": [1]}),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains("pages have no")),
+            "{result:?}"
+        );
+
+        for (args, message) in [
+            (
+                serde_json::json!({"post_type": "all", "search": "x"}),
+                "takes no other arguments (not search)",
+            ),
+            (
+                serde_json::json!({"post_type": "page", "tags": [1]}),
+                "pages have no tags",
+            ),
+            (
+                serde_json::json!({"orderby": "menu_order"}),
+                "orderby must be one of",
+            ),
+        ] {
+            let result = call_tool_with(&handler, "get_posts", args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
+                "{args}: {result:?}"
+            );
+        }
+    }
+
+    /// `set_front_page`は、固定ページか最新の投稿かを選ぶ
+    #[tokio::test]
+    async fn test_set_front_page_chooses_page_or_posts() {
+        let settings = serde_json::json!({"show_on_front": "page"}).to_string();
+        let (base, captured) =
+            spawn_routing_capturing_server(vec![("/wp-json/wp/v2/settings", settings)]).await;
+        let handler = handler_for_local_server(base);
+        for (tool, args, expected_body, expected_text) in [
+            (
+                "set_front_page",
+                serde_json::json!({"page_id": 9}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
+                "Front page set to static page ID: 9 (Show on front: page)",
+            ),
+            (
+                "set_front_page",
+                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 4}),
+                "Front page set to latest posts (Posts page ID: 4)",
+            ),
+            (
+                "set_front_page_to_posts",
+                serde_json::json!({"page_id": 9}),
+                serde_json::json!({"show_on_front": "posts"}),
+                "Front page set to latest posts",
+            ),
+        ] {
+            captured.lock().await.clear();
+            let result = call_tool_with(&handler, tool, args).await.unwrap();
+            assert!(
+                tool_text(&result).starts_with(expected_text),
+                "{}",
+                tool_text(&result)
+            );
+            let sent: serde_json::Value =
+                serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
+            assert_eq!(sent, expected_body, "{tool}");
+        }
+        for (args, message) in [
+            (serde_json::json!({}), "Missing page_id"),
+            (serde_json::json!({"show": "page"}), "Missing page_id"),
+            (
+                serde_json::json!({"show": "posts", "page_id": 9}),
+                "page_id is used only with show 'page'",
+            ),
+            (
+                serde_json::json!({"page_id": 9, "posts_page_id": 4}),
+                "posts_page_id is used only with show 'posts'",
+            ),
+            (serde_json::json!({"show": "blog"}), "show must be"),
+        ] {
+            captured.lock().await.clear();
+            let result = call_tool_with(&handler, "set_front_page", args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
+                "{args}: {result:?}"
+            );
+            assert!(captured.lock().await.is_empty());
+        }
+    }
+
+    /// `create_post`は、本文の後ろに動画・SNSを埋め込み、埋め込まなかった
+    /// URLを知らせる。Markdownの本文の後ろにも足す
+    #[tokio::test]
+    async fn test_create_post_embeds_urls() {
+        let (base_url, captured) = spawn_body_capturing_server(post_response_json("hello")).await;
+        let handler = handler_for_local_server(base_url);
+        let result = call_tool_with(
+            &handler,
+            "create_post",
+            serde_json::json!({
+                "title": "t",
+                "content": "本文",
+                "content_format": "markdown",
+                "youtube_urls": ["https://youtu.be/dQw4w9WgXcQ", "https://vimeo.com/1"],
+                "social_urls": ["https://x.com/user/status/1"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tool_text(&result).ends_with("\nNot embedded (unsupported URL): https://vimeo.com/1"),
+            "{}",
+            tool_text(&result)
+        );
+        let sent: serde_json::Value = serde_json::from_str(&captured.lock().await[0]).unwrap();
+        let content = sent["content"].as_str().unwrap();
+        assert!(
+            content.starts_with(
+                "<!-- wp:paragraph -->\n<p>本文</p>\n<!-- /wp:paragraph -->\n\n<iframe"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains("youtube.com/embed/dQw4w9WgXcQ"),
+            "{content}"
+        );
+        assert!(
+            content.ends_with("\n\nhttps://x.com/user/status/1"),
+            "{content}"
+        );
+
+        // 前の版のcreate_advanced_postは、埋め込みの引数を読まなかった
+        captured.lock().await.clear();
+        call_tool_with(
+            &handler,
+            "create_advanced_post",
+            serde_json::json!({"title": "t", "content": "c", "youtube_urls": ["https://youtu.be/dQw4w9WgXcQ"]}),
+        )
+        .await
+        .unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&captured.lock().await[0]).unwrap();
+        assert_eq!(sent["content"], "c");
+
+        let result = call_tool_with(
+            &handler,
+            "create_post",
+            serde_json::json!({"title": "t", "content": "c", "youtube_urls": "https://youtu.be/x"}),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains("youtube_urls must be an array")),
+            "{result:?}"
+        );
+    }
+
+    /// まとめた後のツールの数（#876）
+    #[tokio::test]
+    async fn test_wordpress_tool_count() {
+        let tools = rate_limited_handler(RateLimitConfig::default())
+            .list_tools()
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 31);
+        for old in [
+            "get_categories",
+            "get_tags",
+            "create_category",
+            "update_category",
+            "delete_category",
+            "create_tag",
+            "update_tag",
+            "delete_tag",
+            "get_pages",
+            "get_all_content",
+            "set_front_page_to_posts",
+            "create_post_with_embeds",
+        ] {
+            assert!(tools.iter().all(|t| t.name != old), "{old}");
+            let current = current_tool_name(old).unwrap();
+            assert!(
+                tools.iter().any(|t| t.name == current),
+                "{old} -> {current}"
+            );
+        }
     }
 }

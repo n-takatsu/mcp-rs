@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// 項目のツールの引数`taxonomy`の説明（#876）
+const TAXONOMY_ARGUMENT: &str = "'category' (post categories), 'post_tag' (post tags), or another taxonomy's name or rest_base from get_taxonomies. If it is the name of one taxonomy and the rest_base of another, the one with that rest_base is used";
+
 /// mcp-rsのWordPressのツールの定義。注釈（`annotations`）と、許可した
 /// カスタム投稿タイプの案内は、`list_tools`が付ける
 pub(super) fn tool_definitions() -> Vec<Tool> {
@@ -20,13 +23,19 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_posts".to_string(),
             title: Some("List posts".to_string()),
-            description: "List WordPress posts (or the posts of an allowed custom post type), published ones by default. Use search, categories, tags, author, after and before to narrow them, and get_post to read one post's full content. Any argument other than status (search, a filter, sorting, per_page or page) makes it return one page and the total. With none of them, or with status alone, it returns all posts, but at most 10,000, without the total; on larger sites pass page and per_page and read page after page. The full list is read 100 items at a time, not as one snapshot: if items are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or an item appears twice, but an item can still be missed in rare cases. Each post has its ID, title, status, date, link, slug and excerpt.".to_string(),
+            description: "List WordPress posts, pages (post_type 'page') or the items of an allowed custom post type, published ones by default. Use search, categories, tags, author, after and before to narrow them, and get_post to read one item's full content. post_type 'all' lists every published post and page at once (at most 10,000 of each), for an overview of the whole site, and takes no other argument. Any argument other than status (search, a filter, sorting, per_page or page) makes it return one page and the total. With none of them, or with status alone, it returns all posts, but at most 10,000, without the total; on larger sites pass page and per_page and read page after page. The full list is read 100 items at a time, not as one snapshot: if items are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or an item appears twice, but an item can still be missed in rare cases. Each item has its ID, title, status, date, link, slug and excerpt.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "post_type": {
+                        "type": "string",
+                        "enum": ["post", "page", "all"],
+                        "description": "What to list: 'post' (blog posts, the default), 'page' (static pages such as About), or 'all' (every published post and page, with no other argument).",
+                        "default": "post"
+                    },
                     "status": {
                         "type": "string",
-                        "description": "Which posts to list (optional): 'publish' (default), 'future' (scheduled), 'draft', 'pending', 'private', or 'any'. Several can be given with commas, e.g. 'future,draft'. Other than 'publish', the credentials must be allowed to edit posts"
+                        "description": "Which items to list (optional): 'publish' (default), 'future' (scheduled), 'draft', 'pending', 'private', or 'any'. Several can be given with commas, e.g. 'future,draft'. Other than 'publish', the credentials must be allowed to edit them"
                     },
                     "search": {
                         "type": "string",
@@ -35,62 +44,12 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "categories": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Only posts in any of these category IDs (optional; get_categories lists them)"
+                        "description": "Only posts in any of these category IDs (optional; get_terms with taxonomy 'category' lists them). Pages have no categories"
                     },
                     "tags": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Only posts with any of these tag IDs (optional; get_tags lists them)"
-                    },
-                    "author": {
-                        "type": "number",
-                        "description": "Author user ID (optional)"
-                    },
-                    "after": {
-                        "type": "string",
-                        "description": "Only items published after this date or date-time, ISO8601 in the site's time zone, e.g. '2026-11-01' (optional)"
-                    },
-                    "before": {
-                        "type": "string",
-                        "description": "Only items published before this date or date-time (optional)"
-                    },
-                    "orderby": {
-                        "type": "string",
-                        "enum": ["date", "modified", "title", "id", "slug", "author", "relevance"],
-                        "description": "Sort field (optional, default 'date'). 'relevance' needs search"
-                    },
-                    "order": {
-                        "type": "string",
-                        "enum": ["asc", "desc"],
-                        "description": "Sort order (optional, default 'desc')"
-                    },
-                    "per_page": {
-                        "type": "number",
-                        "description": "Items per page, 1-100 (optional). With any argument other than status, only one page is read (default 20 per page), and the result shows the total"
-                    },
-                    "page": {
-                        "type": "number",
-                        "description": "Page number, from 1 (optional)"
-                    }
-                },
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_pages".to_string(),
-            title: Some("List pages".to_string()),
-            description: "List WordPress pages (static pages such as About or Contact, not blog posts), published ones by default. Use get_posts for posts and get_post with post_type 'page' to read one page's full content. Any argument other than status (search, a filter, sorting, per_page or page) makes it return one page and the total. With none of them, or with status alone, it returns all pages, but at most 10,000, without the total; on larger sites pass page and per_page and read page after page. The full list is read 100 items at a time, not as one snapshot: if items are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or an item appears twice, but an item can still be missed in rare cases. Each page has its ID, title, status, date, link, slug and excerpt.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "status": {
-                        "type": "string",
-                        "description": "Which pages to list (optional): 'publish' (default), 'future', 'draft', 'pending', 'private', or 'any', separated by commas. Other than 'publish', the credentials must be allowed to edit pages"
-                    },
-                    "search": {
-                        "type": "string",
-                        "description": "Keyword to search for in the title and content (optional)"
+                        "description": "Only posts with any of these tag IDs (optional; get_terms with taxonomy 'post_tag' lists them). Pages have no tags"
                     },
                     "author": {
                         "type": "number",
@@ -107,7 +66,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "orderby": {
                         "type": "string",
                         "enum": ["date", "modified", "title", "id", "slug", "author", "relevance", "menu_order"],
-                        "description": "Sort field (optional, default 'date'). 'relevance' needs search"
+                        "description": "Sort field (optional, default 'date'). 'relevance' needs search. 'menu_order' (the page order) is for pages only"
                     },
                     "order": {
                         "type": "string",
@@ -128,20 +87,9 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "get_all_content".to_string(),
-            title: Some("List all posts and pages".to_string()),
-            description: "List the published WordPress posts and the published pages in one call (at most 10,000 of each), for an overview of the whole site. Returns each item's ID, title, status, date, link, slug and excerpt, posts and pages separately. On large sites prefer get_posts or get_pages with search, filters or per_page, which return one page at a time. The full list is read 100 items at a time, not as one snapshot: if items are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or an item appears twice, but an item can still be missed in rare cases.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "get_post".to_string(),
             title: Some("Read a post or page".to_string()),
-            description: "Read one WordPress post, page, or custom post type item by ID, with its full content. Returns the ID, title, status, date, slug, categories, tags, featured image and content. By default the content is the editable source (with Gutenberg block markup), which can be passed back to update_post unchanged. If the credentials cannot edit the item, the content is rendered HTML instead and is labeled so; do not write that back with update_post, because it would replace the blocks. Use get_posts or get_pages to find the ID.".to_string(),
+            description: "Read one WordPress post, page, or custom post type item by ID, with its full content. Returns the ID, title, status, date, slug, categories, tags, featured image and content. By default the content is the editable source (with Gutenberg block markup), which can be passed back to update_post unchanged. If the credentials cannot edit the item, the content is rendered HTML instead and is labeled so; do not write that back with update_post, because it would replace the blocks. Use get_posts to find the ID (post_type 'page' for pages).".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -169,7 +117,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "create_post".to_string(),
             title: Some("Create a post or page".to_string()),
-            description: "Create a WordPress post, page or custom post type item. Only title and content are required. Optionally set categories, tags, terms of custom taxonomies, a featured image (a media ID from upload_media or get_media), SEO meta fields, slug, excerpt, and a publish date for scheduling (status 'future'). It is a draft unless status says otherwise, so nothing is published by accident. To add images or videos by URL as embeds, use create_post_with_embeds. Returns the new item's ID, status and slug.".to_string(),
+            description: "Create a WordPress post, page or custom post type item. Only title and content are required. Optionally set categories, tags, terms of custom taxonomies, a featured image (a media ID from upload_media or get_media), SEO meta fields, slug, excerpt, a publish date for scheduling (status 'future'), and YouTube or social media URLs to embed after the content. It is a draft unless status says otherwise, so nothing is published by accident. Returns the new item's ID, status and slug, and lists any URL that was not embedded.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -210,12 +158,12 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "categories": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Category IDs from get_categories (optional). Without it, WordPress puts a post in the default category. A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
+                        "description": "Category IDs from get_terms with taxonomy 'category' (optional). Without it, WordPress puts a post in the default category. A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
                     },
                     "tags": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Tag IDs from get_tags (optional). A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
+                        "description": "Tag IDs from get_terms with taxonomy 'post_tag' (optional). A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
                     },
                     "featured_media_id": {
                         "type": "number",
@@ -233,6 +181,16 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "excerpt": {
                         "type": "string",
                         "description": "A short summary of the post (optional), shown in post lists and often used as the meta description. If omitted, WordPress makes one from the content. Custom post types without excerpt support do not keep it: the result then says that the excerpt was not saved (posts and pages keep it)"
+                    },
+                    "youtube_urls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "YouTube videos to embed after the content (optional), each as a video player: youtube.com/watch?v=..., youtu.be/..., youtube.com/embed/..., youtube.com/shorts/..., youtube.com/live/... or youtube-nocookie.com/embed/.... Other forms are left out and listed in the result. To embed in the middle of the content, write it into content instead"
+                    },
+                    "social_urls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Social media posts to embed after the content (optional), each on its own line for WordPress to show as an embed: X/Twitter, Instagram posts (instagram.com/p/...), Facebook or TikTok. WordPress itself does not embed Instagram or Facebook (since 5.5.2), so those stay plain links unless the site has a plugin for them. Other URLs are left out and listed in the result"
                     }
                 },
                 "required": ["title", "content"]
@@ -286,16 +244,108 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_terms".to_string(),
             title: Some("List the terms of a taxonomy".to_string()),
-            description: "List the terms of one taxonomy (for example the product categories of a shop): ID, name, slug, parent and number of posts. Use the IDs in the terms argument of create_post and update_post. For the built-in categories and tags, get_categories and get_tags return the same with descriptions.".to_string(),
+            description: "List the terms of one taxonomy, at most 10,000: the post categories ('category'), the post tags ('post_tag'), or a custom taxonomy such as the product categories of a shop. Returns each term's ID, name, slug, parent, number of posts and description. Use the IDs in the categories, tags or terms argument of create_post, update_post and get_posts.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "taxonomy": {
                         "type": "string",
-                        "description": "Taxonomy name or rest_base, from get_taxonomies. If it is the name of one taxonomy and the rest_base of another, the one with that rest_base is read"
+                        "description": TAXONOMY_ARGUMENT
                     }
                 },
                 "required": ["taxonomy"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "create_term".to_string(),
+            title: Some("Create a category, tag or term".to_string()),
+            description: "Create a term in a taxonomy: a post category ('category'), a post tag ('post_tag'), or a term of a custom taxonomy. A category or other hierarchical term can be put under a parent. Fails if a term with the same name already exists (under the same parent): check get_terms first. Returns the new term's ID, to use in the categories, tags or terms argument of the post tools.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "taxonomy": {
+                        "type": "string",
+                        "description": TAXONOMY_ARGUMENT
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Term name"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Term description (optional)"
+                    },
+                    "parent": {
+                        "type": "number",
+                        "description": "Parent term ID (optional; only for hierarchical taxonomies such as categories)"
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Custom slug (optional, e.g. an ASCII slug for non-ASCII names)"
+                    }
+                },
+                "required": ["taxonomy", "name"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "update_term".to_string(),
+            title: Some("Edit a category, tag or term".to_string()),
+            description: "Change a term's name, description, parent or slug: a post category ('category'), a post tag ('post_tag'), or a term of a custom taxonomy. Only the fields given are changed, and WordPress does not change the slug when the name changes. Posts with the term keep it. Returns the term ID and name.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "taxonomy": {
+                        "type": "string",
+                        "description": TAXONOMY_ARGUMENT
+                    },
+                    "term_id": {
+                        "type": "number",
+                        "description": "Term ID to update, from get_terms"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "New name (optional)"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "New description (optional)"
+                    },
+                    "parent": {
+                        "type": "number",
+                        "description": "New parent term ID (optional; only for hierarchical taxonomies such as categories; use 0 to clear)"
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "New slug (optional; WordPress does not auto-update the slug when the name changes)"
+                    }
+                },
+                "required": ["taxonomy", "term_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "delete_term".to_string(),
+            title: Some("Delete a category, tag or term".to_string()),
+            description: "Delete a term permanently: a post category ('category'), a post tag ('post_tag'), or a term of a custom taxonomy. WordPress has no trash for terms, so force must be true. The term is removed from every post that has it; posts that were only in a deleted category are moved to the default category, which itself cannot be deleted. Returns the term ID.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "taxonomy": {
+                        "type": "string",
+                        "description": TAXONOMY_ARGUMENT
+                    },
+                    "term_id": {
+                        "type": "number",
+                        "description": "Term ID to delete, from get_terms"
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Must be true: WordPress has no trash for terms, so they can only be deleted permanently"
+                    }
+                },
+                "required": ["taxonomy", "term_id"]
             }),
             ..Default::default()
         },
@@ -692,180 +742,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "get_categories".to_string(),
-            title: Some("List categories".to_string()),
-            description: "List the post categories of the site (at most 10,000): ID, name, slug, description, parent and number of posts. Use the IDs in the categories argument of the post tools and get_posts. For other taxonomies, use get_taxonomies and get_terms.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "create_category".to_string(),
-            title: Some("Create a category".to_string()),
-            description: "Create a post category, optionally under a parent category. Fails if a category with the same name already exists under the same parent: check get_categories first. Returns the new category's ID, to use in the categories argument of the post tools.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "Category name"
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Category description (optional)"
-                    },
-                    "parent": {
-                        "type": "number",
-                        "description": "Parent category ID (optional)"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "Custom slug (optional, e.g. an ASCII slug for non-ASCII names)"
-                    }
-                },
-                "required": ["name"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "update_category".to_string(),
-            title: Some("Edit a category".to_string()),
-            description: "Change a category's name, description, parent or slug. Only the fields given are changed, and WordPress does not change the slug when the name changes. Posts in the category stay in it. Returns the category ID and name.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "category_id": {
-                        "type": "number",
-                        "description": "Category ID to update"
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "New category name (optional)"
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "New category description (optional)"
-                    },
-                    "parent": {
-                        "type": "number",
-                        "description": "New parent category ID (optional; use 0 to clear)"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "New slug (optional; WordPress does not auto-update the slug when the name changes)"
-                    }
-                },
-                "required": ["category_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "delete_category".to_string(),
-            title: Some("Delete a category".to_string()),
-            description: "Delete a category permanently. WordPress has no trash for categories, so force must be true. Posts that were only in this category are moved to the default category. The default category itself cannot be deleted. Returns the category ID.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "category_id": {
-                        "type": "number",
-                        "description": "Category ID to delete"
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "Must be true: WordPress has no trash for categories, so they can only be deleted permanently"
-                    }
-                },
-                "required": ["category_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_tags".to_string(),
-            title: Some("List tags".to_string()),
-            description: "List the post tags of the site (at most 10,000): ID, name, slug, description and number of posts. Use the IDs in the tags argument of the post tools and get_posts.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "create_tag".to_string(),
-            title: Some("Create a tag".to_string()),
-            description: "Create a post tag. Fails if a tag with the same name already exists: check get_tags first. Returns the new tag's ID, to use in the tags argument of the post tools.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "Tag name"
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Tag description (optional)"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "Custom slug (optional, e.g. an ASCII slug for non-ASCII names)"
-                    }
-                },
-                "required": ["name"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "update_tag".to_string(),
-            title: Some("Edit a tag".to_string()),
-            description: "Change a tag's name, description or slug. Only the fields given are changed, and WordPress does not change the slug when the name changes. Posts with the tag keep it. Returns the tag ID and name.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "tag_id": {
-                        "type": "number",
-                        "description": "Tag ID to update"
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "New tag name (optional)"
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "New tag description (optional)"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "New slug (optional; WordPress does not auto-update the slug when the name changes)"
-                    }
-                },
-                "required": ["tag_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "delete_tag".to_string(),
-            title: Some("Delete a tag".to_string()),
-            description: "Delete a tag permanently. WordPress has no trash for tags, so force must be true. The tag is removed from every post that has it; the posts themselves are not changed otherwise. Returns the tag ID.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "tag_id": {
-                        "type": "number",
-                        "description": "Tag ID to delete"
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "Must be true: WordPress has no trash for tags, so they can only be deleted permanently"
-                    }
-                },
-                "required": ["tag_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "update_post".to_string(),
             title: Some("Edit a post or page".to_string()),
             description: "Change an existing post, page or custom post type item: title, content, excerpt, status, publish date, slug, categories, tags, terms of custom taxonomies or featured image. Only the fields given are changed. Setting status 'publish' publishes it on the site, and status 'future' with a future date schedules it. When revisions are enabled, WordPress keeps the previous content as a revision (get_revisions, restore_revision). Returns the ID, title, status, date and slug.".to_string(),
@@ -916,12 +792,12 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "categories": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Category IDs from get_categories (optional). Replaces all of the post's current categories, so include the ones to keep; [] removes them all. A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
+                        "description": "Category IDs from get_terms with taxonomy 'category' (optional). Replaces all of the post's current categories, so include the ones to keep; [] removes them all. A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
                     },
                     "tags": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 1},
-                        "description": "Tag IDs from get_tags (optional). Replaces all of the post's current tags, so include the ones to keep; [] removes them all. A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
+                        "description": "Tag IDs from get_terms with taxonomy 'post_tag' (optional). Replaces all of the post's current tags, so include the ones to keep; [] removes them all. A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
                     },
                     "featured_media_id": {
                         "type": "number",
@@ -963,63 +839,9 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "create_post_with_embeds".to_string(),
-            title: Some("Create a post with embedded videos".to_string()),
-            description: "Create a WordPress post or page whose content is followed by embedded media: each YouTube video URL (a watch, youtu.be, embed, Shorts or live URL) becomes a video player, and each X/Twitter, Instagram post, Facebook or TikTok URL is added on its own line, for WordPress to show as an embed. WordPress itself does not embed Instagram or Facebook (since 5.5.2), so those stay plain links unless the site has a plugin for them; the result shows only that a URL was added, not how WordPress shows it. Other URLs are left out, and the result lists them. It is a draft unless status says otherwise. To embed in the middle of the content, write the URLs or embed blocks into content and use create_post instead. Returns the new post's ID, title, status and slug.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Post title"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Base post content (embeds will be added)"
-                    },
-                    "youtube_urls": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "YouTube video URLs: youtube.com/watch?v=..., youtu.be/..., youtube.com/embed/..., youtube.com/shorts/..., youtube.com/live/... or youtube-nocookie.com/embed/.... Other forms are left out and listed in the result"
-                    },
-                    "social_urls": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Social media URLs to embed: X/Twitter, Instagram posts (instagram.com/p/...), Facebook or TikTok. Instagram and Facebook stay plain links unless the site has a plugin that embeds them. Other URLs are left out and listed in the result"
-                    },
-                    "post_type": {
-                        "type": "string",
-                        "description": "Post type (post or page)",
-                        "enum": ["post", "page"]
-                    },
-                    "status": {
-                        "type": "string",
-                        "description": "Post status: 'draft' (the default, so nothing is published unintentionally), 'publish', 'pending', 'private', or a custom status registered on the site (for example by a plugin). 'future' is not available because this tool has no date parameter.",
-                        "default": "draft"
-                    },
-                    "categories": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": "Category IDs (optional). A non-empty list is refused for a post type without categories on the site (pages, unless a plugin adds them)"
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 1},
-                        "description": "Tag IDs (optional). A non-empty list is refused for a post type without tags on the site (pages, unless a plugin adds them)"
-                    },
-                    "slug": {
-                        "type": "string",
-                        "description": "URL slug (optional). If omitted, WordPress generates one from the title (a Japanese title gives a Japanese slug). Use it to set an ASCII slug, e.g. 'my-first-post'. WordPress may change it (for example, appending '-2' if the slug is already used); the result shows the actual slug"
-                    }
-                },
-                "required": ["title", "content"]
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "get_settings".to_string(),
             title: Some("Read site settings".to_string()),
-            description: "Read the main WordPress site settings: site title, tagline, what the front page shows, posts per page and language (time zone and the default category are not shown). Needs administrator credentials. Use update_settings to change them, or set_front_page and set_front_page_to_posts for the front page.".to_string(),
+            description: "Read the main WordPress site settings: site title, tagline, what the front page shows, posts per page and language (time zone and the default category are not shown). Needs administrator credentials. Use update_settings to change them, or set_front_page for the front page.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -1078,30 +900,23 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "set_front_page".to_string(),
-            title: Some("Show a page as the front page".to_string()),
-            description: "Make a static page (from get_pages) the site's front page, instead of the latest posts. This changes the live site at once. Use set_front_page_to_posts to go back to showing the latest posts. Needs administrator credentials. Returns the page ID.".to_string(),
+            title: Some("Choose what the front page shows".to_string()),
+            description: "Choose what the site's front page shows: a static page (page_id, from get_posts with post_type 'page'), or the latest posts (show 'posts', optionally with the page that lists the posts). This changes the live site at once. Needs administrator credentials. Returns what the front page now shows.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "show": {
+                        "type": "string",
+                        "enum": ["page", "posts"],
+                        "description": "'page' (a static page, the default when page_id is given) or 'posts' (the latest posts)"
+                    },
                     "page_id": {
                         "type": "number",
-                        "description": "Page ID to set as front page"
-                    }
-                },
-                "required": ["page_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "set_front_page_to_posts".to_string(),
-            title: Some("Show latest posts on the front page".to_string()),
-            description: "Make the site's front page show the latest posts, instead of a static page. Optionally give the page that lists the posts. This changes the live site at once. Use set_front_page to show a static page instead. Needs administrator credentials.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
+                        "description": "ID of the page to show as the front page (with show 'page')"
+                    },
                     "posts_page_id": {
                         "type": "number",
-                        "description": "ID of a page (from get_pages) on which to list the posts, when the front page itself is not that list (optional)"
+                        "description": "ID of a page on which to list the posts, when the front page itself is not that list (optional, with show 'posts')"
                     }
                 },
                 "required": []

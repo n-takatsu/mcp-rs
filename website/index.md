@@ -43,7 +43,7 @@ MCP-RS is a Model Context Protocol (MCP) server written in Rust. MCP clients suc
 
 See [Security](docs/security/) for the settings.
 
-## 🎯 WordPress MCP Tools (40 tools available)
+## 🎯 WordPress MCP Tools (31 tools available)
 
 **📝 Content Management:**
 
@@ -112,7 +112,7 @@ More databases. Library users: some changes are not backward compatible (for exa
 A stronger core for WordPress, MCP and setup. Some changes affect existing settings (for example, `ssl_mode` is now required for remote databases); see the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.30.0) before updating.
 
 - **🌐 Several WordPress sites**: One mcp-rs serves several sites, each under `[handlers.wordpress.sites.<name>]`, with a `site` argument on each tool (the default site when left out). The single-site form still works, and `mcp-rs init` can add more sites. See [WordPress](docs/wordpress/#sites)
-- **📝 Comments, revisions and custom post types**: Create, moderate and delete comments, view revisions and restore one, and use the custom post types you allow in `post_types`, with their taxonomies (`terms`). `create_post_with_embeds` also embeds YouTube Shorts. See [Comments](docs/wordpress/#comments), [Revisions](docs/wordpress/#revisions) and [Custom post types](docs/wordpress/#custom-post-types)
+- **📝 Comments, revisions and custom post types**: Create, moderate and delete comments, view revisions and restore one, and use the custom post types you allow in `post_types`, with their taxonomies (`terms`). `create_post` also embeds YouTube videos (including Shorts) and social media posts. See [Comments](docs/wordpress/#comments), [Revisions](docs/wordpress/#revisions) and [Custom post types](docs/wordpress/#custom-post-types)
 - **💬 MCP prompts and resource templates**: Ready-made prompts in the client's menu (`draft_post`, `review_post_seo`, `moderate_comments`, `summarize_table`), and `wordpress://post/{id}`, `wordpress://page/{id}` and `wordpress://media/{id}` to read one item. See [Prompts](docs/wordpress/#prompts) and [API](docs/api/)
 - **🧩 Claude Desktop extension**: Each release has `mcp-rs-<version>.mcpb`, with mcp-rs for Windows, macOS (Apple Silicon) and Linux. The site URL, username and Application Password are entered in Claude Desktop. See [Getting Started](docs/guides/#claude-desktop-extension)
 - **🧭 Setup**: `mcp-rs init` can set up a database without WordPress. Without a config file, mcp-rs starts in STDIO mode with only `mcp_rs_status`, which says how to set it up. Tool descriptions were rewritten so AI clients pick the right tool. See [Getting Started](docs/guides/#mcp-rs-init)
@@ -127,7 +127,7 @@ Easier to set up and to use. Some changes affect existing settings; see the [rel
 - **🧭 `mcp-rs init` with databases**: `init` also sets up `[database]` (PostgreSQL, MySQL, MariaDB), with the password in the OS credential store (`keyring` in `[database]`). `mcp-rs database-keyring` stores it without `init`. See [Database Integration](docs/database/#keyring)
 - **🧹 `mcp-rs uninstall`**: Removes the registrations in Claude Desktop, Claude Code and Copilot, and the credentials, asking before each step. See [Getting Started](docs/guides/#uninstall)
 - **🔔 New versions**: `mcp-rs check` and `mcp_rs_status` say when a new version is available, with the update command for the way you installed mcp-rs
-- **🔎 Searching posts**: `get_posts` and `get_pages` take a keyword, categories, tags, dates and a page, and show the total. `update_post` can schedule an existing post (`date`). See [WordPress](docs/wordpress/)
+- **🔎 Searching posts**: `get_posts` lists posts and pages, and takes a keyword, categories, tags, dates and a page, and show the total. `update_post` can schedule an existing post (`date`). See [WordPress](docs/wordpress/)
 - **🔒 Hardening**: Limits on the size of WordPress responses, checks on plugin tool names, and plugin paths relative to the config file. Unused database modules (about 17,000 lines) were removed
 
 ## ✅ v0.28.0
