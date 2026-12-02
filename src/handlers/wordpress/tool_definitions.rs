@@ -318,7 +318,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_revision".to_string(),
             title: Some("Read a revision".to_string()),
-            description: "Read one revision (an earlier saved version) of a post or page: its title, excerpt and full content, as editable source by default. Use it to compare an old version with the current one (get_post) before restore_revision. Get the revision ID from get_revisions.".to_string(),
+            description: "Read one revision (an earlier saved version) of a post or page: its title, excerpt and full content, as editable source by default. To see only what changed between two versions, use compare_revisions instead. Get the revision ID from get_revisions.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -348,9 +348,39 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "compare_revisions".to_string(),
+            title: Some("Compare two versions".to_string()),
+            description: "Show what changed between two versions of a post or page: a revision and the current content, or two revisions. Returns a unified diff of the title, content and excerpt, compared line by line as editable source (HTML with block comments). Fields that did not change are only named. A long diff is cut at 400 lines or 32 KB, and the result says so. Use it to see the differences before restore_revision; the restore itself writes the revision's source as it is then. Get revision IDs from get_revisions; needs credentials with edit permission on the post.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "number",
+                        "description": "Post or page ID"
+                    },
+                    "from_revision_id": {
+                        "type": "number",
+                        "description": "Revision ID of the older version (the '-' side), from get_revisions"
+                    },
+                    "to_revision_id": {
+                        "type": "number",
+                        "description": "Revision ID of the newer version (the '+' side). Omit it to compare with the current content of the post"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "enum": ["post", "page"],
+                        "description": "Post type of post_id: 'post' (the default), 'page', or an allowed custom post type.",
+                        "default": "post"
+                    }
+                },
+                "required": ["post_id", "from_revision_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "restore_revision".to_string(),
             title: Some("Restore a revision".to_string()),
-            description: "Restore a post or page to one of its revisions: its title, content and excerpt are replaced with the revision's. The status, publish date, slug, categories and tags are not changed, so a published post stays published with the restored content. The restore can usually be undone the same way, because WordPress keeps the previous content as a revision when revisions are enabled; depending on the site's revision settings it may not be kept, so read the current content with get_post first if it must be kept. Returns the post's ID, title and the restored revision.".to_string(),
+            description: "Restore a post or page to one of its revisions: its title, content and excerpt are replaced with the revision's. Check what will change with compare_revisions first. The status, publish date, slug, categories and tags are not changed, so a published post stays published with the restored content. The restore can usually be undone the same way, because WordPress keeps the previous content as a revision when revisions are enabled; depending on the site's revision settings it may not be kept, so read the current content with get_post first if it must be kept. Returns the post's ID, title and the restored revision.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

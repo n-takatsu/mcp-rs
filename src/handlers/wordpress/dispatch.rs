@@ -1212,6 +1212,37 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "compare_revisions" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let from_revision_id =
+                    positive_id_arg(&args, "from_revision_id")?.ok_or_else(|| {
+                        McpError::InvalidParams("Missing from_revision_id".to_string())
+                    })?;
+                let to_revision_id = positive_id_arg(&args, "to_revision_id")?;
+                let post_type = revision_post_type_arg(&args)?;
+
+                let (old, new) = self
+                    .compare_revisions(post_id, from_revision_id, to_revision_id, post_type)
+                    .await?;
+                // 長い記事の差分は時間がかかるので、非同期のワーカーを
+                // ふさがないよう、ブロックしてよいスレッドで求める（PR #873の
+                // レビュー）
+                let post_type_owned = post_type.to_string();
+                let text = tokio::task::spawn_blocking(move || {
+                    compare_versions_text(&post_type_owned, post_id, &old, &new)
+                })
+                .await
+                .map_err(|e| McpError::Internal(format!("comparing the versions failed: {e}")))?;
+                Ok(serde_json::json!({
+                    "content": [{
+                        "type": "text",
+                        "text": text
+                    }],
+                    "isError": false
+                }))
+            }
             "restore_revision" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = positive_id_arg(&args, "post_id")?

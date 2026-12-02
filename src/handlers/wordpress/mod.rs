@@ -165,6 +165,7 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "set_featured_image"
         | "get_revisions"
         | "get_revision"
+        | "compare_revisions"
         | "restore_revision" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
         "update_category" | "delete_category" => "category_id",
