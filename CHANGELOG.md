@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   プラグインとのMCPの通信（`connection.rs`）。テストも、それぞれのファイルへ
   移した。ライブラリとして使う名前（`mcp_rs::plugin_proxy::PluginHandler`等）と
   プラグインの動きは変わらない。ログの`target`には、移したファイルの名前が付く
-  （`mcp_rs::plugin_proxy::cleanup`等）
+  （`mcp_rs::plugin_proxy::connection`等）
 
 ### Fixed
 
