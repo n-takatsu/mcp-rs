@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mcp-rs check`が、プラグインの`env`の`${VAR}`と、`env`に直接書いたAPIキー・
+  トークンらしい値（`sk-`・`ghp_`・`github_pat_`・`glpat-`・`xoxb-`・`AKIA`等で
+  始まる値）を警告し、`mcp-rs plugin keyring set`へ移す案内を出すようにした
+  （#866）。値は出さない。起動しないプラグイン（`enabled = false`）も確かめる
+
 ### Changed
 
 - `src/handlers/wordpress.rs`（約14,700行）を、`src/handlers/wordpress/`の
@@ -26,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   移した。ライブラリとして使う名前（`mcp_rs::plugin_proxy::PluginHandler`等）と
   プラグインの動きは変わらない。ログの`target`には、移したファイルの名前が付く
   （`mcp_rs::plugin_proxy::connection`等）
+
+### Deprecated
+
+- プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の参照）を非推奨にした（#866）。
+  Claude Desktop等のMCPのクライアントはmcp-rsに環境変数を渡さず、変数が無いと
+  黙って渡さないため。APIキーは、資格情報ストア（`keyring`、
+  `mcp-rs plugin keyring set <name>`）へ移す。今は、これまでどおり展開する
 
 ### Fixed
 

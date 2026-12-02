@@ -60,7 +60,8 @@ Add one `[[plugins]]` entry per plugin to the config file:
 name = "example"                       # tool names become example__<tool>
 command = "C:/tools/example-mcp.exe"   # the program to start
 args = ["--stdio"]
-env = { EXAMPLE_API_KEY = "${EXAMPLE_API_KEY}" }
+env = { EXAMPLE_REGION = "eu" }   # values that are not secret
+keyring = "example"              # API keys: mcp-rs plugin keyring set example
 
 # Optional:
 # enabled = true                 # false: do not start this plugin
@@ -73,7 +74,9 @@ env = { EXAMPLE_API_KEY = "${EXAMPLE_API_KEY}" }
 
 - `name`: 1 to 64 characters: lowercase letters, digits, `_` and `-` (not `__`, and not starting or ending with `_`, v0.24.0 and later). Each name must be unique
 - `command`: The executable to start. For a script, give the interpreter as `command` and the script in `args` (for example, `command = "node"`, `args = ["server.js"]`). A name without a folder (such as `node`) is looked up in `PATH`. A relative path with a folder (such as `./server` or `bin/server.exe`) is relative to the folder of the config file (v0.29.0 and later; up to v0.28.0, to the folder mcp-rs was started in, which in Claude Code is the folder you opened). `working_dir` works the same way. In a container or on Kubernetes, both are paths inside the container and are not changed; `docker_command` and `kubectl_command`, which run on your computer, are relative to the folder of the config file in the same way (v0.32.0 and later)
-- `env`: The only environment variables the plugin receives. `${VAR}` is replaced with mcp-rs's own environment variable. If `VAR` is not set, that entry is not passed at all
+- `env`: The only environment variables the plugin receives, besides those in `keyring`. Write values that are not secret here. Keep API keys and tokens in the OS credential store with `keyring` instead, not in the config file
+  - `${VAR}` in a value is replaced with mcp-rs's own environment variable. This is deprecated (v0.33.0 and later) and may stop working in a later version: MCP clients such as Claude Desktop do not pass your environment variables to mcp-rs, and if `VAR` is not set, that entry is not passed at all. `mcp-rs check` warns about it. To move an API key, remove it from `env`, then run `mcp-rs plugin keyring set <name>`
+  - `mcp-rs check` also warns about a value in `env` that looks like an API key or token (such as one starting with `sk-`, `ghp_`, `github_pat_`, `glpat-`, `xoxb-` or `AKIA`), without showing the value
 
 - `keyring`: The name of an entry in the OS credential store that holds more environment variables for the plugin, such as API keys (v0.32.0 and later). See [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)
 
@@ -281,7 +284,7 @@ Add a `[plugins.kubernetes]` section after the `[[plugins]]` entry. mcp-rs then 
 name = "search"
 command = "python"
 args = ["-m", "my_mcp_server"]
-env = { API_KEY = "${SEARCH_API_KEY}" }
+# keyring = "search"   # API keys. Needs context and namespace below; then run mcp-rs plugin keyring set search
 
 [plugins.kubernetes]
 image = "registry.example.com/my-mcp-server:1.0"

@@ -92,6 +92,74 @@ pub(super) fn reserved_sites_env_error() -> String {
     )
 }
 
+/// `env`に直接書いた値が、APIキー・トークンらしいかを見る接頭辞（#866）。
+/// OpenAI・Anthropic（`sk-`）、GitHub、GitLab、Slack、AWS、Googleのもの
+const SECRET_VALUE_PREFIXES: &[&str] = &[
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "xapp-",
+    "AKIA",
+    "AIza",
+];
+
+/// APIキーらしいとみなす値の、最も短い長さ（文字数）。`sk-`等で始まる
+/// 短い値（名前等）を、キーと取り違えないため
+const MIN_SECRET_VALUE_CHARS: usize = 16;
+
+/// 値が、APIキー・トークンらしいか（#866）
+fn looks_like_secret(value: &str) -> bool {
+    let value = value.trim();
+    value.chars().count() >= MIN_SECRET_VALUE_CHARS
+        && !value.chars().any(char::is_whitespace)
+        && SECRET_VALUE_PREFIXES
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+}
+
+/// `env`の書き方への警告（`mcp-rs check`。#866）。値の`${VAR}`（mcp-rsの
+/// 環境変数の参照）は非推奨。直接書いたAPIキーらしい値は、資格情報ストア
+/// （`keyring`）へ移す案内を出す。値は出さない。名前順
+pub fn env_warnings(config: &PluginConfig) -> Vec<String> {
+    let set = format!("mcp-rs plugin keyring set {}", config.name);
+    let mut keys: Vec<&String> = config.env.keys().collect();
+    keys.sort();
+    let mut warnings = Vec::new();
+    for key in keys {
+        let value = &config.env[key];
+        if value.contains("${") {
+            let names = crate::config::referenced_env_vars(value)
+                .iter()
+                .map(|name| format!("${{{name}}}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let what = if names.is_empty() {
+                "${...}".to_string()
+            } else {
+                names
+            };
+            warnings.push(format!(
+                "env: {key} reads {what} from the environment variables of mcp-rs. This is deprecated: MCP clients such as Claude Desktop do not pass your environment variables to mcp-rs, and an unset variable is silently not passed. For an API key or token, remove {key} from env, then store it with `{set}`; otherwise write the value itself"
+            ));
+        } else if looks_like_secret(value) {
+            warnings.push(format!(
+                "env: the value of {key} looks like an API key or token written in the config file (the value is not shown). Remove {key} from env, then store it with `{set}`"
+            ));
+        }
+    }
+    warnings
+}
+
 /// `plugin_env`の本体。`keyring`があれば、`store`からその項目の環境変数を
 /// 読んで足す（#616）。項目が、このプラグインの動かすもの
 /// （`keyring_binding`）に結び付いていなければ、起動しない
@@ -209,6 +277,40 @@ mod tests {
     use super::*;
     use crate::config::PluginMountConfig;
     use crate::plugin_proxy::tests::*;
+
+    /// `env`の`${VAR}`と、直接書いたAPIキーらしい値を警告する。値は出さない（#866）
+    #[test]
+    fn test_env_warnings() {
+        let mut config = test_plugin_config("p");
+        config.env.clear();
+        assert!(env_warnings(&config).is_empty());
+        let key = "sk-proj-0123456789abcdefghij";
+        config.env = HashMap::from([
+            ("REGION".to_string(), "eu".to_string()),
+            ("API_KEY".to_string(), "${SEARCH_API_KEY}".to_string()),
+            ("BROKEN".to_string(), "${UNCLOSED".to_string()),
+            ("OPENAI_API_KEY".to_string(), key.to_string()),
+            (
+                "GITHUB_TOKEN".to_string(),
+                " ghp_0123456789abcdefghij ".to_string(),
+            ),
+            // `sk-`で始まっても、短い値・空白を含む値はキーとみなさない
+            ("SHORT".to_string(), "sk-short".to_string()),
+            ("LABEL".to_string(), "sk-learn model for tests".to_string()),
+        ]);
+        let warnings = env_warnings(&config);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        // 名前順
+        assert!(warnings[0].starts_with("env: API_KEY reads ${SEARCH_API_KEY} "));
+        assert!(warnings[0].contains("deprecated"));
+        assert!(warnings[0].contains("`mcp-rs plugin keyring set p`"));
+        assert!(warnings[1].starts_with("env: BROKEN reads ${...} "));
+        assert!(warnings[2].starts_with("env: the value of GITHUB_TOKEN looks like"));
+        assert!(warnings[3].starts_with("env: the value of OPENAI_API_KEY looks like"));
+        assert!(warnings
+            .iter()
+            .all(|w| !w.contains(key) && !w.contains("ghp_0")));
+    }
 
     /// Windowsでは、環境変数の名前の大文字・小文字を区別しない（PR #843のレビュー）
     #[test]
