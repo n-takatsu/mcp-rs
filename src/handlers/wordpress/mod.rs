@@ -96,10 +96,13 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
         };
     }
     let creates = name.starts_with("create_") || name.starts_with("upload_");
+    // ブロックの差し込みは、同じ呼び出しを繰り返すと2つ入る。版の確かめは、
+    // 前の保存が終わったかどうかを見分けられない（PR #874のレビュー）
+    let idempotent = !creates && name != "update_post_block";
     ToolAnnotations {
         read_only_hint: Some(false),
         destructive_hint: Some(!creates),
-        idempotent_hint: Some(!creates),
+        idempotent_hint: Some(idempotent),
         ..base
     }
 }

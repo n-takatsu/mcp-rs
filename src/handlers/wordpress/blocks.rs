@@ -1204,6 +1204,7 @@ mod tests {
         let update = wordpress_tool_annotations("update_post_block");
         assert_eq!(update.read_only_hint, Some(false));
         assert_eq!(update.destructive_hint, Some(true));
+        assert_eq!(update.idempotent_hint, Some(false));
         let args: HashMap<String, serde_json::Value> =
             serde_json::from_value(serde_json::json!({"post_id": 7, "block": 1})).unwrap();
         for name in ["get_post_blocks", "update_post_block"] {
