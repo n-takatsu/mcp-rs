@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `create_post`にした。HTTPモードで、APIキー・アクセストークンの`tools`に
   `create_advanced_post`だけを書いていると、このプロンプトは一覧に出ない。
   `create_post`を足す
+- 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に`create_post`を
+  書いていると、そのキーで、これまでの`create_advanced_post`にできたこと
+  （固定ページ・許したカスタム投稿タイプの作成、予約投稿、`meta`等）も
+  できるようになる（#795）。題と本文だけの作成に限りたいキーは、WordPressの
+  ユーザーの権限グループ（投稿者等）で絞る
 
 ### Deprecated
 

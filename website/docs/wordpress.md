@@ -195,7 +195,7 @@ v0.33.0 merged the tools that create a post into `create_post`, and the tool tha
 | `create_post_with_featured_image` | `create_post` with `featured_media_id` |
 | `update_post_categories_tags` | `update_post` |
 
-The old names are no longer listed, but v0.33.0 still accepts them with the same arguments, and the result ends with a note to use the new name. Arguments that the old tool did not take are ignored, as before (for example, `update_post_categories_tags` still changes only the categories and tags). They will be removed in the next version, so change prompts, scripts and API key `tools` lists that name them. An API key or access token whose `tools` lists only the new names cannot use the old ones.
+The old names are no longer listed, but v0.33.0 still accepts them with the same arguments, and the result ends with a note to use the new name. Arguments that the old tool did not take are ignored, as before (for example, `update_post_categories_tags` still changes only the categories and tags). They will be removed in the next version, so change prompts, scripts and API key `tools` lists that name them. An API key or access token whose `tools` lists only the new names cannot use the old ones. An API key or access token that lists `create_post` can now also do what `create_advanced_post` did (create pages and allowed custom post types, schedule posts, set `meta`); to limit what it can create, use the role of the WordPress user (see [Setting up Application Passwords](#setting-up-application-passwords)).
 
 ## Core Content Management
 
