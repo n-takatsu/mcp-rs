@@ -891,6 +891,9 @@ impl WordPressHandler {
                 // 確かめずに送るので、応答にその項目があるときだけ数える
                 // （PR #781のレビュー）
                 let categories_cleared = categories.as_ref().is_some_and(|c| c.is_empty());
+                // カテゴリー・タグを渡したら、結果に保存されたIDを出す（以前の
+                // `update_post_categories_tags`と同じ。PR #872のレビュー）
+                let taxonomy_given = categories.is_some() || tags.is_some();
                 let tags_cleared = tags.as_ref().is_some_and(|t| t.is_empty());
                 let content_given = content.is_some();
                 let other_given = title.is_some()
@@ -953,11 +956,29 @@ impl WordPressHandler {
                     ""
                 };
 
+                let ids = |ids: Option<&[u64]>| {
+                    ids.map(|ids| {
+                        ids.iter()
+                            .map(|id| id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|| "-".to_string())
+                };
+                let taxonomy_note = if taxonomy_given {
+                    format!(
+                        ", Categories: {}, Tags: {}",
+                        ids(post.categories.as_deref()),
+                        ids(post.tags.as_deref())
+                    )
+                } else {
+                    String::new()
+                };
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Updated {} ID {} - Title: '{}', Status: {}, Date: {}, Slug: {}{}",
-                            post_type, post_id, post.title.rendered, post.status, post_date_label(&post), post_slug_label(&post), excerpt_note)
+                        "text": format!("Updated {} ID {} - Title: '{}', Status: {}, Date: {}, Slug: {}{}{}",
+                            post_type, post_id, post.title.rendered, post.status, post_date_label(&post), post_slug_label(&post), taxonomy_note, excerpt_note)
                     }],
                     "isError": false
                 }))

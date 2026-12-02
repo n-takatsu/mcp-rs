@@ -1239,7 +1239,7 @@ mod tests {
     async fn test_renamed_tools_ignore_arguments_they_did_not_take() {
         let (base_url, captured) = spawn_body_capturing_server(post_response_json("t")).await;
         let handler = handler_for_local_server(base_url);
-        call_tool_with(
+        let result = call_tool_with(
             &handler,
             "update_post_categories_tags",
             serde_json::json!({
@@ -1252,6 +1252,12 @@ mod tests {
         )
         .await
         .unwrap();
+        // 以前と同じく、保存されたカテゴリー・タグを結果に出す
+        let text = tool_text(&result);
+        assert!(
+            text.contains(", Categories: ") && text.contains(", Tags: "),
+            "{text}"
+        );
         call_tool_with(
             &handler,
             "create_post_with_categories_tags",

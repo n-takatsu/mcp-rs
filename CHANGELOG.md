@@ -63,10 +63,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   代わりのツール（`create_post`・`update_post`）として動かし、結果に
   次の版でなくなることを書き添える。APIキー・アクセストークンの`tools`は、
   古い名前で判定する（新しい名前だけを書いたキーでは、古い名前は使えない）。
-  古い名前で呼ばれたら、前の版のツールに無かった引数は、前の版と同じく使わない
-  （古い名前だけを許したキーで、本文・公開状態の変更や固定ページの作成等を
-  させない）。古い名前が無くなった後、カテゴリー・タグの変更には`update_post`を
-  許す。`update_post`は、本文・公開状態等も変えられる
+  古い名前で呼ばれたら、前の版のツールに無かった引数は、前の版と同じく使わない。
+  `update_post_categories_tags`だけを許したキーでは本文・公開状態を変えられず、
+  `create_post_with_featured_image`・`create_post_with_categories_tags`だけを
+  許したキーでは固定ページ・予約投稿等を作れない。`create_advanced_post`は
+  前の版から`create_post`と同じ引数を受け付けていたので、これまでどおり
+  固定ページ等も作れる。古い名前が無くなった後、カテゴリー・タグの変更には
+  `update_post`を許す。`update_post`は、本文・公開状態等も変えられる。
+  `update_post`は、カテゴリー・タグを渡したとき、保存されたIDを結果に出す。
   プロンプト・スクリプト・`tools`の古い名前は、新しい名前に替える
 
 - プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の参照）を非推奨にした（#866）。
