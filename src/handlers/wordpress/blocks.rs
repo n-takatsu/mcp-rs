@@ -175,7 +175,7 @@ fn looks_like_opener_with_attrs(body: &str) -> bool {
 
 /// ブロックの入れ子の深さの上限。これより深い本文は読まない（読むのに
 /// 時間のかかる本文を断る）
-const MAX_BLOCK_DEPTH: usize = 64;
+pub(super) const MAX_BLOCK_DEPTH: usize = 64;
 
 /// 本文をブロックの並びにする。区切りがそろっていなければ（閉じていない・
 /// 名前の違う閉じ・開いていない閉じ）、どこが読めないかを返す。区切りの外の

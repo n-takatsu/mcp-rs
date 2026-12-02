@@ -68,6 +68,7 @@ pub(super) fn markdown_to_blocks(markdown: &str) -> Result<String, String> {
         events,
         pos: 0,
         error: None,
+        depth: 0,
     };
     let blocks = converter.blocks(None);
     if let Some(error) = converter.error {
@@ -132,6 +133,8 @@ struct Converter<'a> {
     pos: usize,
     /// ブロックにできない書き方。最初の1つだけ覚える
     error: Option<String>,
+    /// いま変換しているブロックの入れ子の深さ（引用・リスト・項目）
+    depth: usize,
 }
 
 impl<'a> Converter<'a> {
@@ -146,6 +149,22 @@ impl<'a> Converter<'a> {
         if !super::blocks::delimiters(html).is_empty() {
             self.fail(BLOCK_COMMENT_IN_HTML);
         }
+    }
+
+    /// 入れ子のブロックに入る。深すぎれば（`parse_blocks`と同じ上限）、
+    /// `end`まで読み飛ばして`false`を返す。再帰で変換するため、深い入れ子で
+    /// スタックを使い切らないように（PR #874のレビュー）
+    fn enter(&mut self, end: TagEnd) -> bool {
+        if self.depth >= super::blocks::MAX_BLOCK_DEPTH {
+            self.fail(&format!(
+                "quotes and lists are nested more than {} deep",
+                super::blocks::MAX_BLOCK_DEPTH
+            ));
+            self.skip_until(end);
+            return false;
+        }
+        self.depth += 1;
+        true
     }
 
     fn next(&mut self) -> Option<Event<'a>> {
@@ -178,7 +197,11 @@ impl<'a> Converter<'a> {
                     ));
                 }
                 Event::Start(Tag::BlockQuote(kind)) => {
+                    if !self.enter(TagEnd::BlockQuote(kind)) {
+                        continue;
+                    }
                     let inner = self.blocks(Some(TagEnd::BlockQuote(kind)));
+                    self.depth -= 1;
                     blocks.push(wrap_block(
                         "quote",
                         None,
@@ -362,6 +385,15 @@ impl<'a> Converter<'a> {
 
     /// リスト。項目は`core/list-item`。項目の中のリストは、その項目の中に入れる
     fn list(&mut self, start: Option<u64>) -> String {
+        if !self.enter(TagEnd::List(start.is_some())) {
+            return String::new();
+        }
+        let list = self.list_body(start);
+        self.depth -= 1;
+        list
+    }
+
+    fn list_body(&mut self, start: Option<u64>) -> String {
         let ordered = start.is_some();
         let mut items = Vec::new();
         while let Some(event) = self.next() {
@@ -397,6 +429,15 @@ impl<'a> Converter<'a> {
     /// 要素だけ）。項目の中のリストは、続けて入れる。リストの後ろの文字は、
     /// 項目の中で順番を保てない（リストは項目の最後に置く）ので断る
     fn list_item(&mut self) -> String {
+        if !self.enter(TagEnd::Item) {
+            return String::new();
+        }
+        let item = self.list_item_body();
+        self.depth -= 1;
+        item
+    }
+
+    fn list_item_body(&mut self) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut nested = String::new();
         // 最初の入れ子のリストの前にあった部分の数
@@ -474,6 +515,7 @@ impl<'a> Converter<'a> {
                         events: self.events[start..end].to_vec(),
                         pos: 0,
                         error: None,
+                        depth: self.depth,
                     };
                     // 範囲の終わりを示す印として、段落の終わりを足す
                     sub.events.push(Event::End(TagEnd::Paragraph));
@@ -717,6 +759,22 @@ mod tests {
             ContentFormat::Html.convert("<!-- wp:x -->").unwrap(),
             "<!-- wp:x -->"
         );
+    }
+
+    /// 深すぎる入れ子は、スタックを使い切る前に断る（PR #874のレビュー）
+    #[test]
+    fn test_deep_nesting_is_refused() {
+        for markdown in [
+            ">".repeat(10_000) + " x",
+            (0..10_000)
+                .map(|i| format!("{}- x\n", "  ".repeat(i)))
+                .collect(),
+        ] {
+            let error = markdown_to_blocks(&markdown).unwrap_err();
+            assert!(error.contains("nested more than 64 deep"), "{error}");
+        }
+        // 上限までは変換する
+        assert!(markdown_to_blocks(&(">".repeat(60) + " x")).is_ok());
     }
 
     /// 変換した本文は、ブロックとして読める（区切りがそろっている）

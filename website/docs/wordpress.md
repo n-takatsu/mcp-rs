@@ -371,7 +371,7 @@ The block comments are read the same way as WordPress (`parse_blocks`). If they 
 | `---` | `core/separator` |
 | An HTML block | `core/html`, as it is |
 
-Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text, and HTML in a list item, is kept as it is. HTML with a comment that looks like a block comment (`<!-- wp:... -->`) is refused, as it would break the blocks. Text after a nested list in the same list item is refused too, as the item cannot keep that order: put the text before the nested list, or in a new item. An image keeps its URL: it is not looked up in the media library, so the block has no media ID.
+Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text, and HTML in a list item, is kept as it is. HTML with a comment that looks like a block comment (`<!-- wp:... -->`) is refused, as it would break the blocks. Text after a nested list in the same list item is refused too, as the item cannot keep that order: put the text before the nested list, or in a new item. Quotes and lists nested more than 64 deep are refused. An image keeps its URL: it is not looked up in the media library, so the block has no media ID.
 
 ### Revisions {#revisions}
 
