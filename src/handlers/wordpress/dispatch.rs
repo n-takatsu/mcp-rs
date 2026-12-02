@@ -17,6 +17,11 @@ impl WordPressHandler {
             return self.dispatch_listed_tool(params).await;
         };
         let old = std::mem::replace(&mut params.name, current.to_string());
+        if let (Some(allowed), Some(args)) =
+            (renamed_tool_arguments(&old), params.arguments.as_mut())
+        {
+            args.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         // 以前の`create_post_with_featured_image`は、画像が必須だった
         if old == "create_post_with_featured_image"
             && params
@@ -385,12 +390,24 @@ impl WordPressHandler {
                 // （#750）。作り直させないよう、成功として投稿のIDを返し、
                 // 画像は付いていないことを伝える（以前の
                 // `create_post_with_featured_image`と同じ。#795）
+                // `set_featured_image`は投稿だけを変える。固定ページ・カスタム
+                // 投稿タイプには`update_post`を案内する（PR #872のレビュー）
                 let featured_note = match featured_media_id {
-                    Some(id) if post.featured_media != Some(id) => format!(
-                        ". WordPress did not set media {} as its featured image (featured_media is {}); the media ID may not exist. The item is saved, so do not create it again: check the media ID with get_media, then use set_featured_image with this ID",
-                        id,
-                        display_opt_id(post.featured_media)
-                    ),
+                    Some(id) if post.featured_media != Some(id) => {
+                        let retry = if post_type == "post" {
+                            "set_featured_image with this ID".to_string()
+                        } else {
+                            format!(
+                                "update_post with this ID, post_type '{post_type}' and featured_media_id"
+                            )
+                        };
+                        format!(
+                            ". WordPress did not set media {} as its featured image (featured_media is {}); the media ID may not exist. The item is saved, so do not create it again: check the media ID with get_media, then use {}",
+                            id,
+                            display_opt_id(post.featured_media),
+                            retry
+                        )
+                    }
                     _ => String::new(),
                 };
 

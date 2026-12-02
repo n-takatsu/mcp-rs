@@ -1232,6 +1232,77 @@ mod tests {
         assert_eq!(captured.lock().await.len(), 4);
     }
 
+    /// 前の版の名前で呼ばれたら、前の版のツールに無かった引数は使わない。
+    /// APIキーは前の版の名前で判定するので、そのツールにできなかったことを
+    /// させない（PR #872のレビュー）
+    #[tokio::test]
+    async fn test_renamed_tools_ignore_arguments_they_did_not_take() {
+        let (base_url, captured) = spawn_body_capturing_server(post_response_json("t")).await;
+        let handler = handler_for_local_server(base_url);
+        call_tool_with(
+            &handler,
+            "update_post_categories_tags",
+            serde_json::json!({
+                "post_id": 7,
+                "tags": [],
+                "content": "書き換え",
+                "status": "publish",
+                "title": "x"
+            }),
+        )
+        .await
+        .unwrap();
+        call_tool_with(
+            &handler,
+            "create_post_with_categories_tags",
+            serde_json::json!({
+                "title": "t",
+                "content": "c",
+                "date": "2030-01-01T00:00:00",
+                "meta": {"_yoast_wpseo_metadesc": "x"},
+                "excerpt": "e"
+            }),
+        )
+        .await
+        .unwrap();
+        let bodies = captured.lock().await;
+        let sent: Vec<serde_json::Value> = bodies
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(sent[0], serde_json::json!({"tags": []}));
+        for key in ["date", "meta", "excerpt"] {
+            assert!(sent[1].get(key).is_none(), "{key}: {}", sent[1]);
+        }
+        assert_eq!(sent[1]["title"], "t");
+    }
+
+    /// 画像を設定できなかった固定ページには、`set_featured_image`（投稿だけを
+    /// 変える）ではなく`update_post`を案内する（PR #872のレビュー）
+    #[tokio::test]
+    async fn test_create_page_without_featured_image_points_to_update_post() {
+        let (base_url, _) = spawn_body_capturing_server(post_response_json("t")).await;
+        let handler = handler_for_local_server(base_url);
+        let result = call_tool_with(
+            &handler,
+            "create_post",
+            serde_json::json!({
+                "title": "t",
+                "content": "c",
+                "post_type": "page",
+                "featured_media_id": 42
+            }),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(
+            text.contains("use update_post with this ID, post_type 'page' and featured_media_id"),
+            "{text}"
+        );
+        assert!(!text.contains("set_featured_image"), "{text}");
+    }
+
     #[tokio::test]
     async fn test_create_post_tools_send_slug() {
         for (tool, extra) in [
