@@ -184,7 +184,13 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "content": {
                         "type": "string",
-                        "description": "Body as HTML or Gutenberg block markup (the format get_post returns)"
+                        "description": "Body as HTML or Gutenberg block markup (the format get_post returns), or Markdown with content_format 'markdown'"
+                    },
+                    "content_format": {
+                        "type": "string",
+                        "enum": ["html", "markdown"],
+                        "description": "'html' (the default): content is sent as it is. 'markdown': content is Markdown, converted to editor blocks (paragraphs, headings, lists, quotes, code, images, tables, separators; raw HTML becomes an HTML block)",
+                        "default": "html"
                     },
                     "post_type": {
                         "type": "string",
@@ -344,6 +350,76 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     }
                 },
                 "required": ["post_id", "revision_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_post_blocks".to_string(),
+            title: Some("List the blocks of a post".to_string()),
+            description: "List the editor blocks of a post or page, in order: block number (nested blocks as 3.1, 3.2), block name, attributes and the start of the text. Pass block to read one block's full source. Returns the post's version, which update_post_block needs. Use it with update_post_block to change one part of a long post without sending the whole body. Posts written in the classic editor have no blocks: use get_post and update_post for them. Needs credentials with edit permission on the post.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "number",
+                        "description": "Post or page ID"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "description": "Post type of post_id: 'post' (the default), 'page', or an allowed custom post type.",
+                        "default": "post"
+                    },
+                    "block": {
+                        "type": "string",
+                        "description": "Block number from the list, such as \"3\" or \"3.2\". Omit it to list all blocks"
+                    }
+                },
+                "required": ["post_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "update_post_block".to_string(),
+            title: Some("Change one block of a post".to_string()),
+            description: "Replace, insert or delete one editor block of a post or page, sending the rest of the body unchanged (WordPress may still adjust the HTML when it saves, for example removing HTML this account may not use; the result says so). Get the block number and version from get_post_blocks. If the post was changed after it was read (version differs), nothing is changed: read it again. The check is not atomic: a save made by someone else between the check and this save can still be overwritten. content is block markup (<!-- wp:paragraph --><p>...</p><!-- /wp:paragraph -->) or Markdown with content_format 'markdown', and may hold several blocks. The change is saved at once, so on a published post it is shown on the site. Block numbers after the changed block may shift: read them again before the next change. Returns the new version.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "number",
+                        "description": "Post or page ID"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "description": "Post type of post_id: 'post' (the default), 'page', or an allowed custom post type.",
+                        "default": "post"
+                    },
+                    "block": {
+                        "type": "string",
+                        "description": "Block number from get_post_blocks, such as \"3\" or \"3.2\""
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["replace", "insert_before", "insert_after", "delete"],
+                        "description": "'replace' (the default) the block with content, insert content before or after it, or delete it",
+                        "default": "replace"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "The new blocks (not needed for delete). Inside a list, give list-item blocks or a Markdown list"
+                    },
+                    "content_format": {
+                        "type": "string",
+                        "enum": ["html", "markdown"],
+                        "description": "'html' (the default): content is block markup. 'markdown': content is Markdown, converted to blocks",
+                        "default": "html"
+                    },
+                    "version": {
+                        "type": "string",
+                        "description": "The version from get_post_blocks (its modified time and a hash of the content), to make sure the post did not change since it was read"
+                    }
+                },
+                "required": ["post_id", "block", "version"]
             }),
             ..Default::default()
         },
@@ -817,7 +893,13 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "content": {
                         "type": "string",
-                        "description": "New post content (optional)"
+                        "description": "New post content, replacing the whole body (optional). To change one block of a long post, use update_post_block instead"
+                    },
+                    "content_format": {
+                        "type": "string",
+                        "enum": ["html", "markdown"],
+                        "description": "'html' (the default): content is sent as it is. 'markdown': content is Markdown, converted to editor blocks (paragraphs, headings, lists, quotes, code, images, tables, separators; raw HTML becomes an HTML block)",
+                        "default": "html"
                     },
                     "excerpt": {
                         "type": "string",

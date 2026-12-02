@@ -320,6 +320,9 @@ impl WordPressHandler {
                     .get("content")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+                // Markdownで書いた本文は、ブロックに変換して送る（#835）
+                let content = ContentFormat::parse(&args)?.convert(content)?;
+                let content = content.as_str();
 
                 let post_type = args
                     .get("post_type")
@@ -849,10 +852,13 @@ impl WordPressHandler {
                     .get("title")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                // Markdownで書いた本文は、ブロックに変換して送る（#835）
+                let content_format = ContentFormat::parse(&args)?;
                 let content = args
                     .get("content")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+                    .map(|s| content_format.convert(s))
+                    .transpose()?;
                 let status = args
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -1209,6 +1215,76 @@ impl WordPressHandler {
                             field(&revision.content)
                         )
                     }],
+                    "isError": false
+                }))
+            }
+            "get_post_blocks" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+                let path = match args.get("block") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(parse_block_path(value)?),
+                };
+                let text = self.post_blocks_text(post_id, post_type, path).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "update_post_block" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+                let path = parse_block_path(
+                    args.get("block")
+                        .filter(|v| !v.is_null())
+                        .ok_or_else(|| McpError::InvalidParams("Missing block".to_string()))?,
+                )?;
+                let version = args
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        McpError::InvalidParams(
+                            "Missing version: pass the version value from get_post_blocks"
+                                .to_string(),
+                        )
+                    })?;
+                let action = BlockAction::parse(&args)?;
+                let format = ContentFormat::parse(&args)?;
+                // 書き換える前に、差し込むブロックを確かめる
+                let new_blocks = if action == BlockAction::Delete {
+                    None
+                } else {
+                    let content = args
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+                    let converted = format.convert(content)?;
+                    check_new_blocks(&converted)?;
+                    Some(converted)
+                };
+                let text = self
+                    .update_post_block(
+                        post_id,
+                        post_type,
+                        &path,
+                        action,
+                        new_blocks.as_deref(),
+                        version,
+                    )
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
                     "isError": false
                 }))
             }

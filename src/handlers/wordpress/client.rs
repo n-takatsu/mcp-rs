@@ -253,12 +253,23 @@ impl WordPressHandler {
     pub(super) async fn send_with_retry_within(
         &self,
         build_request: impl Fn() -> Result<reqwest::RequestBuilder, McpError>,
-        mut budget: Option<&mut ListReadBudget>,
+        budget: Option<&mut ListReadBudget>,
     ) -> Result<ReceivedResponse, McpError> {
         const MAX_RETRIES: u32 = 3;
+        self.send_attempts(build_request, budget, MAX_RETRIES).await
+    }
+
+    /// `send_with_retry_within`の本体。`max_attempts`回まで試す（1なら再送
+    /// しない）
+    async fn send_attempts(
+        &self,
+        build_request: impl Fn() -> Result<reqwest::RequestBuilder, McpError>,
+        mut budget: Option<&mut ListReadBudget>,
+        max_attempts: u32,
+    ) -> Result<ReceivedResponse, McpError> {
         const RETRY_DELAY: Duration = Duration::from_millis(1000);
 
-        for attempt in 1..=MAX_RETRIES {
+        for attempt in 1..=max_attempts {
             // 一覧の残りが無ければ、送らない。本文の受信に失敗した試行で
             // 残りを使い切ったときに、同じページを送り直さないように
             // （PR #763のレビュー）
@@ -271,7 +282,7 @@ impl WordPressHandler {
             let method = request.method().clone();
             let resend_safe = is_safe_to_resend(&method);
             let body_resend_safe = resend_safe && method != reqwest::Method::PUT;
-            let is_last = attempt == MAX_RETRIES;
+            let is_last = attempt == max_attempts;
 
             match self.client.execute(request).await {
                 Ok(response) => {
@@ -401,6 +412,32 @@ impl WordPressHandler {
             .await?;
         // 本文はログに出さない。context=editの応答には投稿の
         // 閲覧パスワードや未公開の下書き等が含まれうるため
+        debug!("Response body: {} bytes", response.body.len());
+        parse_success_body(&response.body)
+    }
+
+    /// リクエストを1回だけ送り、応答をJSONとして解析する。429でも再送
+    /// しない。読んだ時点の内容をもとに書き換えるリクエスト（ブロックの
+    /// 差し替え）で、再送を待つ間にほかの人が保存した内容を、古い内容で
+    /// 上書きしないように使う（PR #874のレビュー）
+    pub(super) async fn execute_request_once<T>(
+        &self,
+        request_builder: reqwest::RequestBuilder,
+    ) -> Result<T, McpError>
+    where
+        T: for<'de> serde::Deserialize<'de>,
+    {
+        let response = self
+            .send_attempts(
+                || {
+                    request_builder
+                        .try_clone()
+                        .ok_or_else(|| McpError::Other("Failed to clone request".to_string()))
+                },
+                None,
+                1,
+            )
+            .await?;
         debug!("Response body: {} bytes", response.body.len());
         parse_success_body(&response.body)
     }
@@ -777,6 +814,25 @@ mod tests {
             result
         );
         assert_eq!(request_count(&count), 3);
+    }
+
+    /// `execute_request_once`は、429でも再送しない（PR #874のレビュー）
+    #[tokio::test]
+    async fn test_execute_request_once_does_not_resend_on_too_many_requests() {
+        let (base_url, count) =
+            spawn_fixed_response_server("429 Too Many Requests", "{}".to_string()).await;
+        let handler = handler_for_local_server(base_url.clone());
+        let request = handler
+            .client
+            .post(format!("{base_url}/wp-json/wp/v2/posts/7"));
+        let result: Result<serde_json::Value, McpError> =
+            handler.execute_request_once(request).await;
+        assert!(
+            matches!(result, Err(McpError::ExternalApi(ref msg)) if !msg.contains("attempts")),
+            "got: {:?}",
+            result
+        );
+        assert_eq!(request_count(&count), 1);
     }
 
     #[tokio::test]
