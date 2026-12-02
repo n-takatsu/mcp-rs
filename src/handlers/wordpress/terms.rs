@@ -171,7 +171,6 @@ const NON_TERM_ROUTES: &[&str] = &[
     "sidebars",
     "widgets",
     "widget-types",
-    "menus",
     "menu-items",
     "menu-locations",
     "navigation",
@@ -500,12 +499,25 @@ impl WordPressHandler {
             })?;
         // 項目を作る・変える・消す先の経路は、そのタクソノミーだけのものに
         // 限る。2つのタクソノミーが同じ`rest_base`を名乗るときや、`rest_base`が
-        // 投稿・ユーザー等の経路のときは、どれの項目か決まらないので断る
+        // 投稿タイプ・ユーザー等の経路のときは、どれの項目か決まらないので断る
         // （PR #877のレビュー）
         let sharing = in_wp_v2.iter().filter(|(_, b, _)| *b == base).count();
-        if sharing > 1 || NON_TERM_ROUTES.contains(&base) {
+        // 投稿タイプと同じ経路（`/wp/v2/types`の`rest_base`）も、そのタクソノミー
+        // だけのものではない。項目を消すつもりで、投稿を消してしまう
+        let types: serde_json::Map<String, serde_json::Value> = self
+            .fetch_json(&format!("{}/wp-json/wp/v2/types", self.base_url), None)
+            .await?;
+        let used_by_post_type = types.values().any(|info| {
+            info.get("rest_base").and_then(|b| b.as_str()) == Some(base)
+                && info
+                    .get("rest_namespace")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("wp/v2")
+                    == "wp/v2"
+        });
+        if sharing > 1 || used_by_post_type || NON_TERM_ROUTES.contains(&base) {
             return Err(McpError::InvalidParams(format!(
-                "taxonomy '{taxonomy}' uses the REST route /wp/v2/{base}, which is not its own (another taxonomy or WordPress itself uses it), so mcp-rs does not use it"
+                "taxonomy '{taxonomy}' uses the REST route /wp/v2/{base}, which is not its own (another taxonomy, a post type or WordPress itself uses it), so mcp-rs does not use it"
             )));
         }
         Ok((base.to_string(), hierarchical))
@@ -1225,6 +1237,11 @@ mod tests {
                 r#"{"product_cat":{"name":"Product categories","rest_base":"product_cat","rest_namespace":"wp/v2"}}"#.to_string(),
             ),
             (
+                "/wp-json/wp/v2/types",
+                "200 OK",
+                r#"{"post":{"rest_base":"posts","rest_namespace":"wp/v2"}}"#.to_string(),
+            ),
+            (
                 "/wp-json/wp/v2/product_cat?per_page=100&page=1",
                 "200 OK\r\nX-WP-Total: 1\r\nX-WP-TotalPages: 1",
                 r#"[{"id":12,"name":"食器","slug":"dishes","parent":0,"count":3}]"#.to_string(),
@@ -1265,6 +1282,11 @@ mod tests {
                 "/wp-json/wp/v2/taxonomies",
                 "200 OK",
                 r#"{"topics":{"name":"Book topics","rest_base":"book-topics"},"genre":{"name":"Genres","rest_base":"topics"}}"#.to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/types",
+                "200 OK",
+                r#"{"post":{"rest_base":"posts","rest_namespace":"wp/v2"}}"#.to_string(),
             ),
             (
                 "/wp-json/wp/v2/topics?per_page=100&page=1",
@@ -1703,11 +1725,19 @@ mod tests {
             "product_tag": {"rest_base": "product_tag", "rest_namespace": "wp/v2", "hierarchical": false},
             "shared_a": {"rest_base": "shared", "rest_namespace": "wp/v2", "hierarchical": false},
             "shared_b": {"rest_base": "shared", "rest_namespace": "wp/v2", "hierarchical": false},
-            "people": {"rest_base": "users", "rest_namespace": "wp/v2", "hierarchical": false}
+            "people": {"rest_base": "users", "rest_namespace": "wp/v2", "hierarchical": false},
+            "genre": {"rest_base": "books", "rest_namespace": "wp/v2", "hierarchical": false},
+            "nav_menu": {"rest_base": "menus", "rest_namespace": "wp/v2", "hierarchical": false}
         })
         .to_string();
         let (base, captured) = spawn_routing_capturing_server(vec![
             ("/wp-json/wp/v2/taxonomies", taxonomies),
+            (
+                "/wp-json/wp/v2/types",
+                serde_json::json!({"book": {"rest_base": "books", "rest_namespace": "wp/v2"}})
+                    .to_string(),
+            ),
+            ("/wp-json/wp/v2/menus", term_json(9, "main")),
             ("/wp-json/wp/v2/categories", term_json(5, "ニュース")),
             ("/wp-json/wp/v2/tags", term_json(6, "rust")),
             ("/wp-json/wp/v2/product_cat", term_json(7, "靴")),
@@ -1726,6 +1756,12 @@ mod tests {
                 serde_json::json!({"taxonomy": "post_tag", "term_id": 6, "name": "rust"}),
                 "PUT /wp-json/wp/v2/tags/6",
                 "Updated term ID 6 in tags to 'rust'",
+            ),
+            (
+                "update_term",
+                serde_json::json!({"taxonomy": "nav_menu", "term_id": 9, "name": "main"}),
+                "PUT /wp-json/wp/v2/menus/9",
+                "Updated term ID 9 in menus to 'main'",
             ),
             (
                 "delete_term",
@@ -1824,6 +1860,12 @@ mod tests {
                 "delete_term",
                 serde_json::json!({"taxonomy": "people", "term_id": 1, "force": true}),
                 "/wp/v2/users, which is not its own",
+            ),
+            // 投稿タイプと同じ経路では、項目のつもりで投稿を消してしまう
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "genre", "term_id": 1, "force": true}),
+                "/wp/v2/books, which is not its own",
             ),
         ] {
             let result = call_tool_with(&handler, tool, args.clone()).await;

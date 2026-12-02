@@ -87,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （`category`・`post_tag`のほか、カスタムのタクソノミーの名前か`rest_base`）。
   カスタムのタクソノミーの項目も、作る・変える・消すことができるようになった。
   階層の無いタクソノミー（タグ等）に`parent`を渡すと断る。ほかのタクソノミーと
-  同じ`rest_base`や、`users`・`posts`等のWordPressの経路を名乗るタクソノミーは、
+  同じ`rest_base`や、投稿タイプ・`users`等のWordPressの経路を名乗るタクソノミーは、
   どれの項目を変えるか決まらないので断る。`get_terms`は、
   項目の説明も返す。固定ページの一覧（`get_pages`）と、投稿と固定ページの
   全部（`get_all_content`）は、`get_posts`の`post_type`（`page`・`all`）にした。
