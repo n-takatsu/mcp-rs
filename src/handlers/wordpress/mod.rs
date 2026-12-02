@@ -3,9 +3,9 @@
 //! 分けている（#858）:
 //! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧
 //! - `client`: REST APIとのやりとり。`types`: REST APIの型とツールの引数の型
-//! - `posts`・`terms`・`comments`・`media`・`revisions`・`settings`・`embeds`・
-//!   `health`: 機能ごとのツールの処理
-//! - `listing`・`format`・`slug`・`upload`・`resources`: ツールが共有する道具
+//! - `posts`・`blocks`・`terms`・`comments`・`media`・`revisions`・`settings`・
+//!   `embeds`・`health`: 機能ごとのツールの処理
+//! - `listing`・`format`・`markdown`・`slug`・`upload`・`resources`: ツールが共有する道具
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -26,6 +26,7 @@ use crate::security::{
     AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter, SecureCredentials,
 };
 
+mod blocks;
 mod client;
 mod comments;
 mod dispatch;
@@ -33,6 +34,7 @@ mod embeds;
 mod format;
 mod health;
 mod listing;
+mod markdown;
 mod media;
 mod posts;
 mod resources;
@@ -46,11 +48,13 @@ mod tool_definitions;
 mod types;
 mod upload;
 
+use self::blocks::*;
 use self::client::*;
 use self::comments::*;
 use self::format::*;
 use self::health::*;
 use self::listing::*;
+use self::markdown::*;
 pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
 use self::posts::*;
 use self::resources::*;
@@ -166,6 +170,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "get_revisions"
         | "get_revision"
         | "compare_revisions"
+        | "get_post_blocks"
+        | "update_post_block"
         | "restore_revision" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
         "update_category" | "delete_category" => "category_id",

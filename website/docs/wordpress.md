@@ -37,6 +37,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **SEO Integration**: Meta fields for Yoast SEO and other plugins
 - **Post Retrieval**: Get all published posts with metadata
 - **Complete CRUD**: Create, read, update, and delete operations
+- **Blocks and Markdown**: Read a post as editor blocks and change one block (`get_post_blocks`, `update_post_block`); write the body in Markdown (`content_format`) (v0.33.0 and later)
 - **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
 
 ## 🖼️ Media Management
@@ -207,7 +208,8 @@ From v0.33.0, this one tool replaces `create_advanced_post`, `create_post_with_c
 
 **Parameters:**
 - `title` (string): Post/page title
-- `content` (string): Post/page content (HTML or Gutenberg block markup)
+- `content` (string): Post/page content (HTML or Gutenberg block markup, or Markdown with `content_format`)
+- `content_format` (string, optional): `html` (the default) sends `content` as it is. `markdown` converts Markdown to editor blocks first. See [Markdown](#markdown) (v0.33.0 and later)
 - `post_type` (string, optional): "post" (投稿) or "page" (固定ページ), or a type listed in [`post_types`](#custom-post-types) [default: "post"]
 - `status` (string, optional): "publish" (公開), "draft" (下書き), "pending" (レビュー待ち), "private" (非公開), "future" (予約投稿、`date`が必須), or a custom status registered on the site (for example by a plugin) [default: "draft"]
 - `date` (string, optional): Publication date (ISO8601 format, required for "future" status)
@@ -292,7 +294,8 @@ Update an existing WordPress post.
 - `post_id` (number): ID of the post to update
 - `post_type` (string, optional): `post` (default) or `page`, or a type listed in [`post_types`](#custom-post-types). A page needs `"post_type": "page"`
 - `title` (string, optional): New post title
-- `content` (string, optional): New post content
+- `content` (string, optional): New post content, replacing the whole body. To change one part of a long post, use [`update_post_block`](#blocks)
+- `content_format` (string, optional): `html` (the default) sends `content` as it is. `markdown` converts Markdown to editor blocks first. See [Markdown](#markdown) (v0.33.0 and later)
 - `excerpt` (string, optional): New excerpt, the short summary shown in post lists and often used as the meta description. `""` lets WordPress make one from the content again. `get_post` shows the current one. A custom post type without excerpt support does not keep it, and the result says so (v0.30.0 and later)
 - `status` (string, optional): New post status: `publish`, `draft`, `pending`, `private`, or `future` (scheduled). `future` needs `date`, unless the post is already scheduled
 - `date` (string, optional): Publication date, ISO8601 in the site's time zone (for example `2030-01-01T10:00:00`). See [Scheduling an existing post](#scheduling-an-existing-post) (v0.29.0 and later)
@@ -338,6 +341,35 @@ To check a draft first and schedule it afterwards, update it with `status: "futu
 - For an already scheduled post, `status: "future"` without `date` keeps the schedule by not sending `status` at all (v0.30.0 and later). If another editor cancelled the schedule after mcp-rs read the post, sending `future` again would bring it back or publish the post immediately
 - To change the time of a scheduled post, send only `date`
 - `get_posts` with `status: "future"` lists the scheduled posts
+
+### Blocks {#blocks}
+
+The body of a post written in the block editor is a list of blocks, separated by comments such as `<!-- wp:paragraph -->` and `<!-- /wp:paragraph -->`. These tools read the body block by block and change one block, so a long post does not have to be sent again in full, and the rest of the body stays exactly as it is (v0.33.0 and later). They need credentials with permission to edit the post. Posts written in the classic editor have no blocks: use `get_post` and `update_post` for them.
+
+- `get_post_blocks`: the blocks of a post or page, in order: block number (nested blocks, such as the items of a list, as `3.1`, `3.2`), block name, attributes and the start of the text, and the post's `modified` value. With `block`, one block's full source. Parameters: `post_id` (required), `post_type`, `block`
+- `update_post_block`: replace, insert before or after, or delete one block. Parameters: `post_id`, `block`, `modified` (required), `action` (`replace`, the default, `insert_before`, `insert_after` or `delete`), `content` (the new blocks, not needed for `delete`), `content_format`, `post_type`
+
+`update_post_block` changes nothing if the post was changed after `get_post_blocks` read it (its `modified` differs): read it again. `content` must be block markup (text outside block comments is refused, as the editor would show it as a classic block), or Markdown with `content_format: "markdown"`. It may hold several blocks; inside a list, give `list-item` blocks. Block numbers after the changed block can shift, so read them again before the next change. The change is saved at once, so on a published post it is shown on the site.
+
+The block comments are read the same way as WordPress (`parse_blocks`). If they are not balanced (a block opened and not closed, or closed by another name), the block tools refuse the post.
+
+### Markdown {#markdown}
+
+`create_post`, `update_post` and `update_post_block` take `content_format: "markdown"`: `content` is then Markdown, and mcp-rs converts it to the blocks the block editor saves, so that the editor opens it without "This block contains unexpected or invalid content" (v0.33.0 and later).
+
+| Markdown | Block |
+|----------|-------|
+| Paragraph | `core/paragraph` |
+| A paragraph with only an image (`![alt](url)`) | `core/image` |
+| `#` to `######` headings | `core/heading` (`level`, except for `##`) |
+| `-` and `1.` lists, nested lists | `core/list` and `core/list-item` (`ordered`, `start`) |
+| `>` quote | `core/quote`, with the blocks inside |
+| Fenced or indented code | `core/code` |
+| Table (GitHub style, with a header row) | `core/table` |
+| `---` | `core/separator` |
+| An HTML block | `core/html`, as it is |
+
+Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text is kept as it is. An image keeps its URL: it is not looked up in the media library, so the block has no media ID.
 
 ### Revisions {#revisions}
 
@@ -590,7 +622,8 @@ Update an existing WordPress post with comprehensive options.
 - `post_id` (number): ID of post to update
 - `post_type` (string, optional): `post` (default) or `page`, or a type listed in [`post_types`](#custom-post-types). A page needs `"post_type": "page"`
 - `title` (string, optional): New post title
-- `content` (string, optional): New post content
+- `content` (string, optional): New post content, replacing the whole body. To change one part of a long post, use [`update_post_block`](#blocks)
+- `content_format` (string, optional): `html` (the default) sends `content` as it is. `markdown` converts Markdown to editor blocks first. See [Markdown](#markdown) (v0.33.0 and later)
 - `excerpt` (string, optional): New excerpt, the short summary shown in post lists and often used as the meta description. `""` lets WordPress make one from the content again. `get_post` shows the current one. A custom post type without excerpt support does not keep it, and the result says so (v0.30.0 and later)
 - `status` (string, optional): `publish`, `draft`, `pending`, `private`, or `future` (scheduled, with `date`). Unchanged when omitted
 - `date` (string, optional): Publication date, ISO8601 in the site's time zone. See [Scheduling an existing post](#scheduling-an-existing-post)

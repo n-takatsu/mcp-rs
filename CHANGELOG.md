@@ -21,6 +21,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_revision`と`get_post`で2つの版の全文を読み比べていた。
   `restore_revision`の説明に、戻す前に`compare_revisions`で確かめるよう書いた。
   WordPressのツールは38個になった
+- WordPressの記事を、エディターのブロック単位で読み、1つだけ差し替えるツール
+  `get_post_blocks`・`update_post_block`を足した（#812）。`get_post_blocks`は、
+  ブロックの番号（入れ子は`3.1`等）・名前・属性・文の始めと、記事の`modified`を
+  返し、`block`で1つのブロックの原文を返す。`update_post_block`は、番号で指した
+  ブロックを差し替え・前後に足し・消し、本文のほかの部分は1文字も変えない。
+  読んだ時点から記事が変わっていたら（`modified`が違えば）、書き換えない。
+  区切りのコメントは、WordPressの`parse_blocks`と同じ規則で読む。クラシック
+  エディターの記事や、区切りのそろわない記事は扱わない。WordPressのツールは
+  40個になった
+- `create_post`・`update_post`・`update_post_block`に、本文の形式を選ぶ
+  `content_format`を足した（#835）。`markdown`を渡すと、Markdownの本文を、
+  ブロックエディターが保存するのと同じ形のブロック（段落・見出し・リスト・
+  引用・コード・画像・表・区切り線。HTMLの塊は`core/html`）に変換して送る。
+  既定の`html`は、これまでと同じく、そのまま送る。画像は、メディアライブラリの
+  IDを探さず、URLのまま入れる
 
 ### Changed
 
