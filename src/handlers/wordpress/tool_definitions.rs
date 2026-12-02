@@ -350,7 +350,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "compare_revisions".to_string(),
             title: Some("Compare two versions".to_string()),
-            description: "Show what changed between two versions of a post or page: a revision and the current content, or two revisions. Returns a unified diff of the title, content and excerpt, compared line by line as editable source (HTML with block comments). Fields that did not change are only named. A long diff is cut at 400 lines or 32 KB, and the result says so. Use it before restore_revision to check what the restore will change. Get revision IDs from get_revisions; needs credentials with edit permission on the post.".to_string(),
+            description: "Show what changed between two versions of a post or page: a revision and the current content, or two revisions. Returns a unified diff of the title, content and excerpt, compared line by line as editable source (HTML with block comments). Fields that did not change are only named. A long diff is cut at 400 lines or 32 KB, and the result says so. Use it to see the differences before restore_revision; the restore itself writes the revision's source as it is then. Get revision IDs from get_revisions; needs credentials with edit permission on the post.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

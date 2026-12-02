@@ -232,7 +232,7 @@ pub(super) fn compare_versions_text(
     }
     if !one_side.is_empty() {
         text.push_str(&format!(
-            "\nNot compared: {} (only one version has it; restore_revision does not change a field the revision does not have).",
+            "\nNot compared: {} (only one version has it).",
             one_side.join(", ")
         ));
     }
@@ -901,7 +901,7 @@ mod tests {
         let text = compare_versions_text("post", 7, &old, &new);
         assert!(text.ends_with("\n-a\n+a "), "{text:?}");
         assert!(
-            text.contains("Changed: content.\nNot compared: excerpt (only one version has it;"),
+            text.contains("Changed: content.\nNot compared: excerpt (only one version has it)."),
             "{text}"
         );
         assert!(!text.contains("--- excerpt"), "{text}");
