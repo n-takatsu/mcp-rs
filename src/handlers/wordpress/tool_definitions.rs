@@ -474,6 +474,85 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "replace_in_posts".to_string(),
+            title: Some("Replace text in many posts".to_string()),
+            description: "Replace a text in the content of many posts or pages at once, such as an old URL, a product name or an affiliate link. find is plain text, not a regular expression. Only the content (the body) is changed, not titles or excerpts. By default (apply false) it is a dry run that changes nothing: it returns the posts that contain find, the places with the text around them, a plan, and targets. Show the places to the user. Then call it again with the same find, replace, case_sensitive and post_type, apply true, the plan and the targets: only those posts are changed, and a post that was changed after the dry run is skipped. One call changes at most 50 posts. Changes that would break the editor blocks (such as text inside a block's settings) are not made. Each changed post is saved at once, so a published post changes on the site; it can be undone with restore_revision. Needs credentials with edit permission.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "find": {
+                        "type": "string",
+                        "description": "The text to find (plain text, at most 200 characters)"
+                    },
+                    "replace": {
+                        "type": "string",
+                        "description": "The new text. An empty string removes find"
+                    },
+                    "case_sensitive": {
+                        "type": "boolean",
+                        "description": "Match upper and lower case exactly (the default: true)",
+                        "default": true
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "enum": ["post", "page"],
+                        "description": "Which posts: 'post' (the default) or 'page'",
+                        "default": "post"
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "Dry run only: which posts to search, as in get_posts: 'publish' (the default), 'draft', 'future', 'private', 'any', or several separated by commas"
+                    },
+                    "categories": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1},
+                        "description": "Dry run only: only posts in any of these category IDs"
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1},
+                        "description": "Dry run only: only posts with any of these tag IDs"
+                    },
+                    "author": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Dry run only: only posts by this author user ID"
+                    },
+                    "after": {
+                        "type": "string",
+                        "description": "Dry run only: only posts published after this date (e.g. '2026-01-01')"
+                    },
+                    "before": {
+                        "type": "string",
+                        "description": "Dry run only: only posts published before this date"
+                    },
+                    "apply": {
+                        "type": "boolean",
+                        "description": "false (the default): a dry run that changes nothing. true: replace in targets, with plan",
+                        "default": false
+                    },
+                    "plan": {
+                        "type": "string",
+                        "description": "With apply true: the plan that the dry run returned"
+                    },
+                    "targets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "post_id": {"type": "integer", "minimum": 1},
+                                "version": {"type": "string"}
+                            },
+                            "required": ["post_id", "version"]
+                        },
+                        "description": "With apply true: the targets that the dry run returned (1 to 50). Remove posts that should not be changed"
+                    }
+                },
+                "required": ["find", "replace"]
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "compare_revisions".to_string(),
             title: Some("Compare two versions".to_string()),
             description: "Show what changed between two versions of a post or page: a revision and the current content, or two revisions. Returns a unified diff of the title, content and excerpt, compared line by line as editable source (HTML with block comments). Fields that did not change are only named. A long diff is cut at 400 lines or 32 KB, and the result says so. Use it to see the differences before restore_revision; the restore itself writes the revision's source as it is then. Get revision IDs from get_revisions; needs credentials with edit permission on the post.".to_string(),

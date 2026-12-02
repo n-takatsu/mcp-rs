@@ -1232,6 +1232,80 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "replace_in_posts" => {
+                // 複数の記事の本文の文字列を、一括で置き換える（#837）。既定は
+                // 確かめるだけで、書き込まない
+                let args = params.arguments.unwrap_or_default();
+                let replacement = Replacement::parse(&args)?;
+                let post_type = revision_post_type_arg(&args)?;
+                if post_type == "all" {
+                    return Err(McpError::InvalidParams(
+                        "post_type must be one post type, such as 'post' or 'page'".to_string(),
+                    ));
+                }
+                let apply = match args.get("apply") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(apply)) => *apply,
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "apply must be true or false".to_string(),
+                        ))
+                    }
+                };
+                const FILTERS: [&str; 6] =
+                    ["status", "categories", "tags", "author", "after", "before"];
+                let text = if apply {
+                    if let Some(filter) = FILTERS.iter().find(|key| args.contains_key(**key)) {
+                        return Err(McpError::InvalidParams(format!(
+                            "{filter} is used only in the dry run; with apply true, the posts are the targets from the dry run"
+                        )));
+                    }
+                    let plan = args
+                        .get("plan")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            McpError::InvalidParams(
+                                "Missing plan: pass the plan that the dry run (apply false) returned"
+                                    .to_string(),
+                            )
+                        })?;
+                    let targets = replace_targets_arg(&args)?;
+                    self.replace_in_posts_apply(&replacement, post_type, plan, &targets)
+                        .await?
+                } else {
+                    if let Some(key) = ["plan", "targets"]
+                        .iter()
+                        .find(|key| args.contains_key(**key))
+                    {
+                        return Err(McpError::InvalidParams(format!(
+                            "{key} is used only with apply true"
+                        )));
+                    }
+                    let filters: HashMap<String, serde_json::Value> = args
+                        .iter()
+                        .filter(|(key, _)| FILTERS.contains(&key.as_str()))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
+                    let query = post_list_query_arg(&filters, post_type != "page")?;
+                    if post_type != "page" {
+                        self.check_terms_taxonomies(
+                            post_type,
+                            None,
+                            Some(&query.categories),
+                            Some(&query.tags),
+                            false,
+                        )
+                        .await?;
+                    }
+                    self.replace_in_posts_preview(&replacement, post_type, query)
+                        .await?
+                };
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "compare_revisions" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = positive_id_arg(&args, "post_id")?

@@ -249,7 +249,8 @@ Lists available tools.
 
 - `get_*`, `compare_revisions` and `wordpress_health_check`: `readOnlyHint: true`
 - `create_*` and `upload_media`: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` (they add new items, and each call adds another one)
-- `update_*`, `set_*`, `delete_*`, and `restore_revision`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` (they change or delete existing items)
+- `update_*` (except `update_post_block`), `set_*`, `delete_*`, and `restore_revision`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` (they change or delete existing items)
+- `update_post_block` and `replace_in_posts`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` (calling again can insert the block again, or replace the new text again)
 - All WordPress tools: `openWorldHint: false` (they work only with the configured WordPress site)
 
 #### `mcp_rs_status`

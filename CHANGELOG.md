@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WordPressの複数の記事の本文の文字列を、一括で置き換えるツール`replace_in_posts`を
+  足した（#837）。古いURL・商品名・アフィリエイトのリンク等を置き換える。
+  既定は確かめるだけ（dry-run）で、書き込まず、置き換える記事と、記事ごとに
+  3つまでの箇所の前後、`plan`と`targets`（記事のIDと版）を返す。`apply`を
+  `true`にし、`plan`と`targets`を渡すと、その記事だけを置き換える。確かめた
+  後に変わった記事（版が違う記事）は飛ばして知らせる。探す文字列は、
+  正規表現ではなく、そのままの文字として探す（`case_sensitive`で大文字・
+  小文字を区別するかを選ぶ）。置き換えるのは本文だけ。1回で置き換える記事は
+  50まで。ブロックの属性の中を置き換えて、ブロックを壊す記事は置き換えない。
+  保存は再送しない。取り消しは`restore_revision`で行う。対象は、`get_posts`と
+  同じく、状態・カテゴリー・タグ・投稿者・日付で絞れる。書き換えるツール
+  として示し（`destructive_hint`）、監査ログの対象にする（`replace_`で
+  始まるツールを、書き換えるツールに足した）。`@read_only`には入らない。
+  WordPressのツールは32個になった
 - `mcp-rs check`が、プラグインの`env`の`${VAR}`と、`env`に直接書いたAPIキー・
   トークンらしい値（`sk-`・`ghp_`・`github_pat_`・`glpat-`・`xoxb-`・`AKIA`等で
   始まる値）を警告し、`mcp-rs plugin keyring set`へ移す案内を出すようにした
