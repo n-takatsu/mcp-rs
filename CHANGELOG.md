@@ -48,9 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `create_post`を足す
 - 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に`create_post`を
   書いていると、そのキーで、これまでの`create_advanced_post`にできたこと
-  （固定ページ・許したカスタム投稿タイプの作成、予約投稿、`meta`等）も
-  できるようになる（#795）。題と本文だけの作成に限りたいキーは、WordPressの
-  ユーザーの権限グループ（投稿者等）で絞る
+  （固定ページ・許したカスタム投稿タイプの作成、`date`を付けた予約投稿、
+  `meta`等）もできるようになる（#795）。mcp-rsでは、キーを題と本文だけの
+  作成に限ることはできない。公開・予約・固定ページの作成をさせたくないときは、
+  WordPressのユーザーを寄稿者（Contributor）にする（`publish_posts`・
+  `edit_pages`が無いので、WordPressが断る）。投稿者（Author）は、公開も
+  予約もできる
 
 ### Deprecated
 
@@ -62,7 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   古い名前で判定する（新しい名前だけを書いたキーでは、古い名前は使えない）。
   古い名前で呼ばれたら、前の版のツールに無かった引数は、前の版と同じく使わない
   （古い名前だけを許したキーで、本文・公開状態の変更や固定ページの作成等を
-  させない）。
+  させない）。古い名前が無くなった後、カテゴリー・タグの変更には`update_post`を
+  許す。`update_post`は、本文・公開状態等も変えられる
   プロンプト・スクリプト・`tools`の古い名前は、新しい名前に替える
 
 - プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の参照）を非推奨にした（#866）。
