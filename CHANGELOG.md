@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （REST APIとのやりとりのログは`mcp_rs::handlers::wordpress`から
   `mcp_rs::handlers::wordpress::client`へ、等）。`target`で絞り込んでいる場合は、
   `mcp_rs::handlers::wordpress`で始まるものを選ぶ
+- `src/plugin_proxy/mod.rs`（約4,950行）を、役割ごとのファイルに分けた（#867）。
+  処理は変えず、置き場所だけを移した。渡す環境変数（`env.rs`）・コンテナと
+  通信先の許可リストのプロキシ（`container.rs`）・後片付け（`cleanup.rs`）・
+  プラグインとのMCPの通信（`connection.rs`）。テストも、それぞれのファイルへ
+  移した。ライブラリとして使う名前（`mcp_rs::plugin_proxy::PluginHandler`等）と
+  プラグインの動きは変わらない。ログの`target`には、移したファイルの名前が付く
+  （`mcp_rs::plugin_proxy::connection`等）
 
 ### Fixed
 
