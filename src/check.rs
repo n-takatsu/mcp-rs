@@ -1307,7 +1307,11 @@ mod tests {
         assert_eq!(statuses, [Status::Warn, Status::Warn, Status::Skip]);
         let rendered = report.render();
         assert!(
-            rendered.contains("${MCP_RS_TEST_PLUGIN_API_KEY}"),
+            rendered.contains("env: API_KEY reads an environment variable"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("MCP_RS_TEST_PLUGIN_API_KEY"),
             "{rendered}"
         );
         assert!(
@@ -1337,7 +1341,7 @@ mod tests {
         assert!(report.items.iter().any(|(status, item, detail)| {
             *status == Status::Warn
                 && item == "plugin 'echo'"
-                && detail.starts_with("env: PLUGIN_TOKEN reads ${PATH}")
+                && detail.starts_with("env: PLUGIN_TOKEN reads an environment variable")
         }));
         let (status, _, detail) = report
             .items

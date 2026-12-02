@@ -1994,7 +1994,7 @@ fn expand_home_dir(path: &str, home: Option<&str>) -> Option<String> {
 
 /// 文字列の中の`${VAR}`の変数名（`expand_env_vars`と同じ読み方）。
 /// `}`が無いところから後は読まない（展開の時にエラーになる）
-pub(crate) fn referenced_env_vars(input: &str) -> Vec<&str> {
+fn referenced_env_vars(input: &str) -> Vec<&str> {
     let mut names = Vec::new();
     let mut rest = input;
     while let Some(start) = rest.find("${") {

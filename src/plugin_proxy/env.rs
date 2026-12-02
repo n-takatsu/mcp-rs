@@ -127,18 +127,10 @@ fn looks_like_secret(value: &str) -> bool {
             .any(|prefix| value.starts_with(prefix))
 }
 
-/// 環境変数の名前として普通の書き方か（英数字と`_`、数字で始まらない、
-/// 64文字まで）。警告に出してよい名前かを見る（PR #871のレビュー）
-fn is_plain_env_var_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// `env`の書き方への警告（`mcp-rs check`。#866）。値の`${VAR}`（mcp-rsの
 /// 環境変数の参照）は非推奨。直接書いたAPIキーらしい値は、資格情報ストア
-/// （`keyring`）へ移す案内を出す。値は出さない。名前順
+/// （`keyring`）へ移す案内を出す。値は出さない。`${...}`の中も、値を書いて
+/// いることがあるので出さない（PR #871のレビュー）。名前順
 pub fn env_warnings(config: &PluginConfig) -> Vec<String> {
     let set = format!("mcp-rs plugin keyring set {}", config.name);
     let mut keys: Vec<&String> = config.env.keys().collect();
@@ -147,26 +139,8 @@ pub fn env_warnings(config: &PluginConfig) -> Vec<String> {
     for key in keys {
         let value = &config.env[key];
         if value.contains("${") {
-            let names = crate::config::referenced_env_vars(value)
-                .iter()
-                // 変数の名前らしいものだけを出す。`${TOKEN:-<値>}`等、`${...}`の
-                // 中に値を書いていても、警告に出さない（PR #871のレビュー）
-                .map(|name| {
-                    if is_plain_env_var_name(name) && !looks_like_secret(name) {
-                        format!("${{{name}}}")
-                    } else {
-                        "${...}".to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let what = if names.is_empty() {
-                "${...}".to_string()
-            } else {
-                names
-            };
             warnings.push(format!(
-                "env: {key} reads {what} from the environment variables of mcp-rs. This is deprecated: MCP clients such as Claude Desktop do not pass your environment variables to mcp-rs, and an unset variable is silently not passed. For an API key or token, remove {key} from env, then store it with `{set}`; otherwise write the value itself"
+                "env: {key} reads an environment variable of mcp-rs with ${{...}} (what is inside is not shown). This is deprecated: MCP clients such as Claude Desktop do not pass your environment variables to mcp-rs, and an unset variable is silently not passed. For an API key or token, remove {key} from env, then store it with `{set}`; otherwise write the value itself"
             ));
         } else if looks_like_secret(value) {
             warnings.push(format!(
@@ -311,9 +285,10 @@ mod tests {
                 "DEFAULTED".to_string(),
                 "${TOKEN:-ghp_0123456789abcdefghij}".to_string(),
             ),
+            // 決まった接頭辞の無い秘密の値も出さない
             (
                 "INNER".to_string(),
-                "${ghp_0123456789abcdefghij}/${HOME}".to_string(),
+                "${Plain0123456789Secret}/${HOME}".to_string(),
             ),
             ("OPENAI_API_KEY".to_string(), key.to_string()),
             (
@@ -327,17 +302,20 @@ mod tests {
         let warnings = env_warnings(&config);
         assert_eq!(warnings.len(), 6, "{warnings:?}");
         // 名前順
-        assert!(warnings[0].starts_with("env: API_KEY reads ${SEARCH_API_KEY} "));
+        assert!(warnings[0]
+            .starts_with("env: API_KEY reads an environment variable of mcp-rs with ${...} "));
         assert!(warnings[0].contains("deprecated"));
         assert!(warnings[0].contains("`mcp-rs plugin keyring set p`"));
-        assert!(warnings[1].starts_with("env: BROKEN reads ${...} "));
-        assert!(warnings[2].starts_with("env: DEFAULTED reads ${...} "));
+        assert!(warnings[1].starts_with("env: BROKEN reads an environment variable"));
+        assert!(warnings[2].starts_with("env: DEFAULTED reads an environment variable"));
         assert!(warnings[3].starts_with("env: the value of GITHUB_TOKEN looks like"));
-        assert!(warnings[4].starts_with("env: INNER reads ${...}, ${HOME} "));
+        assert!(warnings[4].starts_with("env: INNER reads an environment variable"));
         assert!(warnings[5].starts_with("env: the value of OPENAI_API_KEY looks like"));
-        assert!(warnings
-            .iter()
-            .all(|w| !w.contains(key) && !w.contains("ghp_0")));
+        assert!(warnings.iter().all(|w| !w.contains(key)
+            && !w.contains("ghp_0")
+            && !w.contains("SEARCH_API_KEY")
+            && !w.contains("Plain0123")
+            && !w.contains("HOME")));
     }
 
     /// Windowsでは、環境変数の名前の大文字・小文字を区別しない（PR #843のレビュー）
