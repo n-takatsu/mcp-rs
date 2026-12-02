@@ -1226,10 +1226,19 @@ impl WordPressHandler {
                 let (old, new) = self
                     .compare_revisions(post_id, from_revision_id, to_revision_id, post_type)
                     .await?;
+                // 長い記事の差分は時間がかかるので、非同期のワーカーを
+                // ふさがないよう、ブロックしてよいスレッドで求める（PR #873の
+                // レビュー）
+                let post_type_owned = post_type.to_string();
+                let text = tokio::task::spawn_blocking(move || {
+                    compare_versions_text(&post_type_owned, post_id, &old, &new)
+                })
+                .await
+                .map_err(|e| McpError::Internal(format!("comparing the versions failed: {e}")))?;
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": compare_versions_text(post_type, post_id, &old, &new)
+                        "text": text
                     }],
                     "isError": false
                 }))
