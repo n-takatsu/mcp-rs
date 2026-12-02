@@ -2202,7 +2202,7 @@ mod tests {
             .list_tools()
             .await
             .unwrap();
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 32);
         for old in [
             "get_categories",
             "get_tags",

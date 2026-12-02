@@ -38,6 +38,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Post Retrieval**: Get all published posts with metadata
 - **Complete CRUD**: Create, read, update, and delete operations
 - **Blocks and Markdown**: Read a post as editor blocks and change one block (`get_post_blocks`, `update_post_block`); write the body in Markdown (`content_format`) (v0.33.0 and later)
+- **Bulk Replace**: Replace a text in the content of many posts at once, after a dry run (`replace_in_posts`; v0.33.0 and later)
 - **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
 
 ## 🖼️ Media Management
@@ -371,6 +372,44 @@ The block comments are read the same way as WordPress (`parse_blocks`). If they 
 | An HTML block | `core/html`, as it is |
 
 Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text, and HTML in a list item, is kept as it is. HTML with a comment that looks like a block comment (`<!-- wp:... -->`) is refused, as it would break the blocks. Text after a nested list in the same list item is refused too, as the item cannot keep that order: put the text before the nested list, or in a new item. Quotes and lists nested more than 64 deep are refused. An image keeps its URL: it is not looked up in the media library, so the block has no media ID.
+
+### Replacing text in many posts {#replace}
+
+`replace_in_posts` replaces a text in the content of many posts or pages at once, such as an old URL, a product name or an affiliate link (v0.33.0 and later). It works in two steps:
+
+1. **Dry run** (the default, `apply` false): nothing is changed. It reads the posts with their editable source and returns the ones whose content contains `find`, with up to three places each (the text around them, as `[old → new]`), a `plan`, and `targets` (each post's ID and version). Show the places to the user
+2. **Apply** (`apply` true): pass the same `find`, `replace`, `case_sensitive` and `post_type`, the `plan`, and the `targets` (remove the posts that should not be changed). Only those posts are changed. A post that was changed after the dry run (its version differs) is skipped and listed, as is a post that could not be read or saved
+
+```json
+{
+  "tool": "replace_in_posts",
+  "arguments": {
+    "find": "https://old-shop.example/",
+    "replace": "https://shop.example/",
+    "status": "any"
+  }
+}
+```
+
+**Parameters:**
+- `find` (string): The text to find, at most 200 characters. It is plain text, not a regular expression
+- `replace` (string): The new text. An empty string removes `find`
+- `case_sensitive` (boolean, optional): Match upper and lower case exactly [default: true]
+- `post_type` (string, optional): `post` (the default), `page`, or a type listed in [`post_types`](#custom-post-types)
+- `status`, `categories`, `tags`, `author`, `after`, `before` (optional, dry run only): Which posts to search, as in [`get_posts`](#get_posts). Without `status`, only published posts
+- `apply` (boolean, optional): `true` to replace [default: false]
+- `plan`, `targets` (with `apply` true): From the dry run
+
+Notes:
+
+- Only the content is changed, not the title or the excerpt
+- One call changes at most 50 posts. When more posts contain `find`, the dry run lists the first 50: apply them, then run the dry run again for the rest. If `replace` contains `find` (such as `x` to `xx`), the changed posts still contain `find`, so the next dry run lists them again, and applying them again would replace the new text again (`xxxx`). Then narrow each dry run (for example with `after` and `before`) to the posts not yet replaced; the dry run warns about this
+- A post whose content would become larger than 8 MB is not changed
+- A change that would break the editor blocks is not made: for example, replacing text inside a block's settings (the JSON in `<!-- wp:image {...} -->`) so that WordPress could no longer read them. The dry run lists those posts; change them with `get_post_blocks` and `update_post_block`
+- Each post is saved at once, one after another, so a published post changes on the site. If saving fails in the middle, the posts before it stay changed; the result lists each post. The check of the version is not atomic: a save made by someone else between the check and the save can still be overwritten
+- To undo a post, restore its previous revision with `get_revisions` and `restore_revision` (see [Revisions](#revisions)), if the site keeps revisions
+- The dry run asks WordPress to search for the longest word of `find`, then checks each post's source itself, so it reads only the posts that may contain it
+- The tool changes posts, so it is not in `@read_only`: allow `replace_in_posts` by name in an API key's or access token's `tools`. The dry run needs that permission too
 
 ### Revisions {#revisions}
 

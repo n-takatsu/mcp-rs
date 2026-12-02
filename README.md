@@ -8,14 +8,14 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 [![Version](https://img.shields.io/badge/Version-v0.32.0-blue)](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.32.0)
 [![Rust](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FRedRing2020%2FRedRing%2Fdevelop%2Frust-toolchain.toml&query=%24.toolchain.channel&label=rust&logo=rust&color=orange)](rust-toolchain.toml)
-![Implementation](https://img.shields.io/badge/WordPress_Tools-31_Available-green)
+![Implementation](https://img.shields.io/badge/WordPress_Tools-32_Available-green)
 ![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-green)
 
 ## Overview
 
 `mcp-rs` is an MCP server written in Rust. MCP clients such as Claude Desktop and Claude Code connect to it over STDIO, and other clients over HTTP. It offers:
 
-- 31 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
+- 32 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
 - Read-only tools for one PostgreSQL, MySQL, MariaDB, SQLite, Redis, or MongoDB database (writes only when allowed)
 - The tools of external MCP servers, started as plugins (child process, Docker container, or Kubernetes Job)
 - For HTTP mode: API key or OAuth 2.1 authentication, per-caller tool limits, TLS/mTLS, rate limiting, and an audit log
@@ -30,10 +30,11 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **Configuration**: One TOML file, with `${VAR}` for values from environment variables
 - **Status Tool**: `mcp_rs_status` shows the version, config file, log files, and what failed to start
 
-## **WordPress Integration (31 Tools)**
+## **WordPress Integration (32 Tools)**
 
 - **Posts & Pages Management**: Create, read (full editable source), update, and delete posts and pages, with SEO metadata and scheduling; list revisions and restore one
 - **Blocks and Markdown**: Read a post as editor blocks and change one block without sending the whole body; write posts in Markdown, converted to editor blocks
+- **Bulk Replace**: Replace a text (an old URL, a product name) in many posts at once, after a dry run that shows each place
 - **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images
 - **Categories & Tags Management**: Create, update, and delete, with hierarchical categories
 - **Comments**: List by status (awaiting moderation, spam and others), approve, mark as spam, reply, and delete
