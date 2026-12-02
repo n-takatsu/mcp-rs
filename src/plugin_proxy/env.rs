@@ -136,8 +136,10 @@ pub fn env_warnings(config: &PluginConfig) -> Vec<String> {
     let mut keys: Vec<&String> = config.env.keys().collect();
     keys.sort();
     let mut warnings = Vec::new();
-    for key in keys {
-        let value = &config.env[key];
+    for name in keys {
+        let value = &config.env[name];
+        // 名前の制御文字で、報告の行を崩さない（PR #871のレビュー）
+        let key = name.escape_debug();
         if value.contains("${") {
             warnings.push(format!(
                 "env: {key} reads an environment variable of mcp-rs with ${{...}} (what is inside is not shown). This is deprecated: MCP clients such as Claude Desktop do not pass your environment variables to mcp-rs, and an unset variable is silently not passed. For an API key or token, remove {key} from env, then store it with `{set}`; otherwise write the value itself"
@@ -305,6 +307,10 @@ mod tests {
         assert!(warnings[0]
             .starts_with("env: API_KEY reads an environment variable of mcp-rs with ${...} "));
         assert!(warnings[0].contains("deprecated"));
+        // 名前の制御文字は、そのまま出さない
+        let mut control = config.clone();
+        control.env = HashMap::from([("A\nB".to_string(), "${X}".to_string())]);
+        assert!(env_warnings(&control)[0].starts_with("env: A\\nB reads"));
         assert!(warnings[0].contains("`mcp-rs plugin keyring set p`"));
         assert!(warnings[1].starts_with("env: BROKEN reads an environment variable"));
         assert!(warnings[2].starts_with("env: DEFAULTED reads an environment variable"));

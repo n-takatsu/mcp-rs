@@ -61,7 +61,7 @@ name = "example"                       # tool names become example__<tool>
 command = "C:/tools/example-mcp.exe"   # the program to start
 args = ["--stdio"]
 env = { EXAMPLE_REGION = "eu" }   # values that are not secret
-keyring = "example"              # API keys: mcp-rs plugin keyring set example
+# keyring = "example"            # if the plugin needs API keys: mcp-rs plugin keyring set example
 
 # Optional:
 # enabled = true                 # false: do not start this plugin
