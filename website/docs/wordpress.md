@@ -56,10 +56,8 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 
 ## 🏷️ Category & Tag Management
 
-- **Category Operations**: Create, read, update, and delete categories
-- **Tag Operations**: Create, read, update, and delete tags
+- **Term Operations**: Create, read, update, and delete categories, tags and the terms of custom taxonomies with one set of tools (`get_terms`, `create_term`, `update_term`, `delete_term`; v0.33.0 and later)
 - **Hierarchical Categories**: Support for parent-child category relationships
-- **Bulk Operations**: Efficient management of multiple categories and tags
 
 ## ⚙️ Advanced Features
 
@@ -119,7 +117,7 @@ post_types = ["product"]
 - `get_post_types` lists the site's post types and taxonomies, and shows which ones mcp-rs may use
 - A listed type can be passed as `post_type` to `get_posts`, `get_post`, `create_post`, `update_post`, `delete_post` and the revision tools. The tools show only the allowed types in `post_type`
 - The post type must be in the REST API under `/wp/v2` (the type's `show_in_rest`). Types with their own API, such as WooCommerce products in `wc/v3` on some sites, are refused with the reason
-- `get_taxonomies` lists the taxonomies with their `rest_base`, and `get_terms` lists the terms of one. `create_post` and `update_post` take `terms`, such as `{"product_cat": [12, 15]}`, to set the terms of the listed taxonomies. A taxonomy that is not registered for the post type is refused with the valid ones (WordPress would ignore it). A term ID that is not in the taxonomy is refused too, before the post is changed: WordPress would skip it and still remove the other terms (v0.30.0 and later). `get_post` shows them for a custom post type. `get_terms` takes the taxonomy's name or `rest_base`; if a name of one taxonomy is the `rest_base` of another, the one with that `rest_base` is read. Creating and changing terms of custom taxonomies is not supported yet
+- `get_taxonomies` lists the taxonomies with their `rest_base`, and `get_terms` lists the terms of one. `create_post` and `update_post` take `terms`, such as `{"product_cat": [12, 15]}`, to set the terms of the listed taxonomies. A taxonomy that is not registered for the post type is refused with the valid ones (WordPress would ignore it). A term ID that is not in the taxonomy is refused too, before the post is changed: WordPress would skip it and still remove the other terms (v0.30.0 and later). `get_post` shows them for a custom post type. `get_terms` takes the taxonomy's name or `rest_base`; if a name of one taxonomy is the `rest_base` of another, the one with that `rest_base` is read. `create_term`, `update_term` and `delete_term` create, change and delete the terms of custom taxonomies too (v0.33.0 and later; see [Categories, tags and other terms](#terms))
 - A post type without the editor (no `content`) can be used too. `get_post` then says that the type has no content field instead of showing empty content
 - The WordPress user's capabilities still apply: the Application Password user must be allowed to edit the post type
 
@@ -187,16 +185,24 @@ The content the AI client writes comes partly from what it reads: a web page, a 
 
 ### Tools renamed in v0.33.0
 
-v0.33.0 merged the tools that create a post into `create_post`, and the tool that changed only categories and tags into `update_post`, so that the AI client does not have to choose between tools that do the same thing:
+v0.33.0 merged tools that do the same thing, so that the AI client does not have to choose between them. The WordPress tools went from 41 in v0.32.0 to 31:
 
 | Up to v0.32.0 | From v0.33.0 |
 |---------------|--------------|
 | `create_advanced_post` | `create_post` (same parameters) |
 | `create_post_with_categories_tags` | `create_post` |
 | `create_post_with_featured_image` | `create_post` with `featured_media_id` |
+| `create_post_with_embeds` | `create_post` with `youtube_urls` and `social_urls` |
 | `update_post_categories_tags` | `update_post` |
+| `get_categories`, `get_tags` | `get_terms` with `taxonomy` `category` or `post_tag` |
+| `create_category`, `create_tag` | `create_term` with `taxonomy` |
+| `update_category`, `update_tag` | `update_term` with `taxonomy`, and `term_id` in place of `category_id` or `tag_id` |
+| `delete_category`, `delete_tag` | `delete_term` with `taxonomy`, and `term_id` in place of `category_id` or `tag_id` |
+| `get_pages` | `get_posts` with `post_type` `page` |
+| `get_all_content` | `get_posts` with `post_type` `all` |
+| `set_front_page_to_posts` | `set_front_page` with `show` `posts` |
 
-The old names are no longer listed, but v0.33.0 still accepts them with the same arguments, and the result ends with a note to use the new name. Arguments that the old tool did not take are ignored, as before (for example, `update_post_categories_tags` still changes only the categories and tags). They will be removed in the next version, so change prompts, scripts and API key `tools` lists that name them. An API key or access token whose `tools` lists only the new names cannot use the old ones. An API key or access token that lists `create_post` can now also do what `create_advanced_post` did: create pages and allowed custom post types, schedule posts with `date`, and set `meta`. mcp-rs cannot limit a key to creating posts with a title and content only. To keep the AI client from publishing, scheduling or creating pages, give the WordPress user the Contributor role: WordPress then refuses them, since a Contributor has neither `publish_posts` nor `edit_pages`. An Author can publish and schedule posts (see [Setting up Application Passwords](#setting-up-application-passwords)). After the old names are removed, changing only the categories and tags needs `update_post`, which can also change the content and the status.
+The old names are no longer listed, but v0.33.0 still accepts them with the same arguments, and the result ends with a note to use the new name. Arguments that the old tool did not take are ignored, as before (for example, `update_post_categories_tags` still changes only the categories and tags). An old name still works on what the old tool worked on: for example, `create_tag` creates a tag even when `taxonomy` is given. They will be removed in the next version, so change prompts, scripts and API key `tools` lists that name them. An API key or access token whose `tools` lists only the new names cannot use the old ones. One that lists only the old names can still call them, but can no longer read the resources `wordpress://categories` and `wordpress://tags`, which now belong to `get_terms` (see [Security](../security/)). An API key or access token that lists a new tool can do all of what it does: `get_terms` and the other term tools work on every taxonomy, and `get_posts` lists pages too. An API key or access token that lists `create_post` can now also do what `create_advanced_post` did: create pages and allowed custom post types, schedule posts with `date`, and set `meta`. mcp-rs cannot limit a key to creating posts with a title and content only. To keep the AI client from publishing, scheduling or creating pages, give the WordPress user the Contributor role: WordPress then refuses them, since a Contributor has neither `publish_posts` nor `edit_pages`. An Author can publish and schedule posts (see [Setting up Application Passwords](#setting-up-application-passwords)). After the old names are removed, changing only the categories and tags needs `update_post`, which can also change the content and the status.
 
 ## Core Content Management
 
@@ -210,6 +216,7 @@ From v0.33.0, this one tool replaces `create_advanced_post`, `create_post_with_c
 - `title` (string): Post/page title
 - `content` (string): Post/page content (HTML or Gutenberg block markup, or Markdown with `content_format`)
 - `content_format` (string, optional): `html` (the default) sends `content` as it is. `markdown` converts Markdown to editor blocks first. See [Markdown](#markdown) (v0.33.0 and later)
+- `youtube_urls`, `social_urls` (arrays of strings, optional): Videos and social media posts to embed after the content. See [Embedding videos and social media posts](#embeds) (v0.33.0 and later)
 - `post_type` (string, optional): "post" (投稿) or "page" (固定ページ), or a type listed in [`post_types`](#custom-post-types) [default: "post"]
 - `status` (string, optional): "publish" (公開), "draft" (下書き), "pending" (レビュー待ち), "private" (非公開), "future" (予約投稿、`date`が必須), or a custom status registered on the site (for example by a plugin) [default: "draft"]
 - `date` (string, optional): Publication date (ISO8601 format, required for "future" status)
@@ -255,28 +262,20 @@ With categories, tags, a featured image and SEO fields:
 
 ```
 
-### `create_post_with_embeds`
+### Embedding videos and social media posts {#embeds}
 
-Create a post or page with embedded YouTube videos and social media content appended to the base content.
+`create_post` adds embedded YouTube videos and social media posts after the content (up to v0.32.0, `create_post_with_embeds`):
 
-**Parameters:**
-- `title` (string): Post title
-- `content` (string): Base post content (embeds are added after it)
 - `youtube_urls` (array of strings, optional): YouTube video URLs to embed as video players: `youtube.com/watch?v=…`, `youtu.be/…`, `youtube.com/embed/…`, `youtube.com/shorts/…`, `youtube.com/live/…` or `youtube-nocookie.com/embed/…` (Shorts, live and nocookie URLs from v0.30.0). A `youtube-nocookie.com` URL is embedded with `www.youtube-nocookie.com` (privacy-enhanced mode); the others with `www.youtube.com`. URLs in other forms are not added; the result lists them after `Not embedded (unsupported URL):` (v0.30.0 and later)
 - `social_urls` (array of strings, optional): Social media URLs to embed: X/Twitter, Instagram posts (`instagram.com/p/…`), Facebook or TikTok. Other URLs are not added and are listed in the result in the same way. Both lists accept only URLs on the services' own hosts (for example `www.youtube.com` or `x.com`, not a URL on another site that contains these names)
-- `post_type` (string, optional): `post` or `page`
-- `status` (string, optional): `publish`, `draft`, `pending`, `private`, or a custom status registered on the site (for example by a plugin). Defaults to `draft`. `future` (scheduled) is not available because this tool has no date parameter
-- `categories` (array of IDs, optional): Category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `tags` (array of IDs, optional): Tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
 
-mcp-rs adds each social media URL to the post on its own line, and WordPress decides how to show it. WordPress itself has not embedded Instagram or Facebook since 5.5.2, because Meta requires a developer app and an access token: those URLs stay plain links unless the site has a plugin that embeds them (for example one that takes the app ID and token). The result `Created … with embedded content` means that the URLs were added to the post, not that WordPress shows them as embeds. Check the post's preview to see how they look.
+With `content_format` `markdown`, the embeds are added after the converted content. mcp-rs adds each social media URL to the post on its own line, and WordPress decides how to show it. WordPress itself has not embedded Instagram or Facebook since 5.5.2, because Meta requires a developer app and an access token: those URLs stay plain links unless the site has a plugin that embeds them (for example one that takes the app ID and token). A successful result means that the URLs were added to the post, not that WordPress shows them as embeds. Check the post's preview to see how they look.
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "create_post_with_embeds",
+  "tool": "create_post",
   "arguments": {
     "title": "Rust Conference Highlights",
     "content": "<p>Here are the talks we enjoyed most.</p>",
@@ -430,12 +429,13 @@ Notes:
 
 ### `get_posts`
 
-Retrieve WordPress posts. By default, only published posts.
+Retrieve WordPress posts, pages or custom post type items. By default, only published posts.
 
 **Parameters:**
+- `post_type` (string, optional): `post` (default), `page`, a type listed in [`post_types`](#custom-post-types), or `all` (v0.33.0 and later). `page` lists pages (up to v0.32.0, `get_pages`): pages have no `categories` and `tags`, and `orderby` also takes `menu_order`. `all` lists every published post and page (up to v0.32.0, `get_all_content`) and takes no other parameters
 - `status` (string, optional): Which posts to list: `publish` (default), `future` (scheduled), `draft`, `pending`, `private`, or `any`. Several can be given with commas, for example `future,draft` (v0.29.0 and later). Other than `publish`, the credentials must be allowed to edit posts
 - `search` (string, optional): Keyword to search for in the title and content
-- `categories`, `tags` (arrays of IDs, optional): Only posts in any of these categories, or with any of these tags (`get_categories` and `get_tags` list the IDs). Refused for a custom post type without categories or tags on the site, because WordPress would ignore the filter and return the unfiltered list (v0.30.0 and later)
+- `categories`, `tags` (arrays of IDs, optional): Only posts in any of these categories, or with any of these tags (`get_terms` lists the IDs). Refused for a custom post type without categories or tags on the site, because WordPress would ignore the filter and return the unfiltered list (v0.30.0 and later)
 - `author` (number, optional): Author user ID
 - `after`, `before` (string, optional): Only posts published after or before this date or date-time, in the site's time zone (`2026-11-01` or `2026-11-01T09:00:00`)
 - `orderby` (optional): `date` (default), `modified`, `title`, `id`, `slug`, `author`, or `relevance` (with `search`)
@@ -450,14 +450,6 @@ Without any of `search`, `categories`, `tags`, `author`, `after`, `before`, `ord
   "arguments": { "search": "mcp-rs", "after": "2026-11-01", "per_page": 10 }
 }
 ```
-
-### `get_pages`
-
-Retrieve WordPress pages. It takes the same `status`, `search`, `author`, `after`, `before`, `orderby` (also `menu_order`), `order`, `per_page`, and `page` as `get_posts` (v0.29.0 and later), but not `categories` and `tags`, which pages do not have.
-
-### `get_all_content`
-
-Retrieve both WordPress posts and pages.
 
 ### `get_post`
 
@@ -745,29 +737,37 @@ Delete a comment (v0.30.0 and later).
 - `comment_id` (number, required): Comment ID
 - `force` (boolean, optional): Delete permanently instead of moving to the trash (default: `false`)
 
-## `get_categories`
+## Categories, tags and other terms {#terms}
 
-Retrieve all WordPress categories.
+From v0.33.0, four tools work on the terms of any taxonomy: the post categories, the post tags, and custom taxonomies such as the product categories of a shop. They replace the eight category and tag tools of v0.32.0 (see [Tools renamed in v0.33.0](#tools-renamed-in-v0330)).
 
-**Parameters:** None
+Each takes `taxonomy`: `category` (or `categories`), `post_tag` (or `tags`), or the name or `rest_base` of another taxonomy, as `get_taxonomies` lists them. A taxonomy that is not on the site is refused.
 
-**Returns:** Array of category objects with metadata
+## `get_terms`
 
-## `create_category`
-
-Create a new WordPress category.
+List the terms of one taxonomy, with each term's ID, name, slug, parent, number of posts and description.
 
 **Parameters:**
-- `name` (string): Category name
-- `description` (string, optional): Category description
-- `parent` (number, optional): Parent category ID for hierarchical structure
+- `taxonomy` (string): The taxonomy
+
+## `create_term`
+
+Create a term.
+
+**Parameters:**
+- `taxonomy` (string): The taxonomy
+- `name` (string): Term name
+- `description` (string, optional): Term description
+- `parent` (number, optional): Parent term ID. Only for a hierarchical taxonomy, such as categories; refused for tags
+- `slug` (string, optional): URL slug
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "create_category",
+  "tool": "create_term",
   "arguments": {
+    "taxonomy": "category",
     "name": "Technology",
     "description": "Posts about technology and software",
     "parent": 5
@@ -776,95 +776,23 @@ Create a new WordPress category.
 
 ```
 
-## `update_category`
+## `update_term`
 
-Update an existing WordPress category.
+Change a term. Only the given fields are changed.
 
 **Parameters:**
-- `category_id` (number): ID of category to update
-- `name` (string, optional): New category name
-- `description` (string, optional): New category description
+- `taxonomy` (string): The taxonomy
+- `term_id` (number): ID of the term to change
+- `name`, `description`, `parent`, `slug` (optional): As in `create_term`
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "update_category",
+  "tool": "update_term",
   "arguments": {
-    "category_id": 10,
-    "name": "Web Development",
-    "description": "Updated description"
-  }
-}
-
-```
-
-## `delete_category`
-
-Delete a WordPress category permanently. WordPress has no trash for categories, so `force` must be `true`; without it, WordPress refuses the request. Posts that were only in this category are moved to the default category, and the default category itself cannot be deleted.
-
-**Parameters:**
-- `category_id` (number): ID of category to delete
-- `force` (boolean): Must be `true`
-
-**Example Usage:**
-
-```json
-{
-  "tool": "delete_category",
-  "arguments": {
-    "category_id": 10,
-    "force": true
-  }
-}
-
-```
-
-## `get_tags`
-
-Retrieve all WordPress tags.
-
-**Parameters:** None
-
-**Returns:** Array of tag objects with metadata
-
-## `create_tag`
-
-Create a new WordPress tag.
-
-**Parameters:**
-- `name` (string): Tag name
-- `description` (string, optional): Tag description
-
-**Example Usage:**
-
-```json
-{
-  "tool": "create_tag",
-  "arguments": {
-    "name": "rust",
-    "description": "Posts about Rust programming language"
-  }
-}
-
-```
-
-## `update_tag`
-
-Update an existing WordPress tag.
-
-**Parameters:**
-- `tag_id` (number): ID of tag to update
-- `name` (string, optional): New tag name
-- `description` (string, optional): New tag description
-
-**Example Usage:**
-
-```json
-{
-  "tool": "update_tag",
-  "arguments": {
-    "tag_id": 15,
+    "taxonomy": "post_tag",
+    "term_id": 15,
     "name": "programming",
     "description": "Updated tag description"
   }
@@ -872,21 +800,23 @@ Update an existing WordPress tag.
 
 ```
 
-## `delete_tag`
+## `delete_term`
 
-Delete a WordPress tag permanently. WordPress has no trash for tags, so `force` must be `true`; without it, WordPress refuses the request. The tag is removed from every post that has it.
+Delete a term permanently. WordPress has no trash for terms, so `force` must be `true`; without it, WordPress refuses the request. A deleted tag is removed from every post that has it. Posts that were only in a deleted category are moved to the default category, and the default category itself cannot be deleted.
 
 **Parameters:**
-- `tag_id` (number): ID of tag to delete
+- `taxonomy` (string): The taxonomy
+- `term_id` (number): ID of the term to delete
 - `force` (boolean): Must be `true`
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "delete_tag",
+  "tool": "delete_term",
   "arguments": {
-    "tag_id": 15,
+    "taxonomy": "category",
+    "term_id": 10,
     "force": true
   }
 }
@@ -895,7 +825,7 @@ Delete a WordPress tag permanently. WordPress has no trash for tags, so `force` 
 
 ## Category and tag IDs
 
-`categories` and `tags` take the IDs that `get_categories` and `get_tags` list, as positive integers. From v0.30.0, a list with any other value (such as `7.5`, `0` or `"7"`) is rejected; up to v0.29.0, mcp-rs dropped that value and sent the rest, so replacing the list could remove a category or tag the post had. An empty list (`[]`) is still accepted, and `7.0` is read as `7`.
+`categories` and `tags` take the IDs that `get_terms` lists, as positive integers. From v0.30.0, a list with any other value (such as `7.5`, `0` or `"7"`) is rejected; up to v0.29.0, mcp-rs dropped that value and sent the rest, so replacing the list could remove a category or tag the post had. An empty list (`[]`) is still accepted, and `7.0` is read as `7`.
 
 From v0.30.0, a non-empty `categories` or `tags` for a post type that does not have those taxonomies on the site is rejected: mcp-rs looks up the post type's taxonomies, and does not send the post. This is the case for a page (`"post_type": "page"`), unless a plugin registers categories or tags for pages, and for a custom post type that has its own taxonomies instead. WordPress would ignore them and report success. `get_taxonomies` with `post_type` shows the taxonomies; posts always have both. Custom taxonomies are set with `terms`, which `update_post` (to change a post) and `create_post` (to create one) take. Passing the same taxonomy both directly and in `terms` (such as `categories` and `terms.categories`) is rejected. Up to v0.29.0, `update_post` and `update_post_categories_tags` (now `update_post`) sent them anyway, and the tools that create a post dropped them for anything but a post.
 
@@ -950,17 +880,12 @@ Update WordPress site settings. Only the specified fields are changed.
 
 ## `set_front_page`
 
-Set a static page as the front page.
+Choose what the front page shows: a static page, or the latest posts (up to v0.32.0, `set_front_page_to_posts`).
 
 **Parameters:**
-- `page_id` (number): ID of the page to show on the front page
-
-## `set_front_page_to_posts`
-
-Set the front page to show the latest posts.
-
-**Parameters:**
-- `posts_page_id` (number, optional): ID of a page to use for the blog posts
+- `show` (string, optional): `page` (a static page) or `posts` (the latest posts). Defaults to `page`
+- `page_id` (number): ID of the page to show on the front page. Required with `show` `page`, refused with `posts`
+- `posts_page_id` (number, optional): With `show` `posts`, ID of a page to use for the blog posts. Refused with `page`
 
 ## Workflow Examples
 
@@ -1002,14 +927,14 @@ AI automatically:
 ```
 
 AI automatically:
-1. Uses create_category with name and description
+1. Uses create_term with taxonomy "category", name and description
 2. Returns category ID and details
 3. Can be used for organizing posts
 
 User: "Create a subcategory under Technology"
 AI automatically:
-1. Uses get_categories to find Technology category ID
-2. Uses create_category with parent parameter
+1. Uses get_terms with taxonomy "category" to find Technology category ID
+2. Uses create_term with parent parameter
 3. Creates hierarchical category structure
 
 ```
@@ -1019,14 +944,14 @@ AI automatically:
 ```
 
 AI automatically:
-1. Uses create_tag for each relevant tag (rust, programming, tutorial)
+1. Uses create_term with taxonomy "post_tag" for each relevant tag (rust, programming, tutorial)
 2. Returns tag IDs for future reference
 3. Tags can be applied to posts during creation
 
 User: "Update the description of the 'rust' tag"
 AI automatically:
-1. Uses get_tags to find tag ID
-2. Uses update_tag with new description
+1. Uses get_terms with taxonomy "post_tag" to find tag ID
+2. Uses update_term with new description
 3. Confirms update success
 
 ```
@@ -1036,9 +961,9 @@ AI automatically:
 ```
 
 AI intelligently:
-1. Uses get_categories to find existing categories
+1. Uses get_terms to find existing categories
 2. Finds "Technology" category (avoids creating duplicates)
-3. Suggests relevant tags from get_tags
+3. Suggests relevant tags from get_terms with taxonomy "post_tag"
 4. Uses create_post with the category and tag IDs
 5. Creates well-organized content
 
@@ -1095,7 +1020,7 @@ AI automatically:
 ```
 
 AI intelligently:
-1. Uses get_categories to scan existing categories
+1. Uses get_terms to scan existing categories
 2. Finds similar: "Web Development", "ウェブ技術", "webdev"
 3. Suggests: "Should I use existing 'Web Development' or create new 'ウェブ開発'?"
 4. User confirms choice

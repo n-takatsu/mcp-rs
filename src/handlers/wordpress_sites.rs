@@ -142,7 +142,8 @@ fn merge_post_types(tool: &mut Tool, others: &[&Tool]) {
     let custom: Vec<&str> = union
         .iter()
         .map(String::as_str)
-        .filter(|t| !matches!(*t, "post" | "page"))
+        // `all`は、`get_posts`の、投稿と固定ページの全部（#876）
+        .filter(|t| !matches!(*t, "post" | "page" | "all"))
         .collect();
     let description = format!(
         "{base} {CUSTOM_POST_TYPES_NOTE}: {}. Which ones can be used depends on the site",
@@ -452,7 +453,7 @@ password = \"p\"
         );
         assert_eq!(
             post_type("get_posts")["enum"],
-            serde_json::json!(["post", "product"])
+            serde_json::json!(["post", "page", "all", "product"])
         );
         let description = post_type("get_post")["description"]
             .as_str()

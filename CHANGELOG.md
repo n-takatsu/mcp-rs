@@ -81,6 +81,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   WordPressのユーザーを寄稿者（Contributor）にする（`publish_posts`・
   `edit_pages`が無いので、WordPressが断る）。投稿者（Author）は、公開も
   予約もできる
+- WordPressの似たツールをまとめ、ツールを40個から31個にした（#876）。
+  カテゴリー・タグの8つのツールを、タクソノミーを`taxonomy`で選ぶ
+  `get_terms`・`create_term`・`update_term`・`delete_term`にまとめた
+  （`category`・`post_tag`のほか、カスタムのタクソノミーの名前か`rest_base`）。
+  カスタムのタクソノミーの項目も、作る・変える・消すことができるようになった。
+  階層の無いタクソノミー（タグ等）に`parent`を渡すと断る。`get_terms`は、
+  項目の説明も返す。固定ページの一覧（`get_pages`）と、投稿と固定ページの
+  全部（`get_all_content`）は、`get_posts`の`post_type`（`page`・`all`）にした。
+  `set_front_page_to_posts`は、`set_front_page`の`show`（`posts`）にした。
+  動画・SNSの埋め込み（`create_post_with_embeds`）は、`create_post`の
+  `youtube_urls`・`social_urls`にした。Markdownの本文（`content_format`）の
+  後ろにも埋め込める。v0.32.0のGlamaの指摘（作成・更新の似たツールが多い）への対応
+- 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に新しいツールを
+  書くと、そのツールにできることは全部できる。`get_terms`等はどのタクソノミーにも、
+  `get_posts`は固定ページにも使える。リソース`wordpress://categories`・
+  `wordpress://tags`は、`get_terms`を許したキーで読める（これまでは
+  `get_categories`・`get_tags`）。古い名前だけを書いたキーでは、古い名前の
+  ツールは使えるが、これらのリソースは読めなくなる。`get_terms`を足す
 
 ### Deprecated
 
@@ -99,6 +117,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `update_post`を許す。`update_post`は、本文・公開状態等も変えられる。
   `update_post`は、カテゴリー・タグを渡したとき、保存されたIDを結果に出す。
   プロンプト・スクリプト・`tools`の古い名前は、新しい名前に替える
+- WordPressの`get_categories`・`get_tags`・`create_category`・`create_tag`・
+  `update_category`・`update_tag`・`delete_category`・`delete_tag`・`get_pages`・
+  `get_all_content`・`set_front_page_to_posts`・`create_post_with_embeds`（#876）。
+  #795と同じく、ツールの一覧には出さないが、v0.33.0のあいだは同じ引数で
+  受け付け、代わりのツールとして動かし、結果に次の版でなくなることと使い方を
+  書き添える。APIキー・アクセストークンの`tools`は、古い名前で判定する。
+  古い名前で呼ばれたら、前の版のツールが決めていた対象で動かす（`create_tag`は、
+  `taxonomy`を渡してもタグを作る。`get_pages`は固定ページだけを読む）。
+  前の版に無かった引数は使わない（`create_tag`の`parent`等）。
+  `category_id`・`tag_id`は`term_id`として渡す。プロンプト`draft_post`は
+  `get_terms`を使う。`tools`に`get_categories`・`get_tags`だけを書いていると、
+  このプロンプトは一覧に出ない。`get_terms`を足す
 
 - プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の参照）を非推奨にした（#866）。
   Claude Desktop等のMCPのクライアントはmcp-rsに環境変数を渡さず、変数が無いと

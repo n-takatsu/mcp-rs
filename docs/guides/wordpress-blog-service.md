@@ -146,8 +146,9 @@ cargo build --release
 
 ```json
 
-  "tool": "create_category",
+  "tool": "create_term",
   "arguments": {
+    "taxonomy": "category",
     "name": "テクノロジー",
     "description": "技術関連の記事",
     "parent": 0

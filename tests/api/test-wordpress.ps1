@@ -138,7 +138,7 @@ function Test-WordPressTools {
 
             # 期待されるWordPressツールをチェック
             $expectedTools = @(
-                "wordpress_get_categories",
+                "get_terms",
                 "wordpress_get_posts",
                 "wordpress_create_post",
                 "wordpress_search_posts"
@@ -170,10 +170,10 @@ function Test-WordPressToolCall {
     Write-TestHeader "WordPress Tool Call Test"
 
     try {
-        # wordpress_get_categories ツールを呼び出し
+        # get_terms ツールでカテゴリーを読む
         $response = Invoke-MCPRequest "tools/call" @{
-            "name" = "wordpress_get_categories"
-            "arguments" = @{}
+            "name" = "get_terms"
+            "arguments" = @{ "taxonomy" = "category" }
         } 4
 
         if ($response.result) {

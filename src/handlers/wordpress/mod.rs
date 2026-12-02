@@ -121,42 +121,167 @@ fn is_mutating_tool(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// 一覧に出さなくなった、前の版のツールの名前から、代わりのツールの名前
-/// （#795）。記事を作るツールを`create_post`の1つにまとめ、カテゴリー・
-/// タグだけを変えるツールを`update_post`にまとめた。前の版の名前は、
-/// 1つの版のあいだ、一覧に出さずに受け付ける
-pub(super) fn current_tool_name(name: &str) -> Option<&'static str> {
+/// 一覧に出さなくなった、前の版のツール（#795、#876）。前の版の名前は、
+/// 1つの版のあいだ、一覧に出さずに受け付け、代わりのツールとして動かす
+pub(super) struct RenamedTool {
+    /// 代わりのツール
+    pub(super) current: &'static str,
+    /// 前の版のツールが受け付けていた引数。`None`は全部（今のツールと同じ
+    /// 引数）。前の版の名前で呼ばれたら、ほかの引数は、前の版と同じく使わない。
+    /// APIキー・トークンの`tools`は前の版の名前で判定するので、前の版の
+    /// ツールだけを許したキーで、そのツールにできなかったこと（本文・公開
+    /// 状態の変更、固定ページの作成等）をさせない（PR #872のレビュー）
+    pub(super) arguments: Option<&'static [&'static str]>,
+    /// 名前の変わった引数（前の版の名前、今の名前）
+    pub(super) renamed_arguments: &'static [(&'static str, &'static str)],
+    /// 前の版のツールが決めていた対象（`taxonomy`・`post_type`等）。渡された
+    /// 値より先に使う。タグだけを許したキーで、カテゴリーを変えさせない
+    pub(super) fixed_arguments: &'static [(&'static str, &'static str)],
+}
+
+impl RenamedTool {
+    /// 結果に書き添える、代わりのツールの使い方
+    pub(super) fn usage(&self) -> String {
+        let mut parts: Vec<String> = self
+            .fixed_arguments
+            .iter()
+            .map(|(key, value)| format!("{key} '{value}'"))
+            .collect();
+        parts.extend(
+            self.renamed_arguments
+                .iter()
+                .map(|(old, new)| format!("{new} in place of {old}")),
+        );
+        if parts.is_empty() {
+            format!("Use {} instead, with the same arguments", self.current)
+        } else {
+            format!("Use {} instead, with {}", self.current, parts.join(" and "))
+        }
+    }
+}
+
+/// 前の版のツールの名前から、代わりのツール（`RenamedTool`）
+pub(super) fn renamed_tool(name: &str) -> Option<RenamedTool> {
+    const TERM_FIELDS: &[&str] = &["name", "description", "parent", "slug"];
+    let tool = |current, arguments, renamed_arguments, fixed_arguments| {
+        Some(RenamedTool {
+            current,
+            arguments,
+            renamed_arguments,
+            fixed_arguments,
+        })
+    };
     match name {
-        "create_advanced_post"
-        | "create_post_with_categories_tags"
-        | "create_post_with_featured_image" => Some("create_post"),
-        "update_post_categories_tags" => Some("update_post"),
+        // 記事を作るツールを`create_post`の1つに、カテゴリー・タグだけを変える
+        // ツールを`update_post`にまとめた（#795）
+        "create_advanced_post" => tool("create_post", None, &[], &[]),
+        "create_post_with_featured_image" => tool(
+            "create_post",
+            Some(&["title", "content", "featured_media_id", "status", "slug"]),
+            &[],
+            &[],
+        ),
+        "create_post_with_categories_tags" => tool(
+            "create_post",
+            Some(&[
+                "title",
+                "content",
+                "status",
+                "categories",
+                "tags",
+                "featured_media_id",
+                "slug",
+            ]),
+            &[],
+            &[],
+        ),
+        "update_post_categories_tags" => tool(
+            "update_post",
+            Some(&["post_id", "post_type", "categories", "tags"]),
+            &[],
+            &[],
+        ),
+        // カテゴリー・タグのツールを、タクソノミーを選ぶ項目のツールに
+        // まとめた（#876）
+        "get_categories" => tool("get_terms", Some(&[]), &[], &[("taxonomy", "category")]),
+        "get_tags" => tool("get_terms", Some(&[]), &[], &[("taxonomy", "post_tag")]),
+        "create_category" => tool(
+            "create_term",
+            Some(TERM_FIELDS),
+            &[],
+            &[("taxonomy", "category")],
+        ),
+        "create_tag" => tool(
+            "create_term",
+            Some(&["name", "description", "slug"]),
+            &[],
+            &[("taxonomy", "post_tag")],
+        ),
+        "update_category" => tool(
+            "update_term",
+            Some(&["category_id", "name", "description", "parent", "slug"]),
+            &[("category_id", "term_id")],
+            &[("taxonomy", "category")],
+        ),
+        "update_tag" => tool(
+            "update_term",
+            Some(&["tag_id", "name", "description", "slug"]),
+            &[("tag_id", "term_id")],
+            &[("taxonomy", "post_tag")],
+        ),
+        "delete_category" => tool(
+            "delete_term",
+            Some(&["category_id", "force"]),
+            &[("category_id", "term_id")],
+            &[("taxonomy", "category")],
+        ),
+        "delete_tag" => tool(
+            "delete_term",
+            Some(&["tag_id", "force"]),
+            &[("tag_id", "term_id")],
+            &[("taxonomy", "post_tag")],
+        ),
+        // 一覧を`get_posts`に、トップページを`set_front_page`に、埋め込みを
+        // `create_post`にまとめた（#876）
+        "get_pages" => tool(
+            "get_posts",
+            Some(&[
+                "status", "search", "author", "after", "before", "orderby", "order", "per_page",
+                "page",
+            ]),
+            &[],
+            &[("post_type", "page")],
+        ),
+        "get_all_content" => tool("get_posts", Some(&[]), &[], &[("post_type", "all")]),
+        "set_front_page_to_posts" => tool(
+            "set_front_page",
+            Some(&["posts_page_id"]),
+            &[],
+            &[("show", "posts")],
+        ),
+        "create_post_with_embeds" => tool(
+            "create_post",
+            Some(&[
+                "title",
+                "content",
+                "youtube_urls",
+                "social_urls",
+                "post_type",
+                "status",
+                "categories",
+                "tags",
+                "slug",
+            ]),
+            &[],
+            &[],
+        ),
         _ => None,
     }
 }
 
-/// 前の版のツールが受け付けていた引数（#795）。`None`は全部（今のツールと
-/// 同じ引数）。前の版の名前で呼ばれたら、ほかの引数は、前の版と同じく
-/// 使わない。APIキー・トークンの`tools`は前の版の名前で判定するので、
-/// 前の版のツールだけを許したキーで、そのツールにできなかったこと（本文・
-/// 公開状態の変更、固定ページの作成等）をさせない（PR #872のレビュー）
-pub(super) fn renamed_tool_arguments(name: &str) -> Option<&'static [&'static str]> {
-    match name {
-        "create_post_with_featured_image" => {
-            Some(&["title", "content", "featured_media_id", "status", "slug"])
-        }
-        "create_post_with_categories_tags" => Some(&[
-            "title",
-            "content",
-            "status",
-            "categories",
-            "tags",
-            "featured_media_id",
-            "slug",
-        ]),
-        "update_post_categories_tags" => Some(&["post_id", "post_type", "categories", "tags"]),
-        _ => None,
-    }
+/// 前の版のツールの名前から、代わりのツールの名前
+pub(super) fn current_tool_name(name: &str) -> Option<&'static str> {
+    renamed_tool(name).map(|tool| tool.current)
 }
 
 /// ツールが操作の対象のIDに使う引数のキー（監査ログ用。#755）。対象の
@@ -177,6 +302,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "update_post_block"
         | "restore_revision" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
+        "update_term" | "delete_term" => "term_id",
+        // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
         "update_category" | "delete_category" => "category_id",
         "update_tag" | "delete_tag" => "tag_id",
         "update_comment" | "delete_comment" => "comment_id",
@@ -508,8 +635,8 @@ impl McpHandler for WordPressHandler {
         let tool = match uri {
             "wordpress://posts" => "get_post",
             "wordpress://comments" => "get_comments",
-            "wordpress://categories" => "get_categories",
-            "wordpress://tags" => "get_tags",
+            // カテゴリー・タグのツールは、`get_terms`にまとめた（#876）
+            "wordpress://categories" | "wordpress://tags" => "get_terms",
             // テンプレート（#644）。テンプレートの文字列と、作ったURIの両方
             _ => match resource_template_target(uri)? {
                 (ResourceKind::Post | ResourceKind::Page, _) => "get_post",
@@ -1275,15 +1402,19 @@ mod tests {
             enum_of("update_post"),
             serde_json::json!(["post", "page", "product"])
         );
-        assert_eq!(enum_of("get_posts"), serde_json::json!(["post", "product"]));
+        assert_eq!(
+            enum_of("get_posts"),
+            serde_json::json!(["post", "page", "all", "product"])
+        );
 
-        // 許していなければ、今までと同じ（get_postsにpost_typeは無い）
+        // 許していなければ、post・page（get_postsはallも）だけ
         let plain = rate_limited_handler(RateLimitConfig::default());
         let tools = plain.list_tools().await.unwrap();
         let get_posts = tools.iter().find(|t| t.name == "get_posts").unwrap();
-        assert!(get_posts.input_schema["properties"]
-            .get("post_type")
-            .is_none());
+        assert_eq!(
+            get_posts.input_schema["properties"]["post_type"]["enum"],
+            serde_json::json!(["post", "page", "all"])
+        );
         let get_post = tools.iter().find(|t| t.name == "get_post").unwrap();
         assert_eq!(
             get_post.input_schema["properties"]["post_type"]["enum"],

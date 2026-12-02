@@ -327,8 +327,7 @@ The same limits apply to resources (`resources/list` and `resources/read`, v0.24
 |----------|------|
 | `wordpress://posts` | `get_post` |
 | `wordpress://comments` | `get_comments` |
-| `wordpress://categories` | `get_categories` |
-| `wordpress://tags` | `get_tags` |
+| `wordpress://categories`, `wordpress://tags` | `get_terms` (up to v0.32.0, `get_categories` and `get_tags`) |
 | `wordpress://post/{id}`, `wordpress://page/{id}` | `get_post` |
 | `wordpress://media/{id}` | `get_media_item` |
 | `db://schema` | `get_schema` |
