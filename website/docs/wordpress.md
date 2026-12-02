@@ -403,7 +403,8 @@ Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and
 Notes:
 
 - Only the content is changed, not the title or the excerpt
-- One call changes at most 50 posts. When more posts contain `find`, the dry run lists the first 50: apply them, then run the dry run again
+- One call changes at most 50 posts. When more posts contain `find`, the dry run lists the first 50: apply them, then run the dry run again for the rest. If `replace` contains `find` (such as `x` to `xx`), the changed posts still contain `find`, so the next dry run lists them again, and applying them again would replace the new text again (`xxxx`). Then narrow each dry run (for example with `after` and `before`) to the posts not yet replaced; the dry run warns about this
+- A post whose content would become larger than 8 MB is not changed
 - A change that would break the editor blocks is not made: for example, replacing text inside a block's settings (the JSON in `<!-- wp:image {...} -->`) so that WordPress could no longer read them. The dry run lists those posts; change them with `get_post_blocks` and `update_post_block`
 - Each post is saved at once, one after another, so a published post changes on the site. If saving fails in the middle, the posts before it stay changed; the result lists each post. The check of the version is not atomic: a save made by someone else between the check and the save can still be overwritten
 - To undo a post, restore its previous revision with `get_revisions` and `restore_revision` (see [Revisions](#revisions)), if the site keeps revisions

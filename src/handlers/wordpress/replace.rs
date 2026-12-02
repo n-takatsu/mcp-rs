@@ -16,6 +16,10 @@ const MAX_REPLACE_CHARS: usize = 10_000;
 const SNIPPETS_PER_POST: usize = 3;
 /// 箇所の前後に添える文字数
 const SNIPPET_CONTEXT_CHARS: usize = 40;
+/// 置き換えた本文の大きさの上限（バイト）。短い`find`が多く出る本文を、
+/// 長い`replace`で置き換えると、本文がとても大きくなる。作る前に見積もり、
+/// 超える記事は置き換えない（PR #878のレビュー）
+const MAX_REPLACED_BYTES: usize = 8 * 1024 * 1024;
 
 /// 探す文字列と置き換える文字列。正規表現は使わない（行き過ぎた置き換えを
 /// 防ぐため。探す文字列は、そのままの文字として探す）
@@ -87,17 +91,30 @@ impl Replacement {
         hash[..6].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// 本文を置き換える。返すのは、置き換えた本文と、置き換えた数
-    pub(super) fn apply(&self, source: &str) -> (String, usize) {
+    /// 本文を置き換える。返すのは、置き換えた本文と、置き換えた数。
+    /// 置き換えた本文が大きくなりすぎるとき（`MAX_REPLACED_BYTES`）は、
+    /// 作らずに`None`を返す
+    pub(super) fn apply(&self, source: &str) -> (Option<String>, usize) {
         let count = self.matcher.find_iter(source).count();
         if count == 0 {
-            return (source.to_string(), 0);
+            return (Some(source.to_string()), 0);
+        }
+        let upper_bound = count
+            .saturating_mul(self.replace.len())
+            .saturating_add(source.len());
+        if upper_bound > MAX_REPLACED_BYTES {
+            return (None, count);
         }
         let replaced = self
             .matcher
             .replace_all(source, regex::NoExpand(&self.replace))
             .into_owned();
-        (replaced, count)
+        (Some(replaced), count)
+    }
+
+    /// `replace`に`find`があるか。あれば、置き換えた記事も、また`find`を含む
+    fn replace_contains_find(&self) -> bool {
+        self.matcher.is_match(&self.replace)
     }
 
     /// 置き換える箇所の前後（最初のいくつか）
@@ -245,6 +262,7 @@ impl WordPressHandler {
 
         let mut found: Vec<Found> = Vec::new();
         let mut unsafe_posts: Vec<u64> = Vec::new();
+        let mut too_large: Vec<u64> = Vec::new();
         for item in &items {
             let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
             let source = item
@@ -260,6 +278,10 @@ impl WordPressHandler {
             if count == 0 {
                 continue;
             }
+            let Some(replaced) = replaced else {
+                too_large.push(id);
+                continue;
+            };
             if breaks_blocks(source, &replaced) {
                 unsafe_posts.push(id);
                 continue;
@@ -299,14 +321,22 @@ impl WordPressHandler {
             endpoint,
             found.iter().map(|f| f.count).sum::<usize>()
         );
+        let ids = |ids: &[u64]| {
+            ids.iter()
+                .map(|id| format!("ID {id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         if !unsafe_posts.is_empty() {
             text.push_str(&format!(
                 "\nNot replaceable, because the change would break the editor blocks (for example, text inside a block's settings): {}. Change them one by one with get_post_blocks and update_post_block.",
-                unsafe_posts
-                    .iter()
-                    .map(|id| format!("ID {id}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                ids(&unsafe_posts)
+            ));
+        }
+        if !too_large.is_empty() {
+            text.push_str(&format!(
+                "\nNot replaceable, because the content would become larger than 8 MB: {}.",
+                ids(&too_large)
             ));
         }
         if found.is_empty() {
@@ -333,6 +363,11 @@ impl WordPressHandler {
                 "\n\nOnly the first {MAX_REPLACE_POSTS} of {} posts are listed, and one call replaces in at most {MAX_REPLACE_POSTS}. Replace in these first, then run the dry run again for the rest.",
                 found.len()
             ));
+        }
+        // replaceにfindがあると、置き換えた記事も、次の確かめでまた出る。
+        // そのまま置き換えると、置き換えが重なる（PR #878のレビュー）
+        if replacement.replace_contains_find() {
+            text.push_str("\n\nNote: replace contains find, so the posts stay listed after they are replaced. Do not apply a post twice: replacing it again would replace the new text again. Narrow the next dry run (for example with after or before) to the posts not yet replaced.");
         }
         let targets: Vec<serde_json::Value> = listed
             .iter()
@@ -384,6 +419,12 @@ impl WordPressHandler {
                 skipped.push(format!("ID {post_id}: does not contain find"));
                 continue;
             }
+            let Some(replaced) = replaced else {
+                skipped.push(format!(
+                    "ID {post_id}: the content would become larger than 8 MB"
+                ));
+                continue;
+            };
             if breaks_blocks(&source, &replaced) {
                 skipped.push(format!(
                     "ID {post_id}: the change would break the editor blocks"
@@ -459,12 +500,32 @@ mod tests {
         let r = Replacement::parse(&args(serde_json::json!({"find": "a.b", "replace": "$1x"})))
             .unwrap();
         // 正規表現として読まない。置き換える文字列の$も、そのまま
-        assert_eq!(r.apply("a.b aXb A.B"), ("$1x aXb A.B".to_string(), 1));
+        assert_eq!(r.apply("a.b aXb A.B"), (Some("$1x aXb A.B".to_string()), 1));
         let r = Replacement::parse(&args(
             serde_json::json!({"find": "a.b", "replace": "c", "case_sensitive": false}),
         ))
         .unwrap();
-        assert_eq!(r.apply("a.b A.B"), ("c c".to_string(), 2));
+        assert_eq!(r.apply("a.b A.B"), (Some("c c".to_string()), 2));
+        // 置き換えた本文が大きくなりすぎるときは、作らない
+        let r = Replacement::parse(&args(
+            serde_json::json!({"find": "a", "replace": "b".repeat(10_000)}),
+        ))
+        .unwrap();
+        assert_eq!(r.apply(&"a".repeat(1_000)), (None, 1_000));
+        assert!(r.apply(&"a".repeat(100)).0.is_some());
+        // replaceにfindがあるか（大文字・小文字の区別も合わせる）
+        assert!(!r.replace_contains_find());
+        for (find, replace, case_sensitive, expected) in [
+            ("x", "xx", true, true),
+            ("x", "X", false, true),
+            ("x", "aXb", true, false),
+        ] {
+            let r = Replacement::parse(&args(serde_json::json!({
+                "find": find, "replace": replace, "case_sensitive": case_sensitive
+            })))
+            .unwrap();
+            assert_eq!(r.replace_contains_find(), expected, "{find} {replace}");
+        }
         assert_ne!(
             r.plan(),
             Replacement::parse(&args(serde_json::json!({"find": "a.b", "replace": "c"})))
