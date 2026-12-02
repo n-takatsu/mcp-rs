@@ -2031,14 +2031,21 @@ mod tests {
         .unwrap();
         assert!(tool_text(&result).starts_with("Found 2 posts and 1 pages"));
         assert!(tool_text(&result).ends_with("Use get_posts instead, with post_type 'all'"));
+        let result = call_tool_with(&handler, "get_pages", serde_json::json!({"search": "x"}))
+            .await
+            .unwrap();
+        assert!(tool_text(&result).starts_with("Found 1 pages"));
+        // 前の版のget_pagesと同じく、カテゴリー・タグの絞り込みは断る
         let result = call_tool_with(
             &handler,
             "get_pages",
             serde_json::json!({"categories": [1]}),
         )
-        .await
-        .unwrap();
-        assert!(tool_text(&result).starts_with("Found 1 pages"));
+        .await;
+        assert!(
+            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains("pages have no")),
+            "{result:?}"
+        );
 
         for (args, message) in [
             (
@@ -2163,6 +2170,18 @@ mod tests {
             content.ends_with("\n\nhttps://x.com/user/status/1"),
             "{content}"
         );
+
+        // 前の版のcreate_advanced_postは、埋め込みの引数を読まなかった
+        captured.lock().await.clear();
+        call_tool_with(
+            &handler,
+            "create_advanced_post",
+            serde_json::json!({"title": "t", "content": "c", "youtube_urls": ["https://youtu.be/dQw4w9WgXcQ"]}),
+        )
+        .await
+        .unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&captured.lock().await[0]).unwrap();
+        assert_eq!(sent["content"], "c");
 
         let result = call_tool_with(
             &handler,

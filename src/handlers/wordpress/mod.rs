@@ -174,7 +174,27 @@ pub(super) fn renamed_tool(name: &str) -> Option<RenamedTool> {
     match name {
         // 記事を作るツールを`create_post`の1つに、カテゴリー・タグだけを変える
         // ツールを`update_post`にまとめた（#795）
-        "create_advanced_post" => tool("create_post", None, &[], &[]),
+        // `content_format`・`youtube_urls`・`social_urls`は、v0.33.0で
+        // `create_post`に足した引数。前の版と同じく使わない（PR #877のレビュー）
+        "create_advanced_post" => tool(
+            "create_post",
+            Some(&[
+                "title",
+                "content",
+                "post_type",
+                "status",
+                "date",
+                "categories",
+                "tags",
+                "terms",
+                "featured_media_id",
+                "meta",
+                "excerpt",
+                "slug",
+            ]),
+            &[],
+            &[],
+        ),
         "create_post_with_featured_image" => tool(
             "create_post",
             Some(&["title", "content", "featured_media_id", "status", "slug"]),
@@ -243,11 +263,22 @@ pub(super) fn renamed_tool(name: &str) -> Option<RenamedTool> {
         ),
         // 一覧を`get_posts`に、トップページを`set_front_page`に、埋め込みを
         // `create_post`にまとめた（#876）
+        // `categories`・`tags`は、前の版と同じく断るために渡す（固定ページには
+        // 無い。捨てると、絞り込まない一覧を返してしまう。PR #877のレビュー）
         "get_pages" => tool(
             "get_posts",
             Some(&[
-                "status", "search", "author", "after", "before", "orderby", "order", "per_page",
+                "status",
+                "search",
+                "author",
+                "after",
+                "before",
+                "orderby",
+                "order",
+                "per_page",
                 "page",
+                "categories",
+                "tags",
             ]),
             &[],
             &[("post_type", "page")],

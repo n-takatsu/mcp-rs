@@ -98,7 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_posts`は固定ページにも使える。リソース`wordpress://categories`・
   `wordpress://tags`は、`get_terms`を許したキーで読める（これまでは
   `get_categories`・`get_tags`）。古い名前だけを書いたキーでは、古い名前の
-  ツールは使えるが、これらのリソースは読めなくなる。`get_terms`を足す
+  ツールは使えるが、これらのリソースは読めなくなる。`get_terms`を足す。
+  `set_front_page`を許したキーは、トップページを最新の投稿にすることもできる
+  （これまでは`set_front_page_to_posts`が要った）。`get_posts`を許したキーは、
+  `post_type`の`all`で、公開済みの投稿と固定ページを1回で読める
 
 ### Deprecated
 
