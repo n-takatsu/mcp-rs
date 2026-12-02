@@ -14,7 +14,9 @@
 //! - コード → `core/code`。区切り線 → `core/separator`。表 → `core/table`
 //! - HTMLの塊 → `core/html`（そのまま）。文中のHTMLは、そのまま残す
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::mcp::McpError;
 
 /// 本文の形式（`content_format`、#835）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,38 +30,63 @@ pub(super) enum ContentFormat {
 impl ContentFormat {
     pub(super) fn parse(
         args: &std::collections::HashMap<String, serde_json::Value>,
-    ) -> Result<Self, crate::mcp::McpError> {
+    ) -> Result<Self, McpError> {
         match args.get("content_format") {
             None | Some(serde_json::Value::Null) => Ok(Self::Html),
             Some(serde_json::Value::String(format)) => match format.as_str() {
                 "html" => Ok(Self::Html),
                 "markdown" => Ok(Self::Markdown),
-                other => Err(crate::mcp::McpError::InvalidParams(format!(
+                other => Err(McpError::InvalidParams(format!(
                     "content_format must be 'html' or 'markdown', not '{other}'"
                 ))),
             },
-            Some(_) => Err(crate::mcp::McpError::InvalidParams(
+            Some(_) => Err(McpError::InvalidParams(
                 "content_format must be a string".to_string(),
             )),
         }
     }
 
-    /// 本文を、WordPressに送る形にする
-    pub(super) fn convert(self, content: &str) -> String {
+    /// 本文を、WordPressに送る形にする。Markdownを変換できなければ
+    /// （ブロックにできない書き方）、そのわけを返す
+    pub(super) fn convert(self, content: &str) -> Result<String, McpError> {
         match self {
-            Self::Html => content.to_string(),
-            Self::Markdown => markdown_to_blocks(content),
+            Self::Html => Ok(content.to_string()),
+            Self::Markdown => markdown_to_blocks(content).map_err(|e| {
+                McpError::InvalidParams(format!(
+                    "the Markdown content cannot be converted to blocks: {e}"
+                ))
+            }),
         }
     }
 }
 
 /// MarkdownをブロックのHTMLにする。ブロックの間は空行で区切る
-pub(super) fn markdown_to_blocks(markdown: &str) -> String {
+pub(super) fn markdown_to_blocks(markdown: &str) -> Result<String, String> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let events: Vec<Event> = Parser::new_ext(markdown, options).collect();
-    let mut converter = Converter { events, pos: 0 };
-    converter.blocks(None).join("\n\n")
+    let mut converter = Converter {
+        events,
+        pos: 0,
+        error: None,
+    };
+    let blocks = converter.blocks(None);
+    if let Some(error) = converter.error {
+        return Err(error);
+    }
+    let content = blocks.join("\n\n");
+    // 変換した本文を読み直し、作ったブロックの数だけ、ブロックが読める
+    // こと（HTMLのコメントが区切りとして読まれない）を確かめる
+    // （PR #874のレビュー）
+    let parsed = super::blocks::parse_blocks(&content)
+        .map_err(|e| format!("the converted content is not valid block markup ({e})"))?;
+    if parsed.len() != blocks.len() || parsed.iter().any(|b| b.name == "core/freeform") {
+        return Err(BLOCK_COMMENT_IN_HTML.to_string());
+    }
+    Ok(content)
 }
+
+const BLOCK_COMMENT_IN_HTML: &str =
+    "its HTML has a comment that looks like a block comment (<!-- wp:... -->); remove it, or write the content as HTML with content_format 'html'";
 
 /// HTMLの文字と属性の値で使えない文字を、文字参照にする
 fn escape_html(text: &str) -> String {
@@ -103,9 +130,24 @@ struct Inline {
 struct Converter<'a> {
     events: Vec<Event<'a>>,
     pos: usize,
+    /// ブロックにできない書き方。最初の1つだけ覚える
+    error: Option<String>,
 }
 
 impl<'a> Converter<'a> {
+    fn fail(&mut self, error: &str) {
+        if self.error.is_none() {
+            self.error = Some(error.to_string());
+        }
+    }
+
+    /// 書かれたままのHTMLに、ブロックの区切りのコメントが無いことを確かめる
+    fn check_raw_html(&mut self, html: &str) {
+        if !super::blocks::delimiters(html).is_empty() {
+            self.fail(BLOCK_COMMENT_IN_HTML);
+        }
+    }
+
     fn next(&mut self) -> Option<Event<'a>> {
         let event = self.events.get(self.pos).cloned();
         self.pos += 1;
@@ -161,13 +203,14 @@ impl<'a> Converter<'a> {
                 }
                 Event::Start(Tag::HtmlBlock) => {
                     let html = self.text_until(TagEnd::HtmlBlock);
+                    self.check_raw_html(&html);
                     blocks.push(wrap_block("html", None, html.trim_end()));
                 }
                 Event::Start(Tag::List(start)) => {
                     blocks.push(self.list(start));
                 }
-                Event::Start(Tag::Table(_)) => {
-                    blocks.push(self.table());
+                Event::Start(Tag::Table(alignments)) => {
+                    blocks.push(self.table(&alignments));
                 }
                 Event::Rule => blocks.push(wrap_block(
                     "separator",
@@ -176,6 +219,7 @@ impl<'a> Converter<'a> {
                 )),
                 // 段落の外のHTML・文字（ふつうは無い）は、段落にする
                 Event::Html(html) | Event::InlineHtml(html) => {
+                    self.check_raw_html(&html);
                     blocks.push(wrap_block("html", None, html.trim_end()))
                 }
                 Event::Text(text) => blocks.push(wrap_block(
@@ -214,6 +258,7 @@ impl<'a> Converter<'a> {
                 }
                 Event::Html(raw) | Event::InlineHtml(raw) => {
                     other = true;
+                    self.check_raw_html(&raw);
                     html.push_str(&raw);
                 }
                 Event::SoftBreak => html.push(' '),
@@ -349,10 +394,13 @@ impl<'a> Converter<'a> {
     }
 
     /// リストの項目。段落が複数あれば`<br>`でつなぐ（項目の中身は文中の
-    /// 要素だけ）。項目の中のリストは、続けて入れる
+    /// 要素だけ）。項目の中のリストは、続けて入れる。リストの後ろの文字は、
+    /// 項目の中で順番を保てない（リストは項目の最後に置く）ので断る
     fn list_item(&mut self) -> String {
         let mut parts: Vec<String> = Vec::new();
         let mut nested = String::new();
+        // 最初の入れ子のリストの前にあった部分の数
+        let mut parts_before_nested: Option<usize> = None;
         // 段落で包まれない文字（詰めたリスト）を集めてから、1つの部分として足す
         let mut loose = String::new();
         let flush = |loose: &mut String, parts: &mut Vec<String>| {
@@ -374,8 +422,10 @@ impl<'a> Converter<'a> {
                 }
                 Event::Start(Tag::List(start)) => {
                     flush(&mut loose, &mut parts);
+                    parts_before_nested.get_or_insert(parts.len());
                     self.pos += 1;
-                    nested.push_str(&self.list(start));
+                    let list = self.list(start);
+                    nested.push_str(&list);
                 }
                 Event::Start(Tag::CodeBlock(_)) => {
                     flush(&mut loose, &mut parts);
@@ -386,12 +436,17 @@ impl<'a> Converter<'a> {
                         escape_html(code.strip_suffix('\n').unwrap_or(&code))
                     ));
                 }
-                Event::Start(
-                    tag @ (Tag::BlockQuote(_)
-                    | Tag::Heading { .. }
-                    | Tag::Table(_)
-                    | Tag::HtmlBlock),
-                ) => {
+                // 項目の中のHTMLは、書かれたまま残す（PR #874のレビュー）
+                Event::Start(Tag::HtmlBlock) => {
+                    flush(&mut loose, &mut parts);
+                    self.pos += 1;
+                    let html = self.text_until(TagEnd::HtmlBlock);
+                    self.check_raw_html(&html);
+                    if !html.trim().is_empty() {
+                        parts.push(html.trim().to_string());
+                    }
+                }
+                Event::Start(tag @ (Tag::BlockQuote(_) | Tag::Heading { .. } | Tag::Table(_))) => {
                     flush(&mut loose, &mut parts);
                     self.pos += 1;
                     let text = self.plain_until(TagEnd::from(tag));
@@ -418,15 +473,22 @@ impl<'a> Converter<'a> {
                     let mut sub = Converter {
                         events: self.events[start..end].to_vec(),
                         pos: 0,
+                        error: None,
                     };
                     // 範囲の終わりを示す印として、段落の終わりを足す
                     sub.events.push(Event::End(TagEnd::Paragraph));
                     loose.push_str(&sub.inline(TagEnd::Paragraph).html);
+                    if let Some(error) = sub.error {
+                        self.fail(&error);
+                    }
                     self.pos = end;
                 }
             }
         }
         flush(&mut loose, &mut parts);
+        if parts_before_nested.is_some_and(|before| parts.len() > before) {
+            self.fail("a list item has text after its nested list; put the text before the nested list, or in a new item");
+        }
         wrap_block(
             "list-item",
             None,
@@ -434,8 +496,9 @@ impl<'a> Converter<'a> {
         )
     }
 
-    /// 表。見出しの行は`<thead>`、ほかは`<tbody>`
-    fn table(&mut self) -> String {
+    /// 表。見出しの行は`<thead>`、ほかは`<tbody>`（行が無ければ出さない）。
+    /// 列の寄せは、エディターと同じく`has-text-align-*`と`data-align`で表す
+    fn table(&mut self, alignments: &[Alignment]) -> String {
         let mut head = Vec::new();
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut in_head = false;
@@ -456,23 +519,40 @@ impl<'a> Converter<'a> {
                 _ => {}
             }
         }
+        let cell = |tag: &str, column: usize, html: &str| {
+            let align = match alignments.get(column) {
+                Some(Alignment::Left) => Some("left"),
+                Some(Alignment::Center) => Some("center"),
+                Some(Alignment::Right) => Some("right"),
+                _ => None,
+            };
+            match align {
+                Some(align) => format!(
+                    "<{tag} class=\"has-text-align-{align}\" data-align=\"{align}\">{html}</{tag}>"
+                ),
+                None => format!("<{tag}>{html}</{tag}>"),
+            }
+        };
         let mut html = String::from("<figure class=\"wp-block-table\"><table>");
         if !head.is_empty() {
             html.push_str("<thead><tr>");
-            for cell in &head {
-                html.push_str(&format!("<th>{cell}</th>"));
+            for (column, text) in head.iter().enumerate() {
+                html.push_str(&cell("th", column, text));
             }
             html.push_str("</tr></thead>");
         }
-        html.push_str("<tbody>");
-        for row in &rows {
-            html.push_str("<tr>");
-            for cell in row {
-                html.push_str(&format!("<td>{cell}</td>"));
+        if !rows.is_empty() {
+            html.push_str("<tbody>");
+            for row in &rows {
+                html.push_str("<tr>");
+                for (column, text) in row.iter().enumerate() {
+                    html.push_str(&cell("td", column, text));
+                }
+                html.push_str("</tr>");
             }
-            html.push_str("</tr>");
+            html.push_str("</tbody>");
         }
-        html.push_str("</tbody></table></figure>");
+        html.push_str("</table></figure>");
         wrap_block("table", None, &html)
     }
 }
@@ -517,14 +597,18 @@ fn image_block(src: &str, alt: &str, title: &str) -> String {
 mod tests {
     use super::*;
 
+    fn md(markdown: &str) -> String {
+        markdown_to_blocks(markdown).unwrap()
+    }
+
     #[test]
     fn test_paragraphs_and_inline() {
         assert_eq!(
-            markdown_to_blocks("Hello *world* and **bold** `x<y` ~~old~~ [link](https://example.com/?a=1&b=2 \"T\").\nNext line"),
+            md("Hello *world* and **bold** `x<y` ~~old~~ [link](https://example.com/?a=1&b=2 \"T\").\nNext line"),
             "<!-- wp:paragraph -->\n<p>Hello <em>world</em> and <strong>bold</strong> <code>x&lt;y</code> <s>old</s> <a href=\"https://example.com/?a=1&amp;b=2\" title=\"T\">link</a>. Next line</p>\n<!-- /wp:paragraph -->"
         );
         assert_eq!(
-            markdown_to_blocks("a  \nb\n\n<b>c</b> & d"),
+            md("a  \nb\n\n<b>c</b> & d"),
             "<!-- wp:paragraph -->\n<p>a<br>b</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:paragraph -->\n<p><b>c</b> &amp; d</p>\n<!-- /wp:paragraph -->"
         );
     }
@@ -532,7 +616,7 @@ mod tests {
     #[test]
     fn test_headings() {
         assert_eq!(
-            markdown_to_blocks("## 見出し\n\n### 小見出し\n\n# 大"),
+            md("## 見出し\n\n### 小見出し\n\n# 大"),
             "<!-- wp:heading -->\n<h2 class=\"wp-block-heading\">見出し</h2>\n<!-- /wp:heading -->\n\n\
              <!-- wp:heading {\"level\":3} -->\n<h3 class=\"wp-block-heading\">小見出し</h3>\n<!-- /wp:heading -->\n\n\
              <!-- wp:heading {\"level\":1} -->\n<h1 class=\"wp-block-heading\">大</h1>\n<!-- /wp:heading -->"
@@ -542,16 +626,16 @@ mod tests {
     #[test]
     fn test_lists() {
         assert_eq!(
-            markdown_to_blocks("- a\n- **b**\n  - c"),
+            md("- a\n- **b**\n  - c"),
             "<!-- wp:list -->\n<ul class=\"wp-block-list\"><!-- wp:list-item -->\n<li>a</li>\n<!-- /wp:list-item --><!-- wp:list-item -->\n<li><strong>b</strong><!-- wp:list -->\n<ul class=\"wp-block-list\"><!-- wp:list-item -->\n<li>c</li>\n<!-- /wp:list-item --></ul>\n<!-- /wp:list --></li>\n<!-- /wp:list-item --></ul>\n<!-- /wp:list -->"
         );
         assert_eq!(
-            markdown_to_blocks("3. x\n4. y"),
+            md("3. x\n4. y"),
             "<!-- wp:list {\"ordered\":true,\"start\":3} -->\n<ol start=\"3\" class=\"wp-block-list\"><!-- wp:list-item -->\n<li>x</li>\n<!-- /wp:list-item --><!-- wp:list-item -->\n<li>y</li>\n<!-- /wp:list-item --></ol>\n<!-- /wp:list -->"
         );
         // 空行で離した項目（段落で包まれる）も、項目の中身は文中の要素だけ
         assert_eq!(
-            markdown_to_blocks("1. one\n\n   more\n\n2. two"),
+            md("1. one\n\n   more\n\n2. two"),
             "<!-- wp:list {\"ordered\":true} -->\n<ol class=\"wp-block-list\"><!-- wp:list-item -->\n<li>one<br>more</li>\n<!-- /wp:list-item --><!-- wp:list-item -->\n<li>two</li>\n<!-- /wp:list-item --></ol>\n<!-- /wp:list -->"
         );
     }
@@ -559,11 +643,11 @@ mod tests {
     #[test]
     fn test_quote_code_rule_html() {
         assert_eq!(
-            markdown_to_blocks("> 引用\n>\n> 2段落目"),
+            md("> 引用\n>\n> 2段落目"),
             "<!-- wp:quote -->\n<blockquote class=\"wp-block-quote\"><!-- wp:paragraph -->\n<p>引用</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:paragraph -->\n<p>2段落目</p>\n<!-- /wp:paragraph --></blockquote>\n<!-- /wp:quote -->"
         );
         assert_eq!(
-            markdown_to_blocks("```rust\nfn main() { a < b && c }\n```\n\n---\n\n<div class=\"x\">raw</div>"),
+            md("```rust\nfn main() { a < b && c }\n```\n\n---\n\n<div class=\"x\">raw</div>"),
             "<!-- wp:code -->\n<pre class=\"wp-block-code\"><code>fn main() { a &lt; b &amp;&amp; c }</code></pre>\n<!-- /wp:code -->\n\n\
              <!-- wp:separator -->\n<hr class=\"wp-block-separator has-alpha-channel-opacity\"/>\n<!-- /wp:separator -->\n\n\
              <!-- wp:html -->\n<div class=\"x\">raw</div>\n<!-- /wp:html -->"
@@ -573,24 +657,72 @@ mod tests {
     #[test]
     fn test_images_and_tables() {
         assert_eq!(
-            markdown_to_blocks("![猫の写真](https://example.com/cat.jpg)"),
+            md("![猫の写真](https://example.com/cat.jpg)"),
             "<!-- wp:image -->\n<figure class=\"wp-block-image\"><img src=\"https://example.com/cat.jpg\" alt=\"猫の写真\"/></figure>\n<!-- /wp:image -->"
         );
         // 文の中の画像は、段落のまま
         assert_eq!(
-            markdown_to_blocks("icon ![i](https://example.com/i.png) here"),
+            md("icon ![i](https://example.com/i.png) here"),
             "<!-- wp:paragraph -->\n<p>icon <img src=\"https://example.com/i.png\" alt=\"i\"/> here</p>\n<!-- /wp:paragraph -->"
         );
         assert_eq!(
-            markdown_to_blocks("| A | B |\n|---|---|\n| 1 | **2** |"),
+            md("| A | B |\n|---|---|\n| 1 | **2** |"),
             "<!-- wp:table -->\n<figure class=\"wp-block-table\"><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td><strong>2</strong></td></tr></tbody></table></figure>\n<!-- /wp:table -->"
+        );
+    }
+
+    /// 表の列の寄せ・見出しだけの表（PR #874のレビュー）
+    #[test]
+    fn test_table_alignment_and_head_only() {
+        assert_eq!(
+            md("| A | B | C |\n|:--|:-:|--:|\n| 1 | 2 | 3 |"),
+            "<!-- wp:table -->\n<figure class=\"wp-block-table\"><table><thead><tr><th class=\"has-text-align-left\" data-align=\"left\">A</th><th class=\"has-text-align-center\" data-align=\"center\">B</th><th class=\"has-text-align-right\" data-align=\"right\">C</th></tr></thead><tbody><tr><td class=\"has-text-align-left\" data-align=\"left\">1</td><td class=\"has-text-align-center\" data-align=\"center\">2</td><td class=\"has-text-align-right\" data-align=\"right\">3</td></tr></tbody></table></figure>\n<!-- /wp:table -->"
+        );
+        assert_eq!(
+            md("| A |\n|---|"),
+            "<!-- wp:table -->\n<figure class=\"wp-block-table\"><table><thead><tr><th>A</th></tr></thead></table></figure>\n<!-- /wp:table -->"
+        );
+    }
+
+    /// 項目の中のHTMLは残す。入れ子のリストの後ろの文字は断る
+    /// （PR #874のレビュー）
+    #[test]
+    fn test_list_item_html_and_text_after_nested_list() {
+        assert_eq!(
+            md("- a\n\n  <div>x</div>"),
+            "<!-- wp:list -->\n<ul class=\"wp-block-list\"><!-- wp:list-item -->\n<li>a<br><div>x</div></li>\n<!-- /wp:list-item --></ul>\n<!-- /wp:list -->"
+        );
+        let error = markdown_to_blocks("- a\n  - b\n\n  after").unwrap_err();
+        assert!(error.contains("text after its nested list"), "{error}");
+    }
+
+    /// 書かれたままのHTMLの、区切りに見えるコメントは断る（PR #874のレビュー）
+    #[test]
+    fn test_block_comments_in_raw_html_are_refused() {
+        for markdown in [
+            "<!-- wp:paragraph -->\n<p>x</p>\n<!-- /wp:paragraph -->",
+            "text <!-- /wp:html --> more",
+            "- a <!-- wp:x /-->",
+        ] {
+            let error = markdown_to_blocks(markdown).unwrap_err();
+            assert!(
+                error.contains("looks like a block comment"),
+                "{markdown}: {error}"
+            );
+        }
+        // ふつうのコメントは、そのまま
+        assert!(markdown_to_blocks("<!-- note -->").is_ok());
+        assert!(ContentFormat::Markdown.convert("<!-- wp:x -->").is_err());
+        assert_eq!(
+            ContentFormat::Html.convert("<!-- wp:x -->").unwrap(),
+            "<!-- wp:x -->"
         );
     }
 
     /// 変換した本文は、ブロックとして読める（区切りがそろっている）
     #[test]
     fn test_converted_content_parses_as_blocks() {
-        let content = markdown_to_blocks(
+        let content = md(
             "# T\n\ntext\n\n- a\n  1. b\n\n> q\n> - c\n\n```\n<!-- wp:x -->\n```\n\n| a |\n|---|\n| b |",
         );
         let blocks = super::super::blocks::parse_blocks(&content).unwrap();

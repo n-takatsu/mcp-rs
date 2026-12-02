@@ -22,7 +22,7 @@ pub(super) struct Block {
 }
 
 /// 区切りのコメント1つ
-struct Delimiter {
+pub(super) struct Delimiter {
     start: usize,
     end: usize,
     name: String,
@@ -116,19 +116,43 @@ fn parse_delimiter_body(body: &str) -> Option<(String, serde_json::Value, bool, 
 }
 
 /// 本文の区切りのコメントを、出てくる順に集める
-fn delimiters(content: &str) -> Vec<Delimiter> {
+pub(super) fn delimiters(content: &str) -> Vec<Delimiter> {
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(offset) = content[from..].find("<!--") {
         let start = from + offset;
-        let Some(close) = content[start + 4..].find("-->") else {
+        let body_start = start + 4;
+        let Some(close) = content[body_start..].find("-->") else {
             break;
         };
-        let body_end = start + 4 + close;
+        let mut body_end = body_start + close;
+        let mut parsed = parse_delimiter_body(&content[body_start..body_end]);
+        // 属性のJSONの文字列の中の`-->`で切れたかもしれない。WordPressと
+        // 同じく、後ろの`-->`まで延ばして読めるか試す（PR #874のレビュー）。
+        // 次の`<!--`より後ろへは延ばさない
+        if parsed.is_none() && looks_like_opener_with_attrs(&content[body_start..body_end]) {
+            let limit = content[body_start..]
+                .find("<!--")
+                .map_or(content.len(), |i| body_start + i);
+            let mut search = body_end + 3;
+            // 試す数にも上限を置く（読むのに時間のかかる本文を避ける）
+            let mut tries = 0;
+            while let Some(next) = content[search..limit.max(search)].find("-->") {
+                tries += 1;
+                if tries > 16 {
+                    break;
+                }
+                let candidate = search + next;
+                if let Some(found) = parse_delimiter_body(&content[body_start..candidate]) {
+                    body_end = candidate;
+                    parsed = Some(found);
+                    break;
+                }
+                search = candidate + 3;
+            }
+        }
         let end = body_end + 3;
-        if let Some((name, attrs, closer, void)) =
-            parse_delimiter_body(&content[start + 4..body_end])
-        {
+        if let Some((name, attrs, closer, void)) = parsed {
             found.push(Delimiter {
                 start,
                 end,
@@ -142,6 +166,16 @@ fn delimiters(content: &str) -> Vec<Delimiter> {
     }
     found
 }
+
+/// 属性の付いた開始の区切り（`wp:name {`）で始まるか
+fn looks_like_opener_with_attrs(body: &str) -> bool {
+    let body = body.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    body.starts_with("wp:") && body.contains('{')
+}
+
+/// ブロックの入れ子の深さの上限。これより深い本文は読まない（読むのに
+/// 時間のかかる本文を断る）
+const MAX_BLOCK_DEPTH: usize = 64;
 
 /// 本文をブロックの並びにする。区切りがそろっていなければ（閉じていない・
 /// 名前の違う閉じ・開いていない閉じ）、どこが読めないかを返す。区切りの外の
@@ -208,6 +242,12 @@ pub(super) fn parse_blocks(content: &str) -> Result<Vec<Block>, String> {
                 }
             }
         } else {
+            if stack.len() >= MAX_BLOCK_DEPTH {
+                return Err(format!(
+                    "the blocks are nested more than {MAX_BLOCK_DEPTH} deep at byte {}",
+                    block.start
+                ));
+            }
             stack.push(block);
         }
     }
@@ -284,7 +324,17 @@ fn block_lines(content: &str, blocks: &[Block], prefix: &[usize], lines: &mut Ve
         } else {
             format!(" ({} inner blocks)", block.inner.len())
         };
-        let text = html_to_plain_text(&content[block.start..block.end]);
+        // 中のブロックの文字は、それぞれの行に出すので、このブロック自身の
+        // 部分だけを見る
+        let mut own = String::new();
+        let mut at = block.start;
+        for inner in &block.inner {
+            own.push_str(&content[at..inner.start]);
+            own.push(' ');
+            at = inner.end;
+        }
+        own.push_str(&content[at..block.end]);
+        let text = html_to_plain_text(&own);
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let preview = if text.is_empty() {
             String::new()
@@ -389,6 +439,11 @@ pub(super) fn splice_block(
             new_blocks,
             &content[block.end..]
         ),
+        // 入れ子のブロックは、そのブロックだけを消す。前後の空白は、親の
+        // HTMLの一部かもしれない（PR #874のレビュー）
+        BlockAction::Delete if depth > 1 => {
+            format!("{}{}", &content[..block.start], &content[block.end..])
+        }
         BlockAction::Delete => {
             // 後ろの空白（ブロックの間の空行）も消す
             let after = &content[block.end..];
@@ -401,6 +456,68 @@ pub(super) fn splice_block(
                 format!("{}{}", before, rest)
             }
         }
+    }
+}
+
+/// 記事の版。`modified`は秒までしか無く、同じ秒の保存を見分けられない
+/// ため、本文の原文のハッシュを足す（PR #874のレビュー）
+pub(super) fn content_version(modified: Option<&str>, source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(source.as_bytes());
+    let hex: String = hash[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}#{}", modified.unwrap_or("unknown"), hex)
+}
+
+/// 記事の原文をブロックの並びにする。ブロックが1つも無い（クラシック
+/// エディターの）記事は、ブロックの道具で扱わない
+fn parse_post_blocks(
+    source: &str,
+    post_type: &str,
+    post_id: u64,
+    instead: &str,
+) -> Result<Vec<Block>, McpError> {
+    let blocks = parse_blocks(source).map_err(|e| {
+        McpError::ExternalApi(format!(
+            "the content of {post_type} {post_id} cannot be read as blocks ({e}); use {instead} instead"
+        ))
+    })?;
+    if !blocks.iter().any(|block| block.name != "core/freeform") {
+        return Err(McpError::InvalidParams(format!(
+            "{post_type} {post_id} has no blocks (it was written in the classic editor or as plain HTML); use {instead} instead"
+        )));
+    }
+    Ok(blocks)
+}
+
+/// 差し込むブロックを、入る場所に合わせる。リスト（`core/list`）の中には
+/// 項目（`core/list-item`）だけが入る。Markdownのリストを1つ渡されたら、
+/// その項目を差し込む。項目は、リストの外には入れない（PR #874のレビュー）
+fn fit_to_parent(parent: Option<&Block>, new_blocks: &str) -> Result<String, McpError> {
+    let blocks = parse_blocks(new_blocks)
+        .map_err(|e| McpError::InvalidParams(format!("content is not valid block markup: {e}")))?;
+    let all_items = |blocks: &[Block]| blocks.iter().all(|b| b.name == "core/list-item");
+    match parent {
+        Some(parent) if parent.name == "core/list" => {
+            if all_items(&blocks) {
+                return Ok(new_blocks.to_string());
+            }
+            if let [list] = blocks.as_slice() {
+                if list.name == "core/list" && !list.inner.is_empty() && all_items(&list.inner) {
+                    return Ok(list
+                        .inner
+                        .iter()
+                        .map(|item| &new_blocks[item.start..item.end])
+                        .collect());
+                }
+            }
+            Err(McpError::InvalidParams(
+                "this block is in a list (core/list), so content must be list items (core/list-item blocks, or a Markdown list)".to_string(),
+            ))
+        }
+        _ if blocks.iter().any(|b| b.name == "core/list-item") => Err(McpError::InvalidParams(
+            "list items (core/list-item) can only be put in a list (core/list)".to_string(),
+        )),
+        _ => Ok(new_blocks.to_string()),
     }
 }
 
@@ -432,17 +549,8 @@ impl WordPressHandler {
         path: Option<Vec<usize>>,
     ) -> Result<String, McpError> {
         let (post, source) = self.read_post_source(post_id, post_type).await?;
-        let blocks = parse_blocks(&source).map_err(|e| {
-            McpError::ExternalApi(format!(
-                "the content of {post_type} {post_id} cannot be read as blocks ({e}); use get_post and update_post instead"
-            ))
-        })?;
-        if !blocks.iter().any(|block| block.name != "core/freeform") {
-            return Err(McpError::InvalidParams(format!(
-                "{post_type} {post_id} has no blocks (it was written in the classic editor or as plain HTML); use get_post and update_post instead"
-            )));
-        }
-        let modified = post.modified.as_deref().unwrap_or("unknown");
+        let blocks = parse_post_blocks(&source, post_type, post_id, "get_post and update_post")?;
+        let version = content_version(post.modified.as_deref(), &source);
         if let Some(path) = path {
             let block = find_block(&blocks, &path).ok_or_else(|| {
                 McpError::InvalidParams(format!(
@@ -456,11 +564,11 @@ impl WordPressHandler {
                 _ => String::new(),
             };
             return Ok(format!(
-                "Block {} of {} {} (modified {}): {}{}\nSource:\n{}",
+                "Block {} of {} {} (version {}): {}{}\nSource:\n{}",
                 path_label(&path),
                 post_type,
                 post_id,
-                modified,
+                version,
                 block.name,
                 attrs,
                 &source[block.start..block.end]
@@ -469,17 +577,18 @@ impl WordPressHandler {
         let mut lines = Vec::new();
         block_lines(&source, &blocks, &[], &mut lines);
         Ok(format!(
-            "{} {} (modified {}) has {} top-level blocks. Read one in full with block, and pass modified to update_post_block:\n{}",
+            "{} {} (version {}) has {} top-level blocks. Read one in full with block, and pass version to update_post_block:\n{}",
             post_type,
             post_id,
-            modified,
+            version,
             blocks.len(),
             lines.join("\n")
         ))
     }
 
     /// ブロックを1つ差し替える・足す・消す（#812）。読んだ時点から記事が
-    /// 変わっていたら（`modified`が違う）、書き換えない
+    /// 変わっていたら（版が違う）、書き換えない。確かめてから保存するまでの
+    /// 間の保存は防げない（WordPressのREST APIに、版を条件にした保存が無い）
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn update_post_block(
         &self,
@@ -488,22 +597,17 @@ impl WordPressHandler {
         path: &[usize],
         action: BlockAction,
         new_blocks: Option<&str>,
-        expected_modified: &str,
+        expected_version: &str,
     ) -> Result<String, McpError> {
         let (post, source) = self.read_post_source(post_id, post_type).await?;
-        let modified = post.modified.as_deref().unwrap_or("");
-        if modified != expected_modified {
+        let version = content_version(post.modified.as_deref(), &source);
+        if version != expected_version.trim() {
             return Err(McpError::InvalidParams(format!(
-                "{post_type} {post_id} was changed after it was read (modified is now {}, not {}): read it again with get_post_blocks, then update the block",
-                if modified.is_empty() { "unknown" } else { modified },
-                expected_modified
+                "{post_type} {post_id} was changed after it was read (version is now {version}, not {}): read it again with get_post_blocks, then update the block",
+                expected_version.trim()
             )));
         }
-        let blocks = parse_blocks(&source).map_err(|e| {
-            McpError::ExternalApi(format!(
-                "the content of {post_type} {post_id} cannot be read as blocks ({e}); use update_post instead"
-            ))
-        })?;
+        let blocks = parse_post_blocks(&source, post_type, post_id, "update_post")?;
         let block = find_block(&blocks, path).ok_or_else(|| {
             McpError::InvalidParams(format!(
                 "{post_type} {post_id} has no block {} (it has {} top-level blocks)",
@@ -511,13 +615,16 @@ impl WordPressHandler {
                 blocks.len()
             ))
         })?;
-        let updated = splice_block(
-            &source,
-            block,
-            path.len(),
-            action,
-            new_blocks.unwrap_or_default(),
-        );
+        let new_blocks = match new_blocks {
+            Some(new_blocks) => {
+                let parent = path
+                    .split_last()
+                    .and_then(|(_, parent)| find_block(&blocks, parent));
+                fit_to_parent(parent, new_blocks)?
+            }
+            None => String::new(),
+        };
+        let updated = splice_block(&source, block, path.len(), action, &new_blocks);
         // 書き換えた本文も、ブロックとして読めること
         let after = parse_blocks(&updated).map_err(|e| {
             McpError::InvalidParams(format!(
@@ -526,6 +633,7 @@ impl WordPressHandler {
         })?;
 
         let endpoint = self.post_type_endpoint(post_type).await?;
+        // 更新の応答は、WordPressが編集用（原文を含む）で返す
         let url = format!("{}/wp-json/wp/v2/{}/{}", self.base_url, endpoint, post_id);
         let mut request = self
             .client
@@ -540,9 +648,22 @@ impl WordPressHandler {
             post_type,
             post_id
         );
-        let saved: WordPressPost = self.execute_request_with_retry(request).await?;
+        // 再送しない。再送を待つ間にほかの人が保存した内容を、読んだ時点の
+        // 内容で上書きしないように（PR #874のレビュー）
+        let saved: WordPressPost = self.execute_request_once(request).await?;
+        let saved_source = saved.content.as_ref().and_then(|c| c.raw.as_deref());
+        // WordPressが保存の時に本文を直した（権限の無いHTMLを除く等）なら、
+        // そう伝える
+        let note = match saved_source {
+            Some(saved_source) if saved_source != updated => {
+                " WordPress changed the content when saving it (for example, it removed HTML that this account may not use), so the saved content differs from what was sent; check it with get_post_blocks."
+            }
+            _ => "",
+        };
+        let new_version =
+            content_version(saved.modified.as_deref(), saved_source.unwrap_or(&updated));
         Ok(format!(
-            "{} block {} of {} {} ({}). Status: {}. It now has {} top-level blocks, and its modified is {}: pass it to the next update_post_block. Block numbers after this block may have changed, so read them again with get_post_blocks.",
+            "{} block {} of {} {} ({}). Status: {}. It now has {} top-level blocks, and its version is {}: pass it to the next update_post_block. Block numbers after this block may have changed, so read them again with get_post_blocks.{}",
             action.done(),
             path_label(path),
             post_type,
@@ -550,7 +671,8 @@ impl WordPressHandler {
             block.name,
             saved.status,
             after.len(),
-            saved.modified.as_deref().unwrap_or("unknown")
+            new_version,
+            note
         ))
     }
 }
@@ -609,6 +731,21 @@ mod tests {
         // 読めない属性は、無いものとして扱う
         let blocks = parse_blocks("<!-- wp:x {bad} /-->").unwrap();
         assert_eq!(blocks[0].attrs, serde_json::json!({}));
+        // 属性の文字列の中の`-->`で、区切りを切らない（PR #874のレビュー）
+        let content = "<!-- wp:x {\"a\":\"1-->2\"} -->\n<p>x</p>\n<!-- /wp:x -->";
+        let blocks = parse_blocks(content).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].attrs, serde_json::json!({"a": "1-->2"}));
+        assert_eq!(blocks[0].end, content.len());
+        // 深すぎる入れ子は読まない
+        let deep = format!(
+            "{}{}",
+            "<!-- wp:group -->".repeat(MAX_BLOCK_DEPTH + 1),
+            "<!-- /wp:group -->".repeat(MAX_BLOCK_DEPTH + 1)
+        );
+        assert!(parse_blocks(&deep)
+            .unwrap_err()
+            .contains("nested more than"));
         for (content, message) in [
             ("<!-- wp:a -->x", "core/a opened at byte 0 is not closed"),
             ("x<!-- /wp:a -->", "closing comment of core/a at byte 1"),
@@ -659,6 +796,10 @@ mod tests {
         )));
         assert_eq!(parse_blocks(&inserted).unwrap()[2].inner.len(), 3);
 
+        // 入れ子のブロックは、そのブロックだけを消す
+        let deleted = splice_block(CONTENT, &blocks[2].inner[0], 2, BlockAction::Delete, "");
+        assert!(deleted.contains("<ul class=\"wp-block-list\"><!-- wp:list-item -->\n<li>b</li>"));
+
         let deleted = splice_block(CONTENT, &blocks[0], 1, BlockAction::Delete, "");
         assert!(deleted.starts_with("<!-- wp:heading"));
         let deleted = splice_block(CONTENT, &blocks[3], 1, BlockAction::Delete, "");
@@ -683,6 +824,10 @@ mod tests {
         .to_string()
     }
 
+    fn version_of(raw: &str, modified: &str) -> String {
+        content_version(Some(modified), raw)
+    }
+
     #[tokio::test]
     async fn test_get_post_blocks_lists_and_reads_one() {
         let base = spawn_routing_server(vec![(
@@ -691,6 +836,9 @@ mod tests {
             post_with_content(CONTENT, "2026-11-20T10:00:00"),
         )])
         .await;
+        let version = version_of(CONTENT, "2026-11-20T10:00:00");
+        assert!(version.starts_with("2026-11-20T10:00:00#"), "{version}");
+        assert_eq!(version.len(), "2026-11-20T10:00:00#".len() + 12);
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
@@ -702,14 +850,14 @@ mod tests {
         let text = tool_text(&result);
         assert_eq!(
             text,
-            "post 7 (modified 2026-11-20T10:00:00) has 5 top-level blocks. Read one in full with block, and pass modified to update_post_block:\n\
+            format!("post 7 (version {version}) has 5 top-level blocks. Read one in full with block, and pass version to update_post_block:\n\
              1 core/paragraph: 一つ目\n\
-             2 core/heading {\"level\":3}: 見出し\n\
-             3 core/list (2 inner blocks): a b\n\
+             2 core/heading {{\"level\":3}}: 見出し\n\
+             3 core/list (2 inner blocks)\n\
              \x20 3.1 core/list-item: a\n\
              \x20 3.2 core/list-item: b\n\
              4 core/separator\n\
-             5 my-plugin/box {\"color\":\"red\"}: 箱"
+             5 my-plugin/box {{\"color\":\"red\"}}: 箱")
         );
         let result = call_tool_with(
             &handler,
@@ -720,7 +868,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             tool_text(&result),
-            "Block 3.2 of post 7 (modified 2026-11-20T10:00:00): core/list-item\nSource:\n<!-- wp:list-item -->\n<li>b</li>\n<!-- /wp:list-item -->"
+            format!("Block 3.2 of post 7 (version {version}): core/list-item\nSource:\n<!-- wp:list-item -->\n<li>b</li>\n<!-- /wp:list-item -->")
         );
         let result = call_tool_with(
             &handler,
@@ -792,7 +940,7 @@ mod tests {
                 "block": 2,
                 "content": "## 新しい見出し",
                 "content_format": "markdown",
-                "modified": "2026-11-20T10:00:00"
+                "version": version_of(CONTENT, "2026-11-20T10:00:00")
             }),
         )
         .await
@@ -807,11 +955,14 @@ mod tests {
             &CONTENT[blocks[1].end..]
         );
         assert_eq!(sent, serde_json::json!({"content": expected}));
+        // 試しのサーバーは、送った本文と違う本文を返すので、WordPressが
+        // 直したと伝える
         let text = tool_text(&result);
         assert!(
-            text.starts_with("Replaced block 2 of post 7 (core/heading). Status: publish. It now has 5 top-level blocks, and its modified is 2026-11-20T10:00:00"),
+            text.starts_with(&format!("Replaced block 2 of post 7 (core/heading). Status: publish. It now has 5 top-level blocks, and its version is {}", version_of(CONTENT, "2026-11-20T10:00:00"))),
             "{text}"
         );
+        assert!(text.ends_with("check it with get_post_blocks."), "{text}");
     }
 
     /// 読んだ後に変わっていたら、書き換えない
@@ -827,16 +978,114 @@ mod tests {
                 "post_id": 7,
                 "block": 1,
                 "action": "delete",
-                "modified": "2026-11-20T10:00:00"
+                "version": version_of(CONTENT, "2026-11-20T10:00:00")
             }),
         )
         .await;
+        let now = version_of(CONTENT, "2026-11-21T08:00:00");
         assert!(
-            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains("was changed after it was read (modified is now 2026-11-21T08:00:00, not 2026-11-20T10:00:00)")),
+            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(&format!("was changed after it was read (version is now {now}, not "))),
             "{:?}",
             result
         );
         assert_eq!(captured.lock().await.len(), 1);
+
+        // 同じ秒に本文だけが変わっても、版が違う（PR #874のレビュー）
+        assert_ne!(
+            version_of(CONTENT, "2026-11-20T10:00:00"),
+            version_of(&format!("{CONTENT} "), "2026-11-20T10:00:00")
+        );
+    }
+
+    /// クラシックエディターの記事は、書き換えない。リストの中には項目だけを
+    /// 入れる。429でも再送しない（PR #874のレビュー）
+    #[tokio::test]
+    async fn test_update_post_block_refuses_classic_posts_and_wrong_blocks() {
+        let classic = "<p>classic</p>";
+        let (base_url, captured) =
+            spawn_body_capturing_server(post_with_content(classic, "2026-11-20T10:00:00")).await;
+        let handler = handler_for_local_server(base_url);
+        let result = call_tool_with(
+            &handler,
+            "update_post_block",
+            serde_json::json!({
+                "post_id": 7,
+                "block": 1,
+                "content": "<!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->",
+                "version": version_of(classic, "2026-11-20T10:00:00")
+            }),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains("has no blocks (it was written in the classic editor")),
+            "{:?}",
+            result
+        );
+        assert_eq!(captured.lock().await.len(), 1);
+
+        let (base_url, captured) =
+            spawn_body_capturing_server(post_with_content(CONTENT, "2026-11-20T10:00:00")).await;
+        let handler = handler_for_local_server(base_url);
+        let version = version_of(CONTENT, "2026-11-20T10:00:00");
+        for (block, content, message) in [
+            ("3.1", "## 見出し", "content must be list items"),
+            ("1", "- a", ""),
+            (
+                "1",
+                "<!-- wp:list-item --><li>a</li><!-- /wp:list-item -->",
+                "can only be put in a list",
+            ),
+        ] {
+            let result = call_tool_with(
+                &handler,
+                "update_post_block",
+                serde_json::json!({
+                    "post_id": 7,
+                    "block": block,
+                    "content": content,
+                    "content_format": if content.starts_with('<') { "html" } else { "markdown" },
+                    "version": version
+                }),
+            )
+            .await;
+            if message.is_empty() {
+                assert!(result.is_ok(), "{block}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
+                    "{block}: {result:?}"
+                );
+            }
+        }
+
+        // Markdownのリストを1つ渡すと、その項目を差し込む
+        let (base_url, captured_list) =
+            spawn_body_capturing_server(post_with_content(CONTENT, "2026-11-20T10:00:00")).await;
+        let handler = handler_for_local_server(base_url);
+        call_tool_with(
+            &handler,
+            "update_post_block",
+            serde_json::json!({
+                "post_id": 7,
+                "block": "3.2",
+                "action": "insert_after",
+                "content": "- c",
+                "content_format": "markdown",
+                "version": version
+            }),
+        )
+        .await
+        .unwrap();
+        let bodies = captured_list.lock().await;
+        let sent: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let sent = sent["content"].as_str().unwrap();
+        assert!(
+            sent.contains("<li>b</li>\n<!-- /wp:list-item --><!-- wp:list-item -->\n<li>c</li>\n<!-- /wp:list-item --></ul>"),
+            "{sent}"
+        );
+        assert_eq!(parse_blocks(sent).unwrap()[2].inner.len(), 3);
+        drop(bodies);
+        drop(captured);
     }
 
     /// `create_post`・`update_post`は、Markdownの本文をブロックに変換して
@@ -883,28 +1132,33 @@ mod tests {
             ),
             (
                 "update_post_block",
-                serde_json::json!({"post_id": 7, "modified": "m"}),
+                serde_json::json!({"post_id": 7, "version": "m"}),
                 "Missing block",
             ),
             (
                 "update_post_block",
                 serde_json::json!({"post_id": 7, "block": 1}),
-                "Missing modified",
+                "Missing version",
             ),
             (
                 "update_post_block",
-                serde_json::json!({"post_id": 7, "block": 1, "modified": "m"}),
+                serde_json::json!({"post_id": 7, "block": 1, "version": "m"}),
                 "Missing content",
             ),
             (
                 "update_post_block",
-                serde_json::json!({"post_id": 7, "block": 1, "modified": "m", "action": "move"}),
+                serde_json::json!({"post_id": 7, "block": 1, "version": "m", "action": "move"}),
                 "action must be",
             ),
             (
                 "update_post_block",
-                serde_json::json!({"post_id": 7, "block": 1, "modified": "m", "content": "<p>x</p>"}),
+                serde_json::json!({"post_id": 7, "block": 1, "version": "m", "content": "<p>x</p>"}),
                 "text outside block comments",
+            ),
+            (
+                "update_post_block",
+                serde_json::json!({"post_id": 7, "block": 1, "version": "m", "content": "<!-- wp:x -->", "content_format": "markdown"}),
+                "cannot be converted to blocks",
             ),
         ] {
             let result = call_tool_with(&handler, name, args.clone()).await;

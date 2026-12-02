@@ -344,14 +344,16 @@ To check a draft first and schedule it afterwards, update it with `status: "futu
 
 ### Blocks {#blocks}
 
-The body of a post written in the block editor is a list of blocks, separated by comments such as `<!-- wp:paragraph -->` and `<!-- /wp:paragraph -->`. These tools read the body block by block and change one block, so a long post does not have to be sent again in full, and the rest of the body stays exactly as it is (v0.33.0 and later). They need credentials with permission to edit the post. Posts written in the classic editor have no blocks: use `get_post` and `update_post` for them.
+The body of a post written in the block editor is a list of blocks, separated by comments such as `<!-- wp:paragraph -->` and `<!-- /wp:paragraph -->`. These tools read the body block by block and change one block, so a long post does not have to be sent again in full, and the rest of the body is sent unchanged (v0.33.0 and later). They need credentials with permission to edit the post. Posts written in the classic editor have no blocks: use `get_post` and `update_post` for them.
 
-- `get_post_blocks`: the blocks of a post or page, in order: block number (nested blocks, such as the items of a list, as `3.1`, `3.2`), block name, attributes and the start of the text, and the post's `modified` value. With `block`, one block's full source. Parameters: `post_id` (required), `post_type`, `block`
-- `update_post_block`: replace, insert before or after, or delete one block. Parameters: `post_id`, `block`, `modified` (required), `action` (`replace`, the default, `insert_before`, `insert_after` or `delete`), `content` (the new blocks, not needed for `delete`), `content_format`, `post_type`
+- `get_post_blocks`: the blocks of a post or page, in order: block number (nested blocks, such as the items of a list, as `3.1`, `3.2`), block name, attributes and the start of the block's own text, and the post's `version` (its `modified` time and a hash of the content). With `block`, one block's full source. Parameters: `post_id` (required), `post_type`, `block`
+- `update_post_block`: replace, insert before or after, or delete one block. Parameters: `post_id`, `block`, `version` (required), `action` (`replace`, the default, `insert_before`, `insert_after` or `delete`), `content` (the new blocks, not needed for `delete`), `content_format`, `post_type`
 
-`update_post_block` changes nothing if the post was changed after `get_post_blocks` read it (its `modified` differs): read it again. `content` must be block markup (text outside block comments is refused, as the editor would show it as a classic block), or Markdown with `content_format: "markdown"`. It may hold several blocks; inside a list, give `list-item` blocks. Block numbers after the changed block can shift, so read them again before the next change. The change is saved at once, so on a published post it is shown on the site.
+`update_post_block` changes nothing if the post was changed after `get_post_blocks` read it (its `version` differs): read it again. The check is not atomic: WordPress has no save that checks the version, so a save made by someone else between the check and this save can still be overwritten. For the same reason, the save is not sent again after an error, even after a 429 (Too Many Requests). `content` must be block markup (text outside block comments is refused, as the editor would show it as a classic block), or Markdown with `content_format: "markdown"`. It may hold several blocks. Inside a list, give `list-item` blocks, or a Markdown list (its items are put in); list items are refused outside a list. Block numbers after the changed block can shift, so read them again before the next change. The change is saved at once, so on a published post it is shown on the site.
 
-The block comments are read the same way as WordPress (`parse_blocks`). If they are not balanced (a block opened and not closed, or closed by another name), the block tools refuse the post.
+WordPress may adjust the HTML when it saves the post, for example removing HTML the account may not use (`unfiltered_html`). Then the result says that the saved content differs from what was sent: check it with `get_post_blocks`.
+
+The block comments are read the same way as WordPress (`parse_blocks`). If they are not balanced (a block opened and not closed, or closed by another name), or blocks are nested more than 64 deep, the block tools refuse the post.
 
 ### Markdown {#markdown}
 
@@ -365,11 +367,11 @@ The block comments are read the same way as WordPress (`parse_blocks`). If they 
 | `-` and `1.` lists, nested lists | `core/list` and `core/list-item` (`ordered`, `start`) |
 | `>` quote | `core/quote`, with the blocks inside |
 | Fenced or indented code | `core/code` |
-| Table (GitHub style, with a header row) | `core/table` |
+| Table (GitHub style, with a header row) | `core/table` (column alignment as `has-text-align-*`) |
 | `---` | `core/separator` |
 | An HTML block | `core/html`, as it is |
 
-Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text is kept as it is. An image keeps its URL: it is not looked up in the media library, so the block has no media ID.
+Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text, and HTML in a list item, is kept as it is. HTML with a comment that looks like a block comment (`<!-- wp:... -->`) is refused, as it would break the blocks. Text after a nested list in the same list item is refused too, as the item cannot keep that order: put the text before the nested list, or in a new item. An image keeps its URL: it is not looked up in the media library, so the block has no media ID.
 
 ### Revisions {#revisions}
 

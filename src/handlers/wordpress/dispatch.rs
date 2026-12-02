@@ -321,7 +321,7 @@ impl WordPressHandler {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
                 // Markdownで書いた本文は、ブロックに変換して送る（#835）
-                let content = ContentFormat::parse(&args)?.convert(content);
+                let content = ContentFormat::parse(&args)?.convert(content)?;
                 let content = content.as_str();
 
                 let post_type = args
@@ -857,7 +857,8 @@ impl WordPressHandler {
                 let content = args
                     .get("content")
                     .and_then(|v| v.as_str())
-                    .map(|s| content_format.convert(s));
+                    .map(|s| content_format.convert(s))
+                    .transpose()?;
                 let status = args
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -1248,13 +1249,13 @@ impl WordPressHandler {
                         .filter(|v| !v.is_null())
                         .ok_or_else(|| McpError::InvalidParams("Missing block".to_string()))?,
                 )?;
-                let modified = args
-                    .get("modified")
+                let version = args
+                    .get("version")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| {
                         McpError::InvalidParams(
-                            "Missing modified: pass the modified value from get_post_blocks"
+                            "Missing version: pass the version value from get_post_blocks"
                                 .to_string(),
                         )
                     })?;
@@ -1268,7 +1269,7 @@ impl WordPressHandler {
                         .get("content")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
-                    let converted = format.convert(content);
+                    let converted = format.convert(content)?;
                     check_new_blocks(&converted)?;
                     Some(converted)
                 };
@@ -1279,7 +1280,7 @@ impl WordPressHandler {
                         &path,
                         action,
                         new_blocks.as_deref(),
-                        modified,
+                        version,
                     )
                     .await?;
                 Ok(serde_json::json!({
