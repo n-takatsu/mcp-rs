@@ -149,6 +149,41 @@ pub(super) fn term_ids_arg(
     }
 }
 
+/// WordPressのREST API（`/wp/v2/`）で、タクソノミーの項目でない経路
+/// （PR #877のレビュー）。タクソノミーの`rest_base`がこれなら使わない
+const NON_TERM_ROUTES: &[&str] = &[
+    "posts",
+    "pages",
+    "media",
+    "users",
+    "comments",
+    "settings",
+    "types",
+    "statuses",
+    "taxonomies",
+    "search",
+    "blocks",
+    "block-types",
+    "block-renderer",
+    "block-directory",
+    "themes",
+    "plugins",
+    "sidebars",
+    "widgets",
+    "widget-types",
+    "menus",
+    "menu-items",
+    "menu-locations",
+    "navigation",
+    "templates",
+    "template-parts",
+    "global-styles",
+    "font-families",
+    "font-collections",
+    "pattern-directory",
+    "block-patterns",
+];
+
 impl WordPressHandler {
     /// `terms`のタクソノミーが、投稿タイプに登録されているかを確かめる（#684）。
     /// WordPressは登録されていないタクソノミーの項目を黙って無視するため、
@@ -453,16 +488,27 @@ impl WordPressHandler {
                 (namespace == "wp/v2" && is_slug(base)).then_some((slug, base, hierarchical))
             })
             .collect();
-        in_wp_v2
+        let (base, hierarchical) = in_wp_v2
             .iter()
             .find(|(_, base, _)| *base == taxonomy)
             .or_else(|| in_wp_v2.iter().find(|(slug, _, _)| *slug == taxonomy))
-            .map(|(_, base, hierarchical)| (base.to_string(), *hierarchical))
+            .map(|(_, base, hierarchical)| (*base, *hierarchical))
             .ok_or_else(|| {
                 McpError::InvalidParams(format!(
                     "taxonomy '{taxonomy}' was not found under /wp/v2 of the site's REST API (see get_taxonomies)"
                 ))
-            })
+            })?;
+        // 項目を作る・変える・消す先の経路は、そのタクソノミーだけのものに
+        // 限る。2つのタクソノミーが同じ`rest_base`を名乗るときや、`rest_base`が
+        // 投稿・ユーザー等の経路のときは、どれの項目か決まらないので断る
+        // （PR #877のレビュー）
+        let sharing = in_wp_v2.iter().filter(|(_, b, _)| *b == base).count();
+        if sharing > 1 || NON_TERM_ROUTES.contains(&base) {
+            return Err(McpError::InvalidParams(format!(
+                "taxonomy '{taxonomy}' uses the REST route /wp/v2/{base}, which is not its own (another taxonomy or WordPress itself uses it), so mcp-rs does not use it"
+            )));
+        }
+        Ok((base.to_string(), hierarchical))
     }
 
     /// タクソノミーの項目の一覧（#642）。`taxonomy`は、タクソノミーの名前か
@@ -1654,7 +1700,10 @@ mod tests {
     async fn test_term_tools_choose_the_taxonomy() {
         let taxonomies = serde_json::json!({
             "product_cat": {"rest_base": "product_cat", "rest_namespace": "wp/v2", "hierarchical": true},
-            "product_tag": {"rest_base": "product_tag", "rest_namespace": "wp/v2", "hierarchical": false}
+            "product_tag": {"rest_base": "product_tag", "rest_namespace": "wp/v2", "hierarchical": false},
+            "shared_a": {"rest_base": "shared", "rest_namespace": "wp/v2", "hierarchical": false},
+            "shared_b": {"rest_base": "shared", "rest_namespace": "wp/v2", "hierarchical": false},
+            "people": {"rest_base": "users", "rest_namespace": "wp/v2", "hierarchical": false}
         })
         .to_string();
         let (base, captured) = spawn_routing_capturing_server(vec![
@@ -1764,6 +1813,17 @@ mod tests {
                 "create_term",
                 serde_json::json!({"taxonomy": "no_such", "name": "x"}),
                 "taxonomy 'no_such' was not found",
+            ),
+            // 経路がそのタクソノミーだけのものでなければ、書き換えない
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "shared_a", "term_id": 1, "force": true}),
+                "/wp/v2/shared, which is not its own",
+            ),
+            (
+                "delete_term",
+                serde_json::json!({"taxonomy": "people", "term_id": 1, "force": true}),
+                "/wp/v2/users, which is not its own",
             ),
         ] {
             let result = call_tool_with(&handler, tool, args.clone()).await;

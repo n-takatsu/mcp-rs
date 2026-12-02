@@ -741,7 +741,7 @@ Delete a comment (v0.30.0 and later).
 
 From v0.33.0, four tools work on the terms of any taxonomy: the post categories, the post tags, and custom taxonomies such as the product categories of a shop. They replace the eight category and tag tools of v0.32.0 (see [Tools renamed in v0.33.0](#tools-renamed-in-v0330)).
 
-Each takes `taxonomy`: `category` (or `categories`), `post_tag` (or `tags`), or the name or `rest_base` of another taxonomy, as `get_taxonomies` lists them. A taxonomy that is not on the site is refused.
+Each takes `taxonomy`: `category` (or `categories`), `post_tag` (or `tags`), or the name or `rest_base` of another taxonomy, as `get_taxonomies` lists them. A taxonomy that is not on the site is refused. So is a taxonomy whose `rest_base` is not its own: one that another taxonomy also uses, or a route of WordPress itself such as `users` or `posts`, since mcp-rs cannot tell whose items it would change.
 
 ## `get_terms`
 
