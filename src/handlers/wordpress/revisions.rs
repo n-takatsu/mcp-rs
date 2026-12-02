@@ -49,15 +49,24 @@ pub(super) fn revision_post_type_arg(
 pub(super) const DIFF_MAX_LINES: usize = 400;
 pub(super) const DIFF_MAX_BYTES: usize = 32 * 1024;
 
-/// 比べる版の1つ。タイトル・本文・抜粋は、編集用の原文（無ければ表示用の
-/// HTML）。投稿タイプが対応していない項目は`None`（#811）
+/// 差分を求める時間の上限（PR #873のレビュー）。長い記事を丸ごと書き換えた
+/// 版でも、ほかの呼び出しを待たせない。過ぎたら、`similar`は細かさを落とした
+/// （それでも正しい）差分を返す
+const DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 比べる版の1つの項目。編集用の原文（取れたときだけ）と表示用のHTML
+pub(super) struct ComparedField {
+    raw: Option<String>,
+    rendered: String,
+}
+
+/// 比べる版の1つ。タイトル・本文・抜粋。投稿タイプが対応していない項目は
+/// `None`（#811）
 pub(super) struct ComparedVersion {
     pub(super) label: String,
-    pub(super) title: Option<String>,
-    pub(super) content: Option<String>,
-    pub(super) excerpt: Option<String>,
-    /// 原文が無く、表示用のHTMLで比べた項目
-    pub(super) rendered_fields: Vec<&'static str>,
+    title: Option<ComparedField>,
+    content: Option<ComparedField>,
+    excerpt: Option<ComparedField>,
 }
 
 impl ComparedVersion {
@@ -67,33 +76,25 @@ impl ComparedVersion {
         content: Option<&WordPressContent>,
         excerpt: Option<&WordPressContent>,
     ) -> Self {
-        let mut rendered_fields = Vec::new();
-        let mut source = |field: &'static str, value: Option<&WordPressContent>| {
-            value.map(|value| match &value.raw {
-                Some(raw) => raw.clone(),
-                None => {
-                    rendered_fields.push(field);
-                    value.rendered.clone()
-                }
+        let field = |value: Option<&WordPressContent>| {
+            value.map(|value| ComparedField {
+                raw: value.raw.clone(),
+                rendered: value.rendered.clone(),
             })
         };
-        let title = source("title", title);
-        let content = source("content", content);
-        let excerpt = source("excerpt", excerpt);
         Self {
             label,
-            title,
-            content,
-            excerpt,
-            rendered_fields,
+            title: field(title),
+            content: field(content),
+            excerpt: field(excerpt),
         }
     }
 
-    fn field(&self, field: &str) -> Option<&str> {
+    fn field(&self, field: &str) -> Option<&ComparedField> {
         match field {
-            "title" => self.title.as_deref(),
-            "content" => self.content.as_deref(),
-            _ => self.excerpt.as_deref(),
+            "title" => self.title.as_ref(),
+            "content" => self.content.as_ref(),
+            _ => self.excerpt.as_ref(),
         }
     }
 }
@@ -103,29 +104,33 @@ impl ComparedVersion {
 /// 差を出さない）
 pub(super) fn field_diff(
     field: &str,
-    old: &ComparedVersion,
-    new: &ComparedVersion,
+    old_label: &str,
+    new_label: &str,
+    old: &str,
+    new: &str,
 ) -> Option<String> {
-    let normalize = |text: Option<&str>| {
-        let mut text = text.unwrap_or_default().replace("\r\n", "\n");
+    let normalize = |text: &str| {
+        let mut text = text.replace("\r\n", "\n");
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
         text
     };
-    let old_text = normalize(old.field(field));
-    let new_text = normalize(new.field(field));
+    let old_text = normalize(old);
+    let new_text = normalize(new);
     if old_text == new_text {
         return None;
     }
-    let diff = similar::TextDiff::from_lines(&old_text, &new_text);
+    let diff = similar::TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(&old_text, &new_text);
     Some(
         diff.unified_diff()
             .context_radius(3)
             .missing_newline_hint(false)
             .header(
-                &format!("{} ({})", field, old.label),
-                &format!("{} ({})", field, new.label),
+                &format!("{} ({})", field, old_label),
+                &format!("{} ({})", field, new_label),
             )
             .to_string(),
     )
@@ -178,13 +183,32 @@ pub(super) fn compare_versions_text(
 ) -> String {
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
+    let mut rendered = Vec::new();
+    let mut one_side = Vec::new();
     let mut diff = String::new();
     for field in ["title", "content", "excerpt"] {
-        // 両方に無い項目（投稿タイプが対応していない）は、比べたことにしない
-        if old.field(field).is_none() && new.field(field).is_none() {
-            continue;
-        }
-        match field_diff(field, old, new) {
+        let (old_field, new_field) = match (old.field(field), new.field(field)) {
+            // 両方に無い項目（投稿タイプが対応していない）は、比べたことにしない
+            (None, None) => continue,
+            // 片方にだけある項目は比べない。restore_revisionも、リビジョンに
+            // 無い項目は変えない（PR #873のレビュー）
+            (None, Some(_)) | (Some(_), None) => {
+                one_side.push(field);
+                continue;
+            }
+            (Some(old_field), Some(new_field)) => (old_field, new_field),
+        };
+        // 原文と表示用のHTMLを比べると、書式の違いだけで変わったことになる
+        // ので、片方の原文が無ければ、両方を表示用のHTMLで比べる（PR #873の
+        // レビュー）
+        let (old_text, new_text) = match (&old_field.raw, &new_field.raw) {
+            (Some(old_raw), Some(new_raw)) => (old_raw.as_str(), new_raw.as_str()),
+            _ => {
+                rendered.push(field);
+                (old_field.rendered.as_str(), new_field.rendered.as_str())
+            }
+        };
+        match field_diff(field, &old.label, &new.label, old_text, new_text) {
             Some(field_diff) => {
                 changed.push(field);
                 diff.push_str(&field_diff);
@@ -196,29 +220,27 @@ pub(super) fn compare_versions_text(
         "Comparing {} {}: {} -> {}\n",
         post_type, post_id, old.label, new.label
     );
-    if changed.is_empty() {
-        text.push_str(&format!(
-            "No differences in the {}.",
-            if unchanged.is_empty() {
-                "title, content and excerpt (neither version has them)".to_string()
-            } else {
-                unchanged.join(", ")
-            }
-        ));
+    if changed.is_empty() && unchanged.is_empty() {
+        text.push_str("No title, content or excerpt to compare.");
+    } else if changed.is_empty() {
+        text.push_str(&format!("No differences in the {}.", unchanged.join(", ")));
     } else {
         text.push_str(&format!("Changed: {}.", changed.join(", ")));
         if !unchanged.is_empty() {
             text.push_str(&format!(" Unchanged: {}.", unchanged.join(", ")));
         }
     }
-    for version in [old, new] {
-        if !version.rendered_fields.is_empty() {
-            text.push_str(&format!(
-                "\nNote: the {} of {} was compared as rendered HTML, because WordPress did not return its source (this needs credentials with edit permission).",
-                version.rendered_fields.join(", "),
-                version.label
-            ));
-        }
+    if !one_side.is_empty() {
+        text.push_str(&format!(
+            "\nNot compared: {} (only one version has it; restore_revision does not change a field the revision does not have).",
+            one_side.join(", ")
+        ));
+    }
+    if !rendered.is_empty() {
+        text.push_str(&format!(
+            "\nNote: the {} was compared as rendered HTML on both sides, because WordPress did not return its source for one version (this needs credentials with edit permission). Changes to block comments are not shown, and restore_revision needs the source.",
+            rendered.join(", ")
+        ));
     }
     if !diff.is_empty() {
         let (shown, truncated) = truncate_diff(&diff, DIFF_MAX_LINES, DIFF_MAX_BYTES);
@@ -230,7 +252,12 @@ pub(super) fn compare_versions_text(
             ));
         }
     }
-    text.trim_end().to_string()
+    // 差分の最後の改行だけを除く。行末の空白は、変更の一部なので残す
+    // （PR #873のレビュー）
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
 }
 
 impl WordPressHandler {
@@ -845,8 +872,43 @@ mod tests {
         .await
         .unwrap();
         let text = tool_text(&result);
-        assert!(text.contains("Changed: content. Unchanged: title, excerpt.\nNote: the content of revision 12, 2026-11-18T09:00:00 was compared as rendered HTML"), "{text}");
-        assert!(text.ends_with("\n+<p>新しい本文</p>"), "{text}");
+        assert!(text.contains("Changed: content. Unchanged: title, excerpt.\nNote: the content was compared as rendered HTML on both sides"), "{text}");
+        // 片方の原文が無ければ、両方を表示用のHTMLで比べる（書式の違いを
+        // 変更として出さない。PR #873のレビュー）
+        assert!(
+            text.ends_with("\n-<p>前の本文</p>\n+<p>新しい本文</p>"),
+            "{text}"
+        );
+    }
+
+    /// 行末の空白の変更も差分に残す。片方にだけある項目は比べない
+    /// （PR #873のレビュー）
+    #[test]
+    fn test_compare_keeps_trailing_spaces_and_skips_one_sided_fields() {
+        let content = |raw: &str| WordPressContent {
+            rendered: String::new(),
+            raw: Some(raw.to_string()),
+            protected: false,
+        };
+        let old =
+            ComparedVersion::new("revision 1, d".to_string(), None, Some(&content("a")), None);
+        let new = ComparedVersion::new(
+            "current".to_string(),
+            None,
+            Some(&content("a ")),
+            Some(&content("抜粋")),
+        );
+        let text = compare_versions_text("post", 7, &old, &new);
+        assert!(text.ends_with("\n-a\n+a "), "{text:?}");
+        assert!(
+            text.contains("Changed: content.\nNot compared: excerpt (only one version has it;"),
+            "{text}"
+        );
+        assert!(!text.contains("--- excerpt"), "{text}");
+
+        let no_fields = ComparedVersion::new("current".to_string(), None, None, None);
+        assert!(compare_versions_text("post", 7, &no_fields, &no_fields)
+            .ends_with("\nNo title, content or excerpt to compare."),);
     }
 
     /// 別の投稿のリビジョンとは比べない
