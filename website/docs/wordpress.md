@@ -583,12 +583,12 @@ A photo from a phone or camera is often several MB and over 4000 pixels on a sid
 }
 ```
 
-- They work with JPEG, PNG and WebP images, from `file_path` or `file_data`. Other files (and an animated WebP, which would lose its animation) are refused when one of them is passed
+- They work with JPEG, PNG and WebP images, from `file_path` or `file_data`. Other files (and an animated WebP or PNG, which would lose its animation) are refused when one of them is passed
 - `max_width` and `max_height` shrink the image to fit within them, keeping its proportions. A smaller image is not enlarged: if it already fits and neither `convert_to` nor `quality` is passed, it is sent as it is
 - `convert_to: "webp"` converts the image to lossy WebP with libwebp. The filename extension changes to `.webp` and the MIME type to `image/webp`. Transparency is kept
 - `quality` (1 to 100, default 80) is the quality of a JPEG or WebP image. Passing it rewrites the image even when it is not shrunk. PNG is lossless, so `quality` does not apply to it
-- A rewritten image is turned upright according to its EXIF orientation (a portrait photo stays portrait). Its color profile (ICC) is kept, so the colors of a photo in Display P3 (such as from an iPhone) do not change. Its other EXIF data, such as the date taken and the location (GPS), is not kept. An image that is sent as it is keeps all of its data
-- The size limit (10 MiB) applies to the file before and after the change. The image may be at most 20,000 pixels on a side, and a WebP at most 16,383
+- A rewritten image is turned upright according to its EXIF orientation (a portrait photo stays portrait). Its color profile (ICC) is kept, so the colors of a photo in Display P3 (such as from an iPhone) do not change (a profile that does not match the written pixels, such as a gray profile in a WebP, which is always RGB, is dropped). A PNG keeps its bit depth (16-bit) and a gray image stays gray. Its other EXIF data, such as the date taken and the location (GPS), is not kept. An image that is sent as it is keeps all of its data
+- The size limit (10 MiB) applies to the file before and after the change. The image may be at most 20,000 pixels on a side, and a WebP at most 16,383. Up to two images are shrunk or converted at a time; an image that fits and is sent as it is is not decoded
 - The result gives the size before and after, in pixels and bytes
 
 ### `get_media`

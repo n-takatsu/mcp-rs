@@ -13,9 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_width`・`max_height`で、縦横の比を保って縮める（小さい画像は大きく
   しない）。`convert_to: "webp"`で、非可逆のWebP（libwebp）に変え、ファイル名の
   拡張子とMIMEタイプを合わせる。`quality`（1〜100、既定は80）で、JPEG・WebPの
-  画質を選ぶ。JPEG・PNG・WebPの画像だけが対象で、アニメーションのWebPは断る。
-  書き直した画像は、EXIFの向きを画素に反映し、色のプロファイル（ICC）は残し、
-  ほかのEXIF（撮影日時・位置情報等）は除く。引数を渡さないときと、縮める必要が
+  画質を選ぶ。JPEG・PNG・WebPの画像だけが対象で、アニメーションのWebP・PNG
+  （APNG）は断る。書き直した画像は、EXIFの向きを画素に反映し、色のプロファイル
+  （ICC）は画素の色空間と合うときに残し、ほかのEXIF（撮影日時・位置情報等）は
+  除く。PNGはビット深度（16bit）とグレーを保ち、グレーのJPEGはグレーのまま書く。引数を渡さないときと、縮める必要が
   無く`convert_to`・`quality`も無いときは、今までどおりそのまま送る。結果に、
   元と送った画像の大きさ（px・バイト）を添える。画像を読み書きするため、
   `image`と`webp`（libwebp、BSD-3）のクレートを足した

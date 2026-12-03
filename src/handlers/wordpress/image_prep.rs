@@ -17,7 +17,10 @@
 
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits,
+};
 
 use crate::mcp::McpError;
 
@@ -30,6 +33,12 @@ const MAX_DECODE_DIMENSION: u32 = 20_000;
 
 /// libwebpが書き出せる大きさの上限（px）
 const MAX_WEBP_DIMENSION: u32 = 16_383;
+
+/// 同時に行う縮小・変換の数。画像を読むと、1枚で数百MBのメモリを使い
+/// うるので、重なった呼び出しが、同じプロセスのほかの処理を妨げないように
+/// （PR #881のレビュー）。あふれた呼び出しは、順番を待つ
+pub(super) static IMAGE_PREPARATION_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(2);
 
 /// 縮小と変換の引数（#834）
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -147,14 +156,26 @@ pub(super) fn prepare_image(
             )))
         }
     };
-    if format == ImageFormat::WebP && is_animated_webp(data) {
+    // アニメーションは、書き直すと最初のこまだけになるので断る（WebP・
+    // PNG（APNG）。PR #881のレビュー）
+    let animated = match format {
+        ImageFormat::WebP => is_animated_webp(data),
+        ImageFormat::Png => is_animated_png(data),
+        _ => false,
+    };
+    if animated {
         return Err(McpError::InvalidParams(
-            "max_width, max_height, convert_to and quality do not work with an animated WebP: only its first frame would be kept".to_string(),
+            "max_width, max_height, convert_to and quality do not work with an animated image (WebP or PNG): only its first frame would be kept".to_string(),
         ));
     }
 
-    let (image, icc_profile) = decode(data, format)?;
-    let (width, height) = (image.width(), image.height());
+    // まず大きさと向きだけを読み、書き直さなくてよければ、画素を読まずに
+    // そのまま送る（PR #881のレビュー）
+    let invalid =
+        |e: image::ImageError| McpError::InvalidParams(format!("The image cannot be read: {e}"));
+    let mut decoder = open_decoder(data, format).map_err(invalid)?;
+    let orientation = decoder.orientation().map_err(invalid)?;
+    let (width, height) = oriented_dimensions(decoder.dimensions(), orientation);
     let original = (width, height, data.len());
     let target = fit_within(width, height, options.max_width, options.max_height);
     if target == (width, height) && !options.convert_to_webp && options.quality.is_none() {
@@ -168,6 +189,10 @@ pub(super) fn prepare_image(
         });
     }
 
+    // 色のプロファイルが読めなくても、画像は送れる
+    let icc_profile = decoder.icc_profile().ok().flatten();
+    let mut image = DynamicImage::from_decoder(decoder).map_err(invalid)?;
+    image.apply_orientation(orientation);
     let image = if target == (width, height) {
         image
     } else {
@@ -203,22 +228,39 @@ fn canonical_mime(format: ImageFormat) -> &'static str {
     }
 }
 
-/// 画像を読み、EXIFの向きを画素に反映する。色のプロファイルも返す
-fn decode(data: &[u8], format: ImageFormat) -> Result<(DynamicImage, Option<Vec<u8>>), McpError> {
-    let invalid =
-        |e: image::ImageError| McpError::InvalidParams(format!("The image cannot be read: {e}"));
+/// 画像を読む準備をする（大きさの上限を付ける）。画素は、まだ読まない
+fn open_decoder(data: &[u8], format: ImageFormat) -> image::ImageResult<impl ImageDecoder + '_> {
     let mut reader = ImageReader::with_format(Cursor::new(data), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIMENSION);
     limits.max_image_height = Some(MAX_DECODE_DIMENSION);
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(invalid)?;
-    let orientation = decoder.orientation().map_err(invalid)?;
-    // 色のプロファイルが読めなくても、画像は送れる
-    let icc_profile = decoder.icc_profile().ok().flatten();
-    let mut image = DynamicImage::from_decoder(decoder).map_err(invalid)?;
-    image.apply_orientation(orientation);
-    Ok((image, icc_profile))
+    reader.into_decoder()
+}
+
+/// 向きを反映した後の（幅, 高さ）。90度・270度に回す向きなら、入れ替える
+fn oriented_dimensions((width, height): (u32, u32), orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    }
+}
+
+/// 色のプロファイルが、書き出す画素の色空間（`RGB `・`GRAY`）のものか。
+/// 合わないプロファイル（グレーの画像をRGBにしたとき、CMYKのJPEG等）を
+/// 付けると色が狂うので、合うときだけ残す（PR #881のレビュー）
+fn icc_matches(icc: &[u8], gray: bool) -> bool {
+    icc.get(16..20) == Some(if gray { b"GRAY" } else { b"RGB " })
+}
+
+fn is_gray(image: &DynamicImage) -> bool {
+    matches!(
+        image.color(),
+        ColorType::L8 | ColorType::La8 | ColorType::L16 | ColorType::La16
+    )
 }
 
 /// （幅, 高さ）を、縦横の比を保って`max_width`・`max_height`に収める。
@@ -252,33 +294,36 @@ fn encode(
     let mut out = Vec::new();
     match format {
         ImageFormat::Jpeg => {
-            let rgb = image.to_rgb8();
+            // グレーの画像は、グレーのまま書く（JPEGは透明を持てない）
+            let gray = is_gray(image);
+            let (bytes, color) = if gray {
+                (image.to_luma8().into_raw(), image::ExtendedColorType::L8)
+            } else {
+                (image.to_rgb8().into_raw(), image::ExtendedColorType::Rgb8)
+            };
             let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-            if let Some(icc) = icc_profile {
+            if let Some(icc) = icc_profile.filter(|icc| icc_matches(icc, gray)) {
+                let _ = encoder.set_icc_profile(icc);
+            }
+            encoder
+                .write_image(&bytes, image.width(), image.height(), color)
+                .map_err(|e| failed(e.to_string()))?;
+        }
+        ImageFormat::Png => {
+            // PNGは可逆なので、qualityは使わない。ビット深度と色の形式
+            // （16bit・グレー・グレーと透明）は、元のまま書く（PR #881の
+            // レビュー）
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
+            if let Some(icc) = icc_profile.filter(|icc| icc_matches(icc, is_gray(image))) {
                 let _ = encoder.set_icc_profile(icc);
             }
             encoder
                 .write_image(
-                    &rgb,
-                    rgb.width(),
-                    rgb.height(),
-                    image::ExtendedColorType::Rgb8,
+                    image.as_bytes(),
+                    image.width(),
+                    image.height(),
+                    image.color().into(),
                 )
-                .map_err(|e| failed(e.to_string()))?;
-        }
-        ImageFormat::Png => {
-            // PNGは可逆なので、qualityは使わない
-            let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
-            if let Some(icc) = icc_profile {
-                let _ = encoder.set_icc_profile(icc);
-            }
-            let (color, bytes) = if image.color().has_alpha() {
-                (image::ExtendedColorType::Rgba8, image.to_rgba8().into_raw())
-            } else {
-                (image::ExtendedColorType::Rgb8, image.to_rgb8().into_raw())
-            };
-            encoder
-                .write_image(&bytes, image.width(), image.height(), color)
                 .map_err(|e| failed(e.to_string()))?;
         }
         _ => {
@@ -299,11 +344,13 @@ fn encode(
                     .encode(f32::from(quality))
                     .to_vec()
             };
+            // WebPの画素はRGBなので、RGBのプロファイルだけを残す
             out = match icc_profile {
-                Some(icc) if !icc.is_empty() => with_webp_icc_profile(&webp, &icc, width, height)
-                    .ok_or_else(|| {
-                    failed("libwebp returned an unexpected WebP file".to_string())
-                })?,
+                Some(icc) if icc_matches(&icc, false) => {
+                    with_webp_icc_profile(&webp, &icc, width, height).ok_or_else(|| {
+                        failed("libwebp returned an unexpected WebP file".to_string())
+                    })?
+                }
                 _ => webp,
             };
         }
@@ -320,6 +367,26 @@ fn with_extension(filename: &str, extension: &str) -> String {
 /// アニメーションのWebPか（VP8Xのアニメーションの印）
 fn is_animated_webp(data: &[u8]) -> bool {
     data.len() > 20 && &data[12..16] == b"VP8X" && data[20] & 0x02 != 0
+}
+
+/// アニメーションのPNG（APNG）か。画像のデータ（`IDAT`）より前に`acTL`の
+/// チャンクがあればAPNG（PR #881のレビュー）
+fn is_animated_png(data: &[u8]) -> bool {
+    let mut pos = 8; // PNGの署名
+    while let Some(header) = data.get(pos..pos + 8) {
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        match &header[4..8] {
+            b"acTL" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        // 長さ・種類（8バイト）、中身、CRC（4バイト）
+        pos = match pos.checked_add(12).and_then(|p| p.checked_add(length)) {
+            Some(next) => next,
+            None => return false,
+        };
+    }
+    false
 }
 
 /// libwebpが書き出したWebPに、色のプロファイル（ICCPのチャンク）を入れる。
@@ -556,7 +623,7 @@ mod tests {
     /// 色のプロファイル（ICC）は、WebPに変えても残す
     #[test]
     fn test_icc_profile_is_kept() {
-        let icc = vec![1u8, 2, 3, 4, 5];
+        let icc = fake_icc(b"RGB ");
         let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([1, 2, 3])));
         for format in [ImageFormat::Jpeg, ImageFormat::WebP] {
             let data = encode(&image, format, 80, Some(icc.clone())).unwrap();
@@ -572,11 +639,11 @@ mod tests {
         }
         // 透明のある（VP8Xの）WebPにも入れる
         let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 4])));
-        let data = encode(&image, ImageFormat::WebP, 80, Some(vec![9, 8, 7])).unwrap();
+        let data = encode(&image, ImageFormat::WebP, 80, Some(fake_icc(b"RGB "))).unwrap();
         let mut decoder = ImageReader::with_format(Cursor::new(&data), ImageFormat::WebP)
             .into_decoder()
             .unwrap();
-        assert_eq!(decoder.icc_profile().unwrap(), Some(vec![9, 8, 7]));
+        assert_eq!(decoder.icc_profile().unwrap(), Some(fake_icc(b"RGB ")));
         assert!(image::load_from_memory(&data).unwrap().color().has_alpha());
     }
 
@@ -614,6 +681,138 @@ mod tests {
             ),
             Err(McpError::InvalidParams(_))
         ));
+    }
+
+    /// 色空間（ヘッダーの16〜19バイト目）だけを持つ、色のプロファイルの代わり
+    fn fake_icc(color_space: &[u8; 4]) -> Vec<u8> {
+        let mut icc = vec![0u8; 24];
+        icc[16..20].copy_from_slice(color_space);
+        icc
+    }
+
+    /// PNGのチャンクを並べる（CRCは読まないので0）
+    fn png_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, body) in chunks {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(*kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&[0; 4]);
+        }
+        out
+    }
+
+    /// アニメーションのPNG（APNG）は、書き直すと最初のこまだけになるので
+    /// 断る（PR #881のレビュー）
+    #[test]
+    fn test_animated_png_is_refused() {
+        let ihdr: &[u8] = &[0; 13];
+        let apng = png_chunks(&[(b"IHDR", ihdr), (b"acTL", &[0; 8]), (b"IDAT", &[])]);
+        assert!(is_animated_png(&apng));
+        assert!(matches!(
+            prepare_image(&apng, "a.png", "image/png", &options(Some(10), None, false)),
+            Err(McpError::InvalidParams(m)) if m.contains("animated")
+        ));
+        // `IDAT`の後ろの`acTL`は数えない。普通のPNGも
+        assert!(!is_animated_png(&png_chunks(&[
+            (b"IHDR", ihdr),
+            (b"IDAT", &[]),
+            (b"acTL", &[0; 8])
+        ])));
+        assert!(!is_animated_png(&png_with_alpha(4, 4)));
+        // 壊れた長さで、範囲の外を読まない
+        let mut broken = png_chunks(&[(b"IHDR", ihdr)]);
+        broken[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(!is_animated_png(&broken));
+    }
+
+    /// PNGは、ビット深度と色の形式（16bit・グレー）を保つ（PR #881のレビュー）
+    #[test]
+    fn test_png_keeps_bit_depth_and_color_type() {
+        for image in [
+            DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
+                8,
+                4,
+                Rgb([1000u16, 2000, 60000]),
+            )),
+            DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 4, image::Luma([77]))),
+            DynamicImage::ImageLumaA16(image::ImageBuffer::from_pixel(
+                8,
+                4,
+                image::LumaA([500u16, 40000]),
+            )),
+        ] {
+            let mut data = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut data)
+                .write_image(image.as_bytes(), 8, 4, image.color().into())
+                .unwrap();
+            let prepared =
+                prepare_image(&data, "a.png", "image/png", &options(Some(4), None, false)).unwrap();
+            let result = image::load_from_memory(&prepared.data).unwrap();
+            assert_eq!(result.color(), image.color());
+            assert_eq!((result.width(), result.height()), (4, 2));
+        }
+    }
+
+    /// 色のプロファイルは、書き出す画素の色空間と合うときだけ残す。グレーの
+    /// JPEGはグレーのまま書く（PR #881のレビュー）
+    #[test]
+    fn test_icc_profile_must_match_the_pixels() {
+        assert!(icc_matches(&fake_icc(b"RGB "), false));
+        assert!(icc_matches(&fake_icc(b"GRAY"), true));
+        assert!(!icc_matches(&fake_icc(b"GRAY"), false));
+        assert!(!icc_matches(&fake_icc(b"CMYK"), false));
+        assert!(!icc_matches(&[1, 2, 3], false));
+
+        let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([50])));
+        let icc_of = |data: &[u8], format| {
+            ImageReader::with_format(Cursor::new(data), format)
+                .into_decoder()
+                .unwrap()
+                .icc_profile()
+                .unwrap()
+        };
+        let jpeg = encode(&gray, ImageFormat::Jpeg, 80, Some(fake_icc(b"GRAY"))).unwrap();
+        assert_eq!(
+            image::load_from_memory(&jpeg).unwrap().color(),
+            ColorType::L8
+        );
+        assert_eq!(icc_of(&jpeg, ImageFormat::Jpeg), Some(fake_icc(b"GRAY")));
+        // WebPの画素はRGBなので、グレーのプロファイルは付けない
+        let webp = encode(&gray, ImageFormat::WebP, 80, Some(fake_icc(b"GRAY"))).unwrap();
+        assert_eq!(icc_of(&webp, ImageFormat::WebP), None);
+        // RGBの画像に、CMYKのプロファイルは付けない
+        let rgb = DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([1, 2, 3])));
+        let jpeg = encode(&rgb, ImageFormat::Jpeg, 80, Some(fake_icc(b"CMYK"))).unwrap();
+        assert_eq!(icc_of(&jpeg, ImageFormat::Jpeg), None);
+    }
+
+    /// 書き直さなくてよければ、画素を読まずに、そのまま送る（PR #881の
+    /// レビュー）。画素のデータが壊れていても、大きさが読めれば通る
+    #[test]
+    fn test_no_rewrite_does_not_decode_pixels() {
+        let data = jpeg(400, 300);
+        let truncated = &data[..data.len() / 2];
+        let prepared = prepare_image(
+            truncated,
+            "photo.jpg",
+            "image/jpeg",
+            &options(Some(1000), None, false),
+        )
+        .unwrap();
+        assert!(!prepared.rewritten);
+        assert_eq!(prepared.original, (400, 300, truncated.len()));
+        // 向きを反映した大きさで比べる（縦向きの写真）
+        let rotated = with_orientation(&data, 6);
+        let prepared = prepare_image(
+            &rotated,
+            "photo.jpg",
+            "image/jpeg",
+            &options(None, Some(400), false),
+        )
+        .unwrap();
+        assert!(!prepared.rewritten);
+        assert_eq!((prepared.original.0, prepared.original.1), (300, 400));
     }
 
     #[test]

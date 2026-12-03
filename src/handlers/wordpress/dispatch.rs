@@ -580,8 +580,15 @@ impl WordPressHandler {
                     Some(options) => {
                         // 元の画像も、送る画像と同じく確かめてから読む
                         let canonical = validate_upload(&file_data, &filename, &mime_type)?;
-                        // 縮小・変換は重いので、非同期の処理を止めないよう別のスレッドで
+                        // 縮小・変換は重いので、非同期の処理を止めないよう別のスレッドで。
+                        // 同時に行う数は`IMAGE_PREPARATION_PERMITS`まで。枠は処理の
+                        // 中で持ち、終わったときに返す（呼び出しが取り消されても、
+                        // 別のスレッドの処理は最後まで動くため）
+                        let permit = IMAGE_PREPARATION_PERMITS.acquire().await.map_err(|e| {
+                            McpError::Other(format!("Failed to prepare the image: {e}"))
+                        })?;
                         let prepared = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
                             prepare_image(&file_data, &filename, canonical, &options)
                         })
                         .await
