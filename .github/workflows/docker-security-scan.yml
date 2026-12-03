@@ -3,30 +3,41 @@ name: Docker Security Scan
 # 文章だけの変更と、CodeRabbitの設定（.coderabbit.yaml）だけの変更では、
 # Dockerイメージの中身が変わらないため実行しない。
 # イメージに取り込むのはCargo.toml・Cargo.lock・src・benches・examples・
-# testsのみで、文書類は.dockerignoreでも除外している。日次のスケジュール
-# 実行はこの設定の影響を受けない。
+# testsと、バイナリに埋め込むwebsite/assetsのアイコン3つ（Dockerfileの
+# COPY）で、そのほかの文書類は.dockerignoreでも除外している。このアイコン3つは
+# website/**の除外から外して実行する。日次のスケジュール実行はこの設定の
+# 影響を受けない。
+# paths-ignoreは!で除外を打ち消せないため、pathsで書く（後のパターンが優先される）。
 on:
   push:
     branches:
       - main
       - develop
       - 'feature/**'
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'project-docs/**'
-      - 'website/**'
-      - '.coderabbit.yaml'
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - '!project-docs/**'
+      - '!website/**'
+      - 'website/assets/favicon-32.png'
+      - 'website/assets/apple-touch-icon.png'
+      - 'website/assets/favicon.svg'
+      - '!.coderabbit.yaml'
   pull_request:
     branches:
       - main
       - develop
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'project-docs/**'
-      - 'website/**'
-      - '.coderabbit.yaml'
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - '!project-docs/**'
+      - '!website/**'
+      - 'website/assets/favicon-32.png'
+      - 'website/assets/apple-touch-icon.png'
+      - 'website/assets/favicon.svg'
+      - '!.coderabbit.yaml'
   schedule:
     # Run daily at 2 AM UTC
     - cron: '0 2 * * *'

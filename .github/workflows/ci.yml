@@ -1,27 +1,38 @@
 name: CI
 
 # 文章だけの変更と、CodeRabbitの設定（.coderabbit.yaml）だけの変更では、
-# Rustのビルド・テストに影響しないため実行しない
-# （RustのコードがMarkdown等をinclude_str!で取り込んでいないことは確認済み。
-# 取り込む場合はここから外すこと）。コードと文章の両方を変更した場合は
-# 通常どおり実行される。
+# Rustのビルド・テストに影響しないため実行しない。コードと文章の両方を
+# 変更した場合は通常どおり実行される。
+# ただし、website/assetsのアイコン3つはsrc/mcp/version.rsがinclude_bytes!で
+# 埋め込むビルドの入力なので、website/**の除外から外して実行する。
+# RustのコードがほかにMarkdown・website等を取り込むようにした場合は、
+# そのファイルも同じように対象に戻すこと。
+# paths-ignoreは!で除外を打ち消せないため、pathsで書く（後のパターンが優先される）。
 on:
   push:
     branches: [ main, develop ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'project-docs/**'
-      - 'website/**'
-      - '.coderabbit.yaml'
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - '!project-docs/**'
+      - '!website/**'
+      - 'website/assets/favicon-32.png'
+      - 'website/assets/apple-touch-icon.png'
+      - 'website/assets/favicon.svg'
+      - '!.coderabbit.yaml'
   pull_request:
     branches: [ main, develop ]  # developブランチへのPRも含める
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'project-docs/**'
-      - 'website/**'
-      - '.coderabbit.yaml'
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - '!project-docs/**'
+      - '!website/**'
+      - 'website/assets/favicon-32.png'
+      - 'website/assets/apple-touch-icon.png'
+      - 'website/assets/favicon.svg'
+      - '!.coderabbit.yaml'
 
 # 同じコミットに対する重複実行を取り消し
 concurrency:
