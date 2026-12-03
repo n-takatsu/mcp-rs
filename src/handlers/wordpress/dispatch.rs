@@ -495,6 +495,8 @@ impl WordPressHandler {
             "upload_media" => {
                 let args = params.arguments.unwrap_or_default();
                 let arg_str = |key: &str| args.get(key).and_then(|v| v.as_str());
+                // 送る前の縮小・WebPへの変換（#834）。ファイルを読む前に確かめる
+                let image_options = ImageOptions::parse(&args)?;
 
                 let (file_data, filename, mime_type) = match (
                     arg_str("file_data"),
@@ -573,14 +575,38 @@ impl WordPressHandler {
                     }
                 };
 
+                let (file_data, filename, mime_type, note) = match image_options {
+                    None => (file_data, filename, mime_type, String::new()),
+                    Some(options) => {
+                        // 元の画像も、送る画像と同じく確かめてから読む
+                        let canonical = validate_upload(&file_data, &filename, &mime_type)?;
+                        // 縮小・変換は重いので、非同期の処理を止めないよう別のスレッドで
+                        let prepared = tokio::task::spawn_blocking(move || {
+                            prepare_image(&file_data, &filename, canonical, &options)
+                        })
+                        .await
+                        .map_err(|e| {
+                            McpError::Other(format!("Failed to prepare the image: {e}"))
+                        })??;
+                        let note = format!(". {}", prepared.summary());
+                        (
+                            prepared.data,
+                            prepared.filename,
+                            prepared.mime_type.to_string(),
+                            note,
+                        )
+                    }
+                };
+
                 let media = self.upload_media(&file_data, &filename, &mime_type).await?;
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
                         "text": format!(
-                            "Uploaded media ID {}: {}",
+                            "Uploaded media ID {}: {}{}",
                             display_opt_id(media.id),
-                            media.source_url.as_deref().unwrap_or("(no URL)")
+                            media.source_url.as_deref().unwrap_or("(no URL)"),
+                            note
                         )
                     }],
                     "isError": false
