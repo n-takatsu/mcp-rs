@@ -304,7 +304,7 @@ impl WordPressHandler {
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Post Details:\nID: {}\nFormat: {}\nTitle: {}\nExcerpt: {}\nStatus: {}\nDate: {}\nSlug: {}\nCategories: {}\nTags: {}\nFeatured Media: {}\n{}Content:\n{}",
+                        "text": format!("Post Details:\nID: {}\nFormat: {}\nTitle: {}\nExcerpt: {}\nStatus: {}\nDate: {}\nSlug: {}\n{}Categories: {}\nTags: {}\nFeatured Media: {}\n{}Content:\n{}",
                             post.id.map(|id| id.to_string()).unwrap_or_else(|| "N/A".to_string()),
                             post_format_label(&post, format),
                             title,
@@ -312,6 +312,8 @@ impl WordPressHandler {
                             post.status,
                             post_date_label(&post),
                             post_slug_label(&post),
+                            // 確かめるURL（#836）
+                            post_view_label(&post).map(|label| format!("{label}\n")).unwrap_or_default(),
                             categories_names.join(", "),
                             tags_names.join(", "),
                             featured_media,
@@ -319,6 +321,24 @@ impl WordPressHandler {
                             content_body
                         )
                     }],
+                    "isError": false
+                }))
+            }
+            "check_social_preview" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = args
+                    .get("post_id")
+                    .and_then(positive_integer_id)
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("post_id must be a positive integer".to_string())
+                    })?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+                let text = self.check_social_preview(post_id, post_type).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
                     "isError": false
                 }))
             }
@@ -455,14 +475,16 @@ impl WordPressHandler {
                     "content": [{
                         "type": "text",
                         "text": format!(
-                            "Created {} with ID: {} (Status: {}, Slug: {}){}{}{}",
+                            "Created {} with ID: {} (Status: {}, Slug: {}){}{}{}{}",
                             if post_type == "page" { "page" } else { "post" },
                             display_opt_id(post.id),
                             post.status,
                             post_slug_label(&post),
                             excerpt_note,
                             featured_note,
-                            skipped_note
+                            skipped_note,
+                            // 確かめるURL（#836）
+                            post_view_label(&post).map(|label| format!("\n{label}")).unwrap_or_default()
                         )
                     }],
                     "isError": false
@@ -972,8 +994,10 @@ impl WordPressHandler {
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Updated {} ID {} - Title: '{}', Status: {}, Date: {}, Slug: {}{}{}",
-                            post_type, post_id, post.title.rendered, post.status, post_date_label(&post), post_slug_label(&post), taxonomy_note, excerpt_note)
+                        "text": format!("Updated {} ID {} - Title: '{}', Status: {}, Date: {}, Slug: {}{}{}{}",
+                            post_type, post_id, post.title.rendered, post.status, post_date_label(&post), post_slug_label(&post), taxonomy_note, excerpt_note,
+                            // 確かめるURL（#836）
+                            post_view_label(&post).map(|label| format!("\n{label}")).unwrap_or_default())
                     }],
                     "isError": false
                 }))

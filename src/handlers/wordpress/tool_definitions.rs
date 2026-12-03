@@ -89,7 +89,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_post".to_string(),
             title: Some("Read a post or page".to_string()),
-            description: "Read one WordPress post, page, or custom post type item by ID, with its full content. Returns the ID, title, status, date, slug, categories, tags, featured image and content. By default the content is the editable source (with Gutenberg block markup), which can be passed back to update_post unchanged. If the credentials cannot edit the item, the content is rendered HTML instead and is labeled so; do not write that back with update_post, because it would replace the blocks. Use get_posts to find the ID (post_type 'page' for pages).".to_string(),
+            description: "Read one WordPress post, page, or custom post type item by ID, with its full content. Returns the ID, title, status, date, slug, link (for an item that is not published, a preview URL to open while signed in to WordPress), categories, tags, featured image and content. By default the content is the editable source (with Gutenberg block markup), which can be passed back to update_post unchanged. If the credentials cannot edit the item, the content is rendered HTML instead and is labeled so; do not write that back with update_post, because it would replace the blocks. Use get_posts to find the ID (post_type 'page' for pages).".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -115,9 +115,31 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "check_social_preview".to_string(),
+            title: Some("Check how a post looks when shared".to_string()),
+            description: "Check, before publishing, the title, description and image that social media (X, Facebook and others) will show when a post, page or custom post type item is shared. Changes nothing. The values come from Yoast SEO if it is installed, and otherwise from the post's title, excerpt and featured image, which themes and SEO plugins usually use (WordPress itself does not output these OGP tags). Warns when the title or description is empty, when there is no featured image, and when the image is smaller than 1200x630 or taller than it is wide. Also returns the post's link, or its preview URL if it is not published.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "number",
+                        "description": "Post or page ID to check"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "enum": ["post", "page"],
+                        "description": "Content type. Defaults to 'post'.",
+                        "default": "post"
+                    }
+                },
+                "required": ["post_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "create_post".to_string(),
             title: Some("Create a post or page".to_string()),
-            description: "Create a WordPress post, page or custom post type item. Only title and content are required. Optionally set categories, tags, terms of custom taxonomies, a featured image (a media ID from upload_media or get_media), SEO meta fields, slug, excerpt, a publish date for scheduling (status 'future'), and YouTube or social media URLs to embed after the content. It is a draft unless status says otherwise, so nothing is published by accident. Returns the new item's ID, status and slug, and lists any URL that was not embedded.".to_string(),
+            description: "Create a WordPress post, page or custom post type item. Only title and content are required. Optionally set categories, tags, terms of custom taxonomies, a featured image (a media ID from upload_media or get_media), SEO meta fields, slug, excerpt, a publish date for scheduling (status 'future'), and YouTube or social media URLs to embed after the content. It is a draft unless status says otherwise, so nothing is published by accident. Returns the new item's ID, status, slug and link (a preview URL for a draft), and lists any URL that was not embedded.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

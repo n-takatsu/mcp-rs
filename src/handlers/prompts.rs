@@ -109,6 +109,21 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
             )],
             &["get_comments"],
         ),
+        spec(
+            "announce_post",
+            "Draft social media posts for a post",
+            "Write posts announcing a blog post on social media, fitted to each platform's length limit and style. Nothing is posted",
+            vec![
+                argument("post_id", "ID of the post to announce", true),
+                argument(
+                    "platforms",
+                    "Platforms to write for, e.g. \"X, Bluesky\" (optional; X, Bluesky, Threads and Facebook by default)",
+                    false,
+                ),
+                argument("notes", "Points to stress, audience or tone (optional)", false),
+            ],
+            &["get_post", "check_social_preview"],
+        ),
     ]
 }
 
@@ -161,6 +176,24 @@ pub fn wordpress_prompt(
                  2. For each comment, suggest one of: approve, mark as spam, move to trash, or reply (with a draft reply), and say briefly why.\n\
                  3. Wait for my decision. Then change the comments with update_comment and write replies with create_comment (replies are held for moderation by default).\n\n\
                  Never approve, reply to or delete a comment without my confirmation.\n\n\
+                 {REPLY_IN_USER_LANGUAGE}"
+            )
+        }
+        // 告知文の下書き（#836）。投稿はしない（SNSへの投稿は#840）
+        "announce_post" => {
+            let post_id = id_arg(arguments, "post_id")?
+                .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+            let platforms =
+                text_arg(arguments, "platforms")?.unwrap_or("X, Bluesky, Threads and Facebook");
+            let notes = text_arg(arguments, "notes")?
+                .map(|notes| format!("Notes: {notes}\n"))
+                .unwrap_or_default();
+            format!(
+                "Write social media posts announcing post {post_id} on my WordPress site.\n\nPlatforms: {platforms}\n{notes}\n\
+                 1. Read the post with get_post (format \"text\"): its title, excerpt, content, status and link. If it is not published, its URL will change when it is published: write the posts with a placeholder such as [URL] and tell me.\n\
+                 2. Check how it will look when shared with check_social_preview, and tell me about any warnings.\n\
+                 3. For each platform, write one post in the language of the article that fits the platform's limit and style: X 280 (a URL counts as 23 and a CJK character as 2), Bluesky 300 characters including the URL, Threads 500 characters, Mastodon 500 (a URL counts as 23), Facebook and LinkedIn a few short paragraphs. Say what the reader gets from the article, include the URL once, and add a few hashtags only where the platform uses them. Show each post's length as the platform counts it.\n\n\
+                 Do not post anything and do not change the post.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
             )
         }
@@ -257,6 +290,35 @@ mod tests {
         let one = wordpress_prompt("moderate_comments", &args(&[("post_id", "7")])).unwrap();
         assert!(text(&one).contains("(status \"hold\" and post_id 7)"));
         assert!(text(&one).contains("Never approve"));
+    }
+
+    /// 告知文の下書き（#836）。投稿はせず、SNSを選べる
+    #[test]
+    fn test_announce_post_does_not_post() {
+        let result = wordpress_prompt("announce_post", &args(&[("post_id", "12")])).unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with("Write social media posts announcing post 12"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Platforms: X, Bluesky, Threads and Facebook"),
+            "{text}"
+        );
+        assert!(text.contains("check_social_preview"), "{text}");
+        assert!(text.contains("Do not post anything"), "{text}");
+        let result = wordpress_prompt(
+            "announce_post",
+            &args(&[
+                ("post_id", "12"),
+                ("platforms", "X"),
+                ("notes", "初心者向け"),
+            ]),
+        )
+        .unwrap();
+        let text = super::tests::text(&result);
+        assert!(text.contains("Platforms: X\nNotes: 初心者向け\n"), "{text}");
+        assert!(wordpress_prompt("announce_post", &args(&[])).is_err());
     }
 
     #[test]

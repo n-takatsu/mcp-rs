@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 公開の前に確かめる道具を足した（#836）。
+  - `get_post`・`create_post`・`update_post`の結果に、記事のURLを添える。
+    公開していない記事（下書き・予約・レビュー待ち・非公開）には、
+    WordPressのプレビューのURL（`preview=true`）を、ログインしたブラウザで
+    開くよう添える
+  - ツール`check_social_preview`で、SNSで共有されたときに出るタイトル・
+    説明・画像を、公開の前に確かめる。Yoast SEOの値（`yoast_head_json`）が
+    あればそれを、無ければ記事のタイトル・抜粋・アイキャッチを組み立てる。
+    説明が空、アイキャッチが無い、画像が1200×630より小さい・縦長、等を警告する
+  - プロンプト`announce_post`で、記事の告知文を、SNSごとの文字数と作法に
+    合わせて書かせる。投稿はしない
 - `upload_media`で、送る前に画像を縮小し、WebPに変換できるようにした（#834）。
   `max_width`・`max_height`で、縦横の比を保って縮める（小さい画像は大きく
   しない）。`convert_to: "webp"`で、非可逆のWebP（libwebp）に変え、ファイル名の

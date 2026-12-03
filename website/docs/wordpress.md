@@ -40,6 +40,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Blocks and Markdown**: Read a post as editor blocks and change one block (`get_post_blocks`, `update_post_block`); write the body in Markdown (`content_format`) (v0.33.0 and later)
 - **Bulk Replace**: Replace a text in the content of many posts at once, after a dry run (`replace_in_posts`; v0.33.0 and later)
 - **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
+- **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
 
 ## 🖼️ Media Management
 
@@ -162,6 +163,7 @@ From v0.30.0, mcp-rs offers prompts: ready-made requests that you pick in the cl
 - **Draft a blog post** (`draft_post`): give a topic and optional notes. The AI picks categories and tags from the site and creates a draft, without publishing it
 - **Review a post's SEO** (`review_post_seo`): give a post ID. The AI checks the title, slug, excerpt, headings and links and suggests changes, and changes the post only after you approve
 - **Moderate comments** (`moderate_comments`): optionally a post ID. The AI goes through the comments awaiting moderation and suggests what to do with each
+- **Draft social media posts for a post** (`announce_post`): give a post ID, and optionally the platforms (X, Bluesky, Threads and Facebook by default) and notes. The AI reads the post, checks it with `check_social_preview`, and writes one post for each platform within its length limit. It does not post anything (v0.33.0 and later)
 
 With more than one site, each prompt also takes `site`. The prompts are in English; the AI answers in the language you use.
 
@@ -514,6 +516,38 @@ The output has a `Slug:` line with the post's URL slug (a Japanese slug is shown
 The output has an `Excerpt:` line with the post's excerpt, in the same format as the content, or `(none)` for a post type without excerpts (v0.30.0 and later).
 
 The output also has a `Featured Media:` line with the featured image's media ID and URL, for example `Featured Media: 123 (https://example.com/wp-content/uploads/photo.png)`. It shows `none` when no featured image is set. If the media item cannot be fetched, only the ID is shown.
+
+The output has a `Link:` line with the post's URL, or, for a post that is not published, a `Preview:` line (v0.33.0 and later; see [Checking a post before publishing](#before-publishing)).
+
+### Checking a post before publishing {#before-publishing}
+
+From v0.33.0, mcp-rs helps you check a post that the AI wrote, for example on your phone, before you tell it to publish the post.
+
+**Preview URL.** `get_post`, `create_post` and `update_post` return the post's URL. For a post that is not published (a draft, a scheduled or pending post, or a private one), they return WordPress's preview URL instead, for example `Preview: https://example.com/?p=123&preview=true`. Open it in a browser that is signed in to WordPress: a draft cannot be seen without signing in. Its URL changes when it is published. To share a draft with someone who cannot sign in, use a plugin such as Public Post Preview, which makes a link in the editor; mcp-rs cannot make that link, because the plugin makes its key on the server.
+
+**`check_social_preview`.** Checks the title, description and image that social media (X, Facebook and others) will show when the post is shared, before it is published. It changes nothing.
+
+- `post_id` (number): ID of the post or page
+- `post_type` (string, optional): `post` (default), `page`, or an allowed custom post type
+
+The values come from Yoast SEO (`yoast_head_json`) if it is installed. Otherwise they come from the post's title, excerpt and featured image, which themes and SEO plugins usually use. WordPress itself does not output these tags (OGP), so the theme or plugin may use other values; after publishing, check the page with each service's own preview tool. The result warns when:
+
+- the title or the description (excerpt) is empty
+- there is no featured image, even when an SEO plugin shows a default image instead
+- the image is smaller than 1200x630 pixels, or taller than it is wide (social media crop it to about 1.91:1)
+
+```
+Social preview of post 123 (Status: draft), from the post's title, excerpt and featured image:
+Title: Building an MCP server in Rust (30 characters)
+Description: (empty)
+Image: https://example.com/wp-content/uploads/cover.jpg (800x600)
+Preview: https://example.com/?p=123&preview=true (open it in a browser signed in to WordPress; ...)
+Warnings:
+- The description is empty: write an excerpt (excerpt in update_post). ...
+- The image is 800x600, smaller than 1200x630: social media may show it small or blurred.
+```
+
+**Announcements.** The prompt `announce_post` asks the AI to write posts announcing the post on social media, fitted to each platform's length limit (see [Prompts](#prompts)). It does not post them.
 
 ## Media Management
 
