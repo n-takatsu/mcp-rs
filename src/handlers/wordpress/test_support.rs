@@ -186,7 +186,8 @@ pub(super) async fn spawn_cut_off_body_server(
 }
 
 /// パスごとに決まった応答を返すHTTPサーバー。`routes`は（パスの先頭、
-/// 状態行、本文）で、どれにも合わなければ404
+/// 状態行、本文）で、どれにも合わなければ404。本文の`{base_url}`は、
+/// このサーバーのURLに置き換える（応答にサイトのURLを含めるテスト用）
 pub(super) async fn spawn_routing_server(
     routes: Vec<(&'static str, &'static str, String)>,
 ) -> String {
@@ -194,6 +195,11 @@ pub(super) async fn spawn_routing_server(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{}", addr);
+    let routes: Vec<_> = routes
+        .into_iter()
+        .map(|(prefix, status, body)| (prefix, status, body.replace("{base_url}", &base_url)))
+        .collect();
     let routes = Arc::new(routes);
     tokio::spawn(async move {
         loop {
