@@ -378,6 +378,12 @@ impl WordPressHandler {
                 };
                 let excerpt_given = excerpt.is_some();
                 let terms = terms_arg(&args)?;
+                // 状態（日付の無い`future`）と投稿タイプは、`create_advanced_post`
+                // でも確かめるが、メディアを探す前に断るため、先に確かめる
+                // （PR #880のレビュー。投稿タイプの場所は覚えておくので、
+                // 2回目は問い合わせない）
+                validate_post_status(&status, date.as_deref())?;
+                self.post_type_endpoint(&post_type).await?;
 
                 // Markdownで書いた本文は、ブロックに変換して送る（#835）。
                 // 画像のメディアを探す問い合わせを送るので、ほかの引数を
@@ -825,6 +831,10 @@ impl WordPressHandler {
                 };
                 let excerpt_given = excerpt.is_some();
                 let terms = terms_arg(&args)?;
+                // 投稿タイプは、メディアを探す前に確かめる（PR #880のレビュー）。
+                // 日付の無い`future`は、投稿が予約済みかを読まないと決められない
+                // ので、`update_post`で確かめる
+                self.post_type_endpoint(post_type).await?;
                 // Markdownで書いた本文は、ブロックに変換して送る（#835）。
                 // 画像のメディアを探す問い合わせを送るので、ほかの引数を
                 // 確かめた後に行う（PR #880のレビュー）

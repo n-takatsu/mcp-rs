@@ -756,10 +756,24 @@ mod tests {
                 "update_post",
                 serde_json::json!({"post_id": 7, "content": content, "content_format": "markdown", "excerpt": 1}),
             ),
+            // 日付の無い`future`と、投稿タイプの名前でないもの（PR #880の
+            // 2回目のレビュー）
+            (
+                "create_post",
+                serde_json::json!({"title": "t", "content": content, "content_format": "markdown", "status": "future"}),
+            ),
+            (
+                "create_post",
+                serde_json::json!({"title": "t", "content": content, "content_format": "markdown", "post_type": "../users"}),
+            ),
+            (
+                "update_post",
+                serde_json::json!({"post_id": 7, "content": content, "content_format": "markdown", "post_type": "../users"}),
+            ),
         ] {
             let result = call_tool_with(&handler, tool, args).await;
             assert!(
-                matches!(result, Err(McpError::InvalidParams(ref m)) if m.contains("excerpt")),
+                matches!(result, Err(McpError::InvalidParams(_))),
                 "{tool}: {result:?}"
             );
         }
