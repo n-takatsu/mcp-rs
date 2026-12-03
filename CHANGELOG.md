@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `upload_media`で、送る前に画像を縮小し、WebPに変換できるようにした（#834）。
+  `max_width`・`max_height`で、縦横の比を保って縮める（小さい画像は大きく
+  しない）。`convert_to: "webp"`で、非可逆のWebP（libwebp）に変え、ファイル名の
+  拡張子とMIMEタイプを合わせる。`quality`（1〜100、既定は80）で、JPEG・WebPの
+  画質を選ぶ。JPEG・PNG・WebPの画像だけが対象で、アニメーションのWebP・PNG
+  （APNG）は断る。書き直した画像は、EXIFの向きを画素に反映し、色のプロファイル
+  （ICC）は画素の色空間と合うときに残し、ほかのEXIF（撮影日時・位置情報等）は
+  除く。PNGはビット深度（16bit）とグレーを保ち、グレーのJPEGはグレーのまま書く。引数を渡さないときと、縮める必要が
+  無く`convert_to`・`quality`も無いときは、今までどおりそのまま送る。結果に、
+  元と送った画像の大きさ（px・バイト）を添える。画像を読み書きするため、
+  `image`と`webp`（libwebp、BSD-3）のクレートを足した
 - WordPressの複数の記事の本文の文字列を、一括で置き換えるツール`replace_in_posts`を
   足した（#837）。古いURL・商品名・アフィリエイトのリンク等を置き換える。
   既定は確かめるだけ（dry-run）で、書き込まず、置き換える記事と、記事ごとに

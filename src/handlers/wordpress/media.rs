@@ -779,4 +779,81 @@ mod tests {
         }
         assert_eq!(request_count(&count), 0);
     }
+
+    /// `upload_media`で縮小・WebPへの変換をすると、変えた画像を、拡張子と
+    /// MIMEタイプを合わせて送り、結果に大きさを添える（#834）
+    #[tokio::test]
+    async fn test_upload_media_resizes_and_converts_to_webp() {
+        use base64::{engine::general_purpose, Engine as _};
+        use image::ImageEncoder;
+
+        let image = image::RgbImage::from_pixel(400, 300, image::Rgb([200, 100, 50]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+            .write_image(&image, 400, 300, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (base_url, captured) =
+            spawn_body_capturing_server(sample_media_json(9).to_string()).await;
+        let handler = handler_for_local_server(base_url);
+        let result = call_upload(
+            &handler,
+            &[
+                (
+                    "file_data",
+                    serde_json::json!(general_purpose::STANDARD.encode(&jpeg)),
+                ),
+                ("filename", serde_json::json!("photo.jpg")),
+                ("mime_type", serde_json::json!("image/jpeg")),
+                ("max_width", serde_json::json!(200)),
+                ("convert_to", serde_json::json!("webp")),
+            ],
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(
+            text.contains("resized from 400x300") && text.contains("to 200x150"),
+            "{text}"
+        );
+        let bodies = captured.lock().await;
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("filename=\"photo.webp\""),
+            "{}",
+            &bodies[0][..200.min(bodies[0].len())]
+        );
+        assert!(bodies[0].contains("Content-Type: image/webp"));
+        assert!(bodies[0].contains("WEBPVP8"));
+    }
+
+    /// 縮小・変換の引数が誤っていれば、ファイルを読む前に断る（#834）
+    #[tokio::test]
+    async fn test_upload_media_rejects_bad_image_options() {
+        let handler = rate_limited_handler(RateLimitConfig::default());
+        let msg = invalid_params_message(
+            call_upload(
+                &handler,
+                &[
+                    ("file_path", serde_json::json!("/nonexistent/photo.jpg")),
+                    ("quality", serde_json::json!(150)),
+                ],
+            )
+            .await,
+        );
+        assert!(msg.contains("quality"), "{msg}");
+        // 画像でないファイルは、縮小・変換しない
+        let msg = invalid_params_message(
+            call_upload(
+                &handler,
+                &[
+                    ("file_data", serde_json::json!("JVBERi0xLjQK")),
+                    ("filename", serde_json::json!("a.pdf")),
+                    ("mime_type", serde_json::json!("application/pdf")),
+                    ("max_width", serde_json::json!(100)),
+                ],
+            )
+            .await,
+        );
+        assert!(msg.contains("only with JPEG, PNG and WebP"), "{msg}");
+    }
 }

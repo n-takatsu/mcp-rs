@@ -47,6 +47,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Featured Images**: Set and manage post featured images
 - **Multiple Formats**: Support for JPEG, PNG, GIF, PDF, and more
 - **Base64 or Local Files**: Upload base64-encoded data, or a local file from an allowed folder (`upload_allowed_dirs`)
+- **Shrinking and WebP**: Shrink a JPEG, PNG or WebP image and convert it to WebP before it is sent (`max_width`, `max_height`, `convert_to`, `quality`; v0.33.0 and later)
 
 ## 🔐 Security
 
@@ -525,6 +526,9 @@ Upload a media file to WordPress media library.
 - `file_path` (string): Absolute path of a file on the machine running mcp-rs. Disabled unless [`upload_allowed_dirs`](#configuration) is set
 - `filename` (string): Original filename. Its extension must match `mime_type` (e.g., `photo.jpg` for `image/jpeg`). Required with `file_data`. With `file_path`, defaults to the file's name
 - `mime_type` (string): MIME type. Must be one of the [supported file types](#supported-file-types). Required with `file_data`. With `file_path`, defaults to the type for the file's extension
+- `max_width`, `max_height` (integer, optional): Shrink a JPEG, PNG or WebP image to fit within this width and height, keeping its proportions. See [Shrinking and converting images](#image-resize) (v0.33.0 and later)
+- `convert_to` (string, optional): `webp` converts a JPEG, PNG or WebP image to lossy WebP (v0.33.0 and later)
+- `quality` (integer, optional): Quality of a rewritten JPEG or WebP image, 1 to 100 (default 80) (v0.33.0 and later)
 
 The upload is rejected before anything is sent to WordPress if the MIME type is not supported, the extension does not match the MIME type, the file content does not match the MIME type, the filename contains path separators or control characters, or the file is too large. These checks apply to `file_path` too, so files other than the supported types (such as `.env`) cannot be sent even from an allowed folder.
 
@@ -562,6 +566,30 @@ With `file_path` (`filename` and `mime_type` are taken from the file):
   }
 }
 ```
+
+#### Shrinking and converting images {#image-resize}
+
+A photo from a phone or camera is often several MB and over 4000 pixels on a side. Sent as it is, it makes the site slower and uses the server's storage. Resizing it on the server (with a WordPress plugin) adds to the server's load and keeps the large original. With `max_width`, `max_height`, `convert_to` and `quality`, mcp-rs makes the image smaller before sending it (v0.33.0 and later):
+
+```json
+{
+  "tool": "upload_media",
+  "arguments": {
+    "file_path": "C:/Users/me/Pictures/blog/photo.jpg",
+    "max_width": 1600,
+    "max_height": 1600,
+    "convert_to": "webp"
+  }
+}
+```
+
+- They work with JPEG, PNG and WebP images, from `file_path` or `file_data`. Other files (and an animated WebP or PNG, which would lose its animation) are refused when one of them is passed
+- `max_width` and `max_height` shrink the image to fit within them, keeping its proportions. A smaller image is not enlarged: if it already fits and neither `convert_to` nor `quality` is passed, it is sent as it is
+- `convert_to: "webp"` converts the image to lossy WebP with libwebp. The filename extension changes to `.webp` and the MIME type to `image/webp`. Transparency is kept
+- `quality` (1 to 100, default 80) is the quality of a JPEG or WebP image. Passing it rewrites a JPEG or WebP image even when it is not shrunk. PNG is lossless, so `quality` does not apply to it, and passing it alone sends a PNG as it is
+- A rewritten image is turned upright according to its EXIF orientation (a portrait photo stays portrait). Its color profile (ICC) is kept, so the colors of a photo in Display P3 (such as from an iPhone) do not change (a profile that does not match the written pixels, such as a gray profile in a WebP, which is always RGB, is dropped). A PNG keeps its bit depth (16-bit) and a gray image stays gray. Its other EXIF data, such as the date taken and the location (GPS), is not kept. An image that is sent as it is keeps all of its data
+- The size limit (10 MiB) applies to the file before and after the change. The image may be at most 20,000 pixels on a side, and a WebP at most 16,383. Up to two images are shrunk or converted at a time. An image whose pixels would take more than 512 MiB of memory is refused before they are read, and an image that is sent as it is is not decoded
+- The result gives the size before and after, in pixels and bytes
 
 ### `get_media`
 

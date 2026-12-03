@@ -69,6 +69,12 @@ uuid = { version = "1.18", features = ["v4", "serde"] }
 # Random number generation (for benchmarks and testing)
 rand = "0.8"
 
+# Resizing images and converting them to WebP before upload_media sends them
+# (#834). image reads JPEG, PNG and WebP and resizes; webp (libwebp, BSD-3)
+# writes lossy WebP, which image cannot (it writes lossless WebP only)
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+webp = { version = "0.3.1", default-features = false }
+
 # Cryptography and security
 ring = "0.17.14"
 argon2 = { version = "0.5", features = ["std"] }

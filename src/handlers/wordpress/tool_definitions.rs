@@ -687,7 +687,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             name: "upload_media".to_string(),
             title: Some("Upload a media file".to_string()),
             description: format!(
-                "Upload an image, PDF, video or audio file to the WordPress media library. Pass either file_path (a file on the machine where mcp-rs runs, when allowed by upload_allowed_dirs; preferred) or file_data (base64, with filename and mime_type; only for small files, as it is slow). The filename extension and the file's content must match mime_type. Size is capped at {} MiB; with file_data, the transport's message size limit (including base64 overhead) usually applies first. Returns the new media ID and URL; use the ID with set_featured_image or featured_media_id.",
+                "Upload an image, PDF, video or audio file to the WordPress media library. Pass either file_path (a file on the machine where mcp-rs runs, when allowed by upload_allowed_dirs; preferred) or file_data (base64, with filename and mime_type; only for small files, as it is slow). The filename extension and the file's content must match mime_type. Size is capped at {} MiB; with file_data, the transport's message size limit (including base64 overhead) usually applies first. A JPEG, PNG or WebP image can be made smaller before it is sent: max_width and max_height shrink it (never enlarge), convert_to 'webp' converts it to WebP, and quality sets the quality (default 80). A photo from a phone or camera is often several MB and over 4000px: shrinking it to about 1200-2000px makes the site faster. A rewritten image keeps its colors and is turned upright, but its EXIF data (such as the location) is removed. Returns the new media ID and URL, and the size before and after when the image was rewritten; use the ID with set_featured_image or featured_media_id.",
                 MAX_UPLOAD_SIZE_BYTES / (1024 * 1024)
             ),
             input_schema: serde_json::json!({
@@ -711,6 +711,27 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                             "MIME type of the file. Required with file_data. Allowed: {}",
                             allowed_upload_mime_list()
                         )
+                    },
+                    "max_width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Shrink a JPEG, PNG or WebP image so that it is at most this many pixels wide, keeping its proportions (optional). A smaller image is not enlarged"
+                    },
+                    "max_height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Shrink a JPEG, PNG or WebP image so that it is at most this many pixels high, keeping its proportions (optional)"
+                    },
+                    "convert_to": {
+                        "type": "string",
+                        "enum": ["webp"],
+                        "description": "Convert a JPEG, PNG or WebP image to lossy WebP before sending it (optional). The filename extension and mime_type change to match"
+                    },
+                    "quality": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Quality of a rewritten JPEG or WebP image, 1-100 (optional, default 80). Passing it rewrites a JPEG or WebP image even when it is not shrunk. PNG is lossless, so quality does not apply to it and does not by itself rewrite a PNG"
                     }
                 },
                 "required": []

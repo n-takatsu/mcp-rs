@@ -35,7 +35,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **Posts & Pages Management**: Create, read (full editable source), update, and delete posts and pages, with SEO metadata and scheduling; list revisions and restore one
 - **Blocks and Markdown**: Read a post as editor blocks and change one block without sending the whole body; write posts in Markdown, converted to editor blocks
 - **Bulk Replace**: Replace a text (an old URL, a product name) in many posts at once, after a dry run that shows each place
-- **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images
+- **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images. Shrink images and convert them to WebP before upload (`max_width`, `convert_to`)
 - **Categories & Tags Management**: Create, update, and delete, with hierarchical categories
 - **Comments**: List by status (awaiting moderation, spam and others), approve, mark as spam, reply, and delete
 - **YouTube & Social Embeds**: Rich media integration with security validation
