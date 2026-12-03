@@ -713,17 +713,19 @@ async fn check_plugins(
             report.push(Status::Skip, &item, "enabled = false");
             continue;
         }
-        // `env`の`${...}`は、v0.33.0で使えなくした。起動しない（#866）
-        if let Err(e) = crate::plugin_proxy::check_env_references(plugin) {
-            report.push(Status::Error, &item, e);
-            continue;
-        }
         if !seen.insert(plugin.name.as_str()) {
             report.push(
                 Status::Error,
                 &item,
                 "another plugin has the same name; only the first one is started",
             );
+            continue;
+        }
+        // `env`の`${...}`は、v0.33.0で使えなくした。起動しない（#866）。
+        // 起動と同じく、名前を取った後に確かめる（断った名前の、後ろの同じ
+        // 名前のプラグインは起動しない。PR #883のレビュー）
+        if let Err(e) = crate::plugin_proxy::check_env_references(plugin) {
+            report.push(Status::Error, &item, e);
             continue;
         }
         let program = match crate::plugin_proxy::launcher_program(plugin) {
@@ -1328,6 +1330,36 @@ mod tests {
         );
         assert!(!rendered.contains("ghp_0123456789"), "{rendered}");
         assert!(!rendered.contains("REGION"), "{rendered}");
+    }
+
+    /// `${...}`で断ったプラグインの名前は、起動と同じく取ったままにし、後ろの
+    /// 同じ名前のプラグインを確かめない（PR #883のレビュー）
+    #[tokio::test]
+    async fn test_refused_plugin_keeps_its_name() {
+        let config = config_with(
+            "[[plugins]]\nname = \"dup\"\ncommand = \"mcp-rs-surely-missing-command\"\n\
+             env = { API_KEY = \"${MCP_RS_TEST_PLUGIN_API_KEY}\" }\n\
+             [[plugins]]\nname = \"dup\"\ncommand = \"mcp-rs-surely-missing-command\"\n",
+        );
+        let mut report = Report::default();
+        check_plugins(
+            &config.plugins,
+            &crate::plugin_proxy::PluginWordPressSites::default(),
+            true,
+            &mut report,
+        )
+        .await;
+        let details: Vec<&str> = report
+            .items
+            .iter()
+            .map(|(_, _, detail)| detail.as_str())
+            .collect();
+        assert_eq!(details.len(), 2, "{details:?}");
+        assert!(details[0].contains("contains ${...}"), "{details:?}");
+        assert!(
+            details[1].starts_with("another plugin has the same name"),
+            "{details:?}"
+        );
     }
 
     /// 起動して、ツールの一覧を受け取り、止める
