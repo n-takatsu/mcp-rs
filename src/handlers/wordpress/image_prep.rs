@@ -185,7 +185,9 @@ pub(super) fn prepare_image(
     };
     // PNGは可逆なので、`quality`だけでは書き直さない（PR #881のレビュー）
     let reencode = options.quality.is_some() && output_format != ImageFormat::Png;
-    if target == (width, height) && output_format == format && !reencode {
+    // `convert_to`を渡したら、元がWebPでも書き直す（非可逆にし、EXIFを除く。
+    // PR #881のレビュー）
+    if target == (width, height) && !options.convert_to_webp && !reencode {
         return Ok(PreparedImage {
             data: data.to_vec(),
             filename: filename.to_string(),
@@ -817,6 +819,24 @@ mod tests {
         // WebPに変えるなら、書き直す
         let prepared = prepare_image(&data, "a.png", "image/png", &quality(true)).unwrap();
         assert!(prepared.rewritten);
+        assert_eq!(prepared.mime_type, "image/webp");
+    }
+
+    /// 元がWebPでも、`convert_to: "webp"`を渡せば書き直す（縮めなくても、
+    /// `quality`が無くても）。PR #881のレビュー
+    #[test]
+    fn test_convert_to_webp_rewrites_webp_input() {
+        let data = encode(
+            &DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([1, 2, 3]))),
+            ImageFormat::WebP,
+            80,
+            None,
+        )
+        .unwrap();
+        let prepared =
+            prepare_image(&data, "a.webp", "image/webp", &options(None, None, true)).unwrap();
+        assert!(prepared.rewritten);
+        assert_eq!(prepared.filename, "a.webp");
         assert_eq!(prepared.mime_type, "image/webp");
     }
 
