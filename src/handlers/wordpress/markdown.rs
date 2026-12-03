@@ -6,7 +6,8 @@
 //! エディターが保存するのと同じ形のHTMLにする。
 //!
 //! 対応表（Markdown → ブロック）:
-//! - 段落 → `core/paragraph`。画像1つだけの段落 → `core/image`
+//! - 段落 → `core/paragraph`。画像1つだけの段落 → `core/image`（このサイトの
+//!   メディアライブラリのファイルなら、メディアのIDと大きさを付ける、#875）
 //! - 見出し → `core/heading`（`##`は既定の2なので`level`を付けない）
 //! - リスト → `core/list`と`core/list-item`（番号付きは`ordered`、2から
 //!   始まる等は`start`）
@@ -14,9 +15,24 @@
 //! - コード → `core/code`。区切り線 → `core/separator`。表 → `core/table`
 //! - HTMLの塊 → `core/html`（そのまま）。文中のHTMLは、そのまま残す
 
+use std::collections::HashMap;
+
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use super::WordPressHandler;
 use crate::mcp::McpError;
+
+/// メディアライブラリの画像（#875）。画像のブロックに、エディターで
+/// ライブラリから選んだときと同じく、IDと大きさを付ける
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MediaImage {
+    pub(super) id: u64,
+    /// 大きさの名前（`full`・`large`・`medium`等）
+    pub(super) size_slug: String,
+}
+
+/// 画像のURLから、メディアライブラリの画像へ
+pub(super) type MediaImages = HashMap<String, MediaImage>;
 
 /// 本文の形式（`content_format`、#835）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +63,17 @@ impl ContentFormat {
     }
 
     /// 本文を、WordPressに送る形にする。Markdownを変換できなければ
-    /// （ブロックにできない書き方）、そのわけを返す
+    /// （ブロックにできない書き方）、そのわけを返す。画像はURLのまま入れる
+    #[cfg(test)]
     pub(super) fn convert(self, content: &str) -> Result<String, McpError> {
+        self.convert_with_media(content, &MediaImages::new())
+    }
+
+    /// `convert`と同じ。`media`にあるURLの画像には、メディアのIDを付ける
+    fn convert_with_media(self, content: &str, media: &MediaImages) -> Result<String, McpError> {
         match self {
             Self::Html => Ok(content.to_string()),
-            Self::Markdown => markdown_to_blocks(content).map_err(|e| {
+            Self::Markdown => markdown_to_blocks_with_media(content, media).map_err(|e| {
                 McpError::InvalidParams(format!(
                     "the Markdown content cannot be converted to blocks: {e}"
                 ))
@@ -60,8 +82,40 @@ impl ContentFormat {
     }
 }
 
+impl WordPressHandler {
+    /// 本文を、WordPressに送る形にする。Markdownの画像のうち、このサイトの
+    /// メディアライブラリのファイルは、メディアのIDを探して結び付ける
+    /// （#875）。探せなかった画像は、URLのまま入れる
+    pub(super) async fn convert_content(
+        &self,
+        format: ContentFormat,
+        content: &str,
+    ) -> Result<String, McpError> {
+        // 変換できない本文は、メディアを探す前に断る（問い合わせを送らない）
+        let plain = format.convert_with_media(content, &MediaImages::new())?;
+        if format == ContentFormat::Html {
+            return Ok(plain);
+        }
+        let media = self.find_media_images(&markdown_image_urls(content)).await;
+        if media.is_empty() {
+            return Ok(plain);
+        }
+        format.convert_with_media(content, &media)
+    }
+}
+
 /// MarkdownをブロックのHTMLにする。ブロックの間は空行で区切る
+#[cfg(test)]
 pub(super) fn markdown_to_blocks(markdown: &str) -> Result<String, String> {
+    markdown_to_blocks_with_media(markdown, &MediaImages::new())
+}
+
+/// Markdownを変換し、（ブロック、ブロックにできない書き方、画像のブロックに
+/// したURL）を返す
+fn run_converter(
+    markdown: &str,
+    media: &MediaImages,
+) -> (Vec<String>, Option<String>, Vec<String>) {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     let events: Vec<Event> = Parser::new_ext(markdown, options).collect();
     let mut converter = Converter {
@@ -69,9 +123,33 @@ pub(super) fn markdown_to_blocks(markdown: &str) -> Result<String, String> {
         pos: 0,
         error: None,
         depth: 0,
+        media,
+        image_urls: Vec::new(),
     };
     let blocks = converter.blocks(None);
-    if let Some(error) = converter.error {
+    (blocks, converter.error, converter.image_urls)
+}
+
+/// 画像のブロックにする画像（画像1つだけの段落）のURL。同じURLは1つにまとめる
+pub(super) fn markdown_image_urls(markdown: &str) -> Vec<String> {
+    let (_, _, urls) = run_converter(markdown, &MediaImages::new());
+    let mut unique = Vec::new();
+    for url in urls {
+        if !unique.contains(&url) {
+            unique.push(url);
+        }
+    }
+    unique
+}
+
+/// `markdown_to_blocks`と同じ。`media`にあるURLの画像には、メディアのIDと
+/// 大きさを付ける
+pub(super) fn markdown_to_blocks_with_media(
+    markdown: &str,
+    media: &MediaImages,
+) -> Result<String, String> {
+    let (blocks, error, _) = run_converter(markdown, media);
+    if let Some(error) = error {
         return Err(error);
     }
     let content = blocks.join("\n\n");
@@ -135,6 +213,10 @@ struct Converter<'a> {
     error: Option<String>,
     /// いま変換しているブロックの入れ子の深さ（引用・リスト・項目）
     depth: usize,
+    /// メディアライブラリの画像（#875）
+    media: &'a MediaImages,
+    /// 画像のブロックにした画像のURL（出てきた順）
+    image_urls: Vec<String>,
 }
 
 impl<'a> Converter<'a> {
@@ -182,7 +264,11 @@ impl<'a> Converter<'a> {
                 Event::Start(Tag::Paragraph) => {
                     let inline = self.inline(TagEnd::Paragraph);
                     blocks.push(match inline.sole_image {
-                        Some((src, alt, title)) => image_block(&src, &alt, &title),
+                        Some((src, alt, title)) => {
+                            let block = image_block(&src, &alt, &title, self.media.get(&src));
+                            self.image_urls.push(src);
+                            block
+                        }
                         None => wrap_block("paragraph", None, &format!("<p>{}</p>", inline.html)),
                     });
                 }
@@ -319,7 +405,7 @@ impl<'a> Converter<'a> {
                     dest_url, title, ..
                 }) => {
                     let alt = self.plain_until(TagEnd::Image);
-                    html.push_str(&image_tag(&dest_url, &alt, &title));
+                    html.push_str(&image_tag(&dest_url, &alt, &title, None));
                     images.push((dest_url.to_string(), alt, title.to_string()));
                 }
                 // 文中で対応していない要素（ふつうは無い）は、中身の文字だけ残す
@@ -516,6 +602,8 @@ impl<'a> Converter<'a> {
                         pos: 0,
                         error: None,
                         depth: self.depth,
+                        media: self.media,
+                        image_urls: Vec::new(),
                     };
                     // 範囲の終わりを示す印として、段落の終わりを足す
                     sub.events.push(Event::End(TagEnd::Paragraph));
@@ -610,12 +698,17 @@ fn heading_number(level: HeadingLevel) -> u8 {
     }
 }
 
-fn image_tag(src: &str, alt: &str, title: &str) -> String {
+/// 画像の`img`。属性は、エディターが保存するのと同じ順（`src`・`alt`・
+/// `class`・`title`）にする
+fn image_tag(src: &str, alt: &str, title: &str, class: Option<&str>) -> String {
     let mut tag = format!(
         "<img src=\"{}\" alt=\"{}\"",
         escape_html(src),
         escape_html(alt)
     );
+    if let Some(class) = class {
+        tag.push_str(&format!(" class=\"{}\"", escape_html(class)));
+    }
     if !title.is_empty() {
         tag.push_str(&format!(" title=\"{}\"", escape_html(title)));
     }
@@ -623,16 +716,29 @@ fn image_tag(src: &str, alt: &str, title: &str) -> String {
     tag
 }
 
-/// 画像1つだけの段落は、画像のブロックにする
-fn image_block(src: &str, alt: &str, title: &str) -> String {
-    wrap_block(
-        "image",
-        None,
-        &format!(
-            "<figure class=\"wp-block-image\">{}</figure>",
-            image_tag(src, alt, title)
+/// 画像1つだけの段落は、画像のブロックにする。メディアライブラリの画像なら、
+/// エディターでライブラリから選んだときと同じく、IDと大きさを付ける
+/// （`{"id":N,"sizeSlug":"..."}`・`size-...`・`wp-image-N`、#875）
+fn image_block(src: &str, alt: &str, title: &str, media: Option<&MediaImage>) -> String {
+    match media {
+        Some(media) => wrap_block(
+            "image",
+            Some(serde_json::json!({"id": media.id, "sizeSlug": media.size_slug})),
+            &format!(
+                "<figure class=\"wp-block-image size-{}\">{}</figure>",
+                escape_html(&media.size_slug),
+                image_tag(src, alt, title, Some(&format!("wp-image-{}", media.id)))
+            ),
         ),
-    )
+        None => wrap_block(
+            "image",
+            None,
+            &format!(
+                "<figure class=\"wp-block-image\">{}</figure>",
+                image_tag(src, alt, title, None)
+            ),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -710,6 +816,42 @@ mod tests {
         assert_eq!(
             md("| A | B |\n|---|---|\n| 1 | **2** |"),
             "<!-- wp:table -->\n<figure class=\"wp-block-table\"><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td><strong>2</strong></td></tr></tbody></table></figure>\n<!-- /wp:table -->"
+        );
+    }
+
+    /// メディアライブラリの画像には、IDと大きさを付ける。ほかの画像・文の中の
+    /// 画像は、今までと同じ（#875）
+    #[test]
+    fn test_images_with_media_ids() {
+        let site = "https://example.com/wp-content/uploads/2026/12/cat-300x200.jpg";
+        let media = MediaImages::from([(
+            site.to_string(),
+            MediaImage {
+                id: 42,
+                size_slug: "medium".to_string(),
+            },
+        )]);
+        let markdown = format!(
+            "![猫](https://example.com/wp-content/uploads/2026/12/cat-300x200.jpg \"題\")\n\n![外](https://other.example/a.png)\n\nicon ![i]({site}) here"
+        );
+        assert_eq!(
+            markdown_to_blocks_with_media(&markdown, &media).unwrap(),
+            format!(
+                "<!-- wp:image {{\"id\":42,\"sizeSlug\":\"medium\"}} -->\n<figure class=\"wp-block-image size-medium\"><img src=\"{site}\" alt=\"猫\" class=\"wp-image-42\" title=\"題\"/></figure>\n<!-- /wp:image -->\n\n\
+                 <!-- wp:image -->\n<figure class=\"wp-block-image\"><img src=\"https://other.example/a.png\" alt=\"外\"/></figure>\n<!-- /wp:image -->\n\n\
+                 <!-- wp:paragraph -->\n<p>icon <img src=\"{site}\" alt=\"i\"/> here</p>\n<!-- /wp:paragraph -->"
+            )
+        );
+        // 探すのは画像のブロックにする画像だけで、同じURLは1つにまとめる
+        assert_eq!(
+            markdown_image_urls(&format!(
+                "{markdown}\n\n![again]({site})\n\n> ![q](https://example.com/q.png)"
+            )),
+            vec![
+                site.to_string(),
+                "https://other.example/a.png".to_string(),
+                "https://example.com/q.png".to_string(),
+            ]
         );
     }
 

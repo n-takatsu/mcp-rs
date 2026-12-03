@@ -333,7 +333,9 @@ impl WordPressHandler {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
                 // Markdownで書いた本文は、ブロックに変換して送る（#835）
-                let content = ContentFormat::parse(&args)?.convert(content)?;
+                let content = self
+                    .convert_content(ContentFormat::parse(&args)?, content)
+                    .await?;
                 // 本文の後ろに足す動画・SNSの埋め込み（#876。以前の
                 // `create_post_with_embeds`）
                 let youtube_urls = embed_urls_arg(&args, "youtube_urls")?;
@@ -795,11 +797,10 @@ impl WordPressHandler {
                     .map(|s| s.to_string());
                 // Markdownで書いた本文は、ブロックに変換して送る（#835）
                 let content_format = ContentFormat::parse(&args)?;
-                let content = args
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .map(|s| content_format.convert(s))
-                    .transpose()?;
+                let content = match args.get("content").and_then(|v| v.as_str()) {
+                    Some(content) => Some(self.convert_content(content_format, content).await?),
+                    None => None,
+                };
                 let status = args
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -1213,7 +1214,7 @@ impl WordPressHandler {
                         .get("content")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
-                    let converted = format.convert(content)?;
+                    let converted = self.convert_content(format, content).await?;
                     check_new_blocks(&converted)?;
                     Some(converted)
                 };

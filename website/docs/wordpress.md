@@ -362,7 +362,7 @@ The block comments are read the same way as WordPress (`parse_blocks`). If they 
 | Markdown | Block |
 |----------|-------|
 | Paragraph | `core/paragraph` |
-| A paragraph with only an image (`![alt](url)`) | `core/image` |
+| A paragraph with only an image (`![alt](url)`) | `core/image` (with the media ID if the image is in the media library, see below) |
 | `#` to `######` headings | `core/heading` (`level`, except for `##`) |
 | `-` and `1.` lists, nested lists | `core/list` and `core/list-item` (`ordered`, `start`) |
 | `>` quote | `core/quote`, with the blocks inside |
@@ -371,7 +371,9 @@ The block comments are read the same way as WordPress (`parse_blocks`). If they 
 | `---` | `core/separator` |
 | An HTML block | `core/html`, as it is |
 
-Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text, and HTML in a list item, is kept as it is. HTML with a comment that looks like a block comment (`<!-- wp:... -->`) is refused, as it would break the blocks. Text after a nested list in the same list item is refused too, as the item cannot keep that order: put the text before the nested list, or in a new item. Quotes and lists nested more than 64 deep are refused. An image keeps its URL: it is not looked up in the media library, so the block has no media ID.
+Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text, and HTML in a list item, is kept as it is. HTML with a comment that looks like a block comment (`<!-- wp:... -->`) is refused, as it would break the blocks. Text after a nested list in the same list item is refused too, as the item cannot keep that order: put the text before the nested list, or in a new item. Quotes and lists nested more than 64 deep are refused.
+
+An image in a paragraph of its own is linked to the media library when its URL is on the site's host: mcp-rs searches the media library for the words of its file name (without the size suffix such as `-300x200`), and if a media item's file, or one of its sizes, has exactly that URL, the block gets the media ID and size (`{"id":N,"sizeSlug":"medium"}`, `wp-image-N`), as when the image is picked from the media library in the editor. Then the editor can change its size or replace it. An image on another host, one that is not found, and one that cannot be looked up (for example, the account cannot read the media library) keeps its URL without a media ID. Up to 20 images are looked up for one content. An image within text keeps its URL.
 
 ### Replacing text in many posts {#replace}
 

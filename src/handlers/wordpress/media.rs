@@ -173,6 +173,147 @@ impl WordPressHandler {
             DeleteMediaResponse::Trashed(media) => media,
         })
     }
+
+    /// 画像のURLのうち、このサイトのメディアライブラリのファイルを探す
+    /// （Markdownの画像をメディアのIDと結び付ける、#875）。探すのは
+    /// サイトと同じホストのURLだけで、多くても`MAX_MEDIA_IMAGE_LOOKUPS`個。
+    /// 見つからない・探せない（権限が無い・通信の失敗等）画像は、結果に
+    /// 入れない（URLのまま入れる）
+    pub(super) async fn find_media_images(&self, urls: &[String]) -> MediaImages {
+        let candidates: Vec<&String> = urls
+            .iter()
+            .filter(|url| is_same_host(url, &self.base_url))
+            .take(MAX_MEDIA_IMAGE_LOOKUPS)
+            .collect();
+        let found = futures::future::join_all(
+            candidates
+                .into_iter()
+                .map(|url| async move { (url.clone(), self.find_media_image(url).await) }),
+        )
+        .await;
+        found
+            .into_iter()
+            .filter_map(|(url, media)| media.map(|media| (url, media)))
+            .collect()
+    }
+
+    /// 画像のURLのメディアを探す。ファイル名の語でメディアを検索し、
+    /// 元のファイルか大きさ違いのファイルのURLが同じものを選ぶ
+    async fn find_media_image(&self, url: &str) -> Option<MediaImage> {
+        let words = media_search_words(url)?;
+        let mut search = url::Url::parse(&format!("{}/wp-json/wp/v2/media", self.base_url)).ok()?;
+        search
+            .query_pairs_mut()
+            .append_pair("search", &words)
+            .append_pair("media_type", "image")
+            .append_pair("per_page", "100")
+            .append_pair("_fields", "id,source_url,media_details");
+        match self
+            .fetch_json::<Vec<serde_json::Value>>(search.as_str(), None)
+            .await
+        {
+            Ok(items) => media_image_for_url(&items, url),
+            Err(e) => {
+                debug!("Could not look up the media of an image: {}", e);
+                None
+            }
+        }
+    }
+}
+
+/// Markdownの画像のうち、メディアを探す数の上限（#875）。本文1つの変換で
+/// 送る問い合わせが多くなりすぎないように
+const MAX_MEDIA_IMAGE_LOOKUPS: usize = 20;
+
+/// `url`が、サイト（`base_url`）と同じホストのhttp(s)のURLか
+fn is_same_host(url: &str, base_url: &str) -> bool {
+    let (Ok(url), Ok(base)) = (url::Url::parse(url), url::Url::parse(base_url)) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.host_str() == base.host_str()
+}
+
+/// 画像のURLのファイル名から、メディアを検索する語を作る。拡張子と、
+/// WordPressが付ける大きさ違い（`-300x200`）・縮小（`-scaled`）・回転
+/// （`-rotated`）の印を除き、`-`・`_`で区切る（アップロードしたときの
+/// タイトルが、`-`の代わりに空白を使っていても見つかるように）
+fn media_search_words(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let name = parsed.path_segments()?.next_back()?;
+    let name = percent_decode(name);
+    let mut stem = name
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(stem, _)| stem);
+    if let Some((rest, size)) = stem.rsplit_once('-') {
+        if size
+            .split_once('x')
+            .is_some_and(|(w, h)| is_digits(w) && is_digits(h))
+        {
+            stem = rest;
+        }
+    }
+    for suffix in ["-scaled", "-rotated"] {
+        stem = stem.strip_suffix(suffix).unwrap_or(stem);
+    }
+    let words: Vec<&str> = stem
+        .split(['-', '_', ' '])
+        .filter(|word| !word.is_empty())
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// URLのパスの`%XX`を戻す（日本語等のファイル名）
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// 検索したメディア（`id`・`source_url`・`media_details`）から、`url`の
+/// ファイルのメディアと大きさを選ぶ。元のファイルなら`full`、大きさ違いの
+/// ファイルなら、その大きさの名前
+fn media_image_for_url(items: &[serde_json::Value], url: &str) -> Option<MediaImage> {
+    items.iter().find_map(|item| {
+        let id = item.get("id")?.as_u64()?;
+        if item.get("source_url").and_then(|v| v.as_str()) == Some(url) {
+            return Some(MediaImage {
+                id,
+                size_slug: "full".to_string(),
+            });
+        }
+        let sizes = item.get("media_details")?.get("sizes")?.as_object()?;
+        sizes.iter().find_map(|(name, size)| {
+            let is_slug = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            (is_slug && size.get("source_url").and_then(|v| v.as_str()) == Some(url)).then(|| {
+                MediaImage {
+                    id,
+                    size_slug: name.clone(),
+                }
+            })
+        })
+    })
 }
 
 #[cfg(test)]
@@ -366,6 +507,164 @@ mod tests {
             matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains("too large")),
             "got: {:?}",
             result
+        );
+    }
+
+    /// 画像のURLのファイル名から、メディアを検索する語を作る（#875）
+    #[test]
+    fn test_media_search_words() {
+        let words = |url: &str| media_search_words(url);
+        assert_eq!(
+            words("https://example.com/wp-content/uploads/2026/12/my-cat_photo-300x200.jpg"),
+            Some("my cat photo".to_string())
+        );
+        assert_eq!(
+            words("https://example.com/wp-content/uploads/big-scaled.jpg"),
+            Some("big".to_string())
+        );
+        assert_eq!(
+            words("https://example.com/wp-content/uploads/%E7%8C%AB-1024x768.png"),
+            Some("猫".to_string())
+        );
+        // 大きさの印ではない数字は残す
+        assert_eq!(
+            words("https://example.com/uploads/photo-2026.png"),
+            Some("photo 2026".to_string())
+        );
+        assert_eq!(words("https://example.com/"), None);
+        assert_eq!(words("not a url"), None);
+    }
+
+    #[test]
+    fn test_percent_decode() {
+        assert_eq!(percent_decode("a%20b%E7%8C%AB"), "a b猫");
+        // 途中で切れた・16進数でない`%`は、そのまま
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+    }
+
+    #[test]
+    fn test_is_same_host() {
+        let base = "https://example.com/blog";
+        assert!(is_same_host(
+            "https://example.com/wp-content/uploads/a.png",
+            base
+        ));
+        assert!(is_same_host("http://EXAMPLE.com/a.png", base));
+        assert!(!is_same_host("https://cdn.example.com/a.png", base));
+        assert!(!is_same_host("/wp-content/uploads/a.png", base));
+        assert!(!is_same_host("data:image/png;base64,AAAA", base));
+    }
+
+    /// 元のファイルなら`full`、大きさ違いのファイルなら、その大きさの名前。
+    /// URLが同じものだけを選ぶ（#875）
+    #[test]
+    fn test_media_image_for_url() {
+        let items = vec![
+            serde_json::json!({"id": 1, "source_url": "https://example.com/u/cat-2.jpg"}),
+            serde_json::json!({
+                "id": 2,
+                "source_url": "https://example.com/u/cat.jpg",
+                "media_details": {"sizes": {
+                    "medium": {"source_url": "https://example.com/u/cat-300x200.jpg"},
+                    "bad name": {"source_url": "https://example.com/u/cat-10x10.jpg"}
+                }}
+            }),
+        ];
+        let image = |url: &str| media_image_for_url(&items, url);
+        assert_eq!(
+            image("https://example.com/u/cat.jpg"),
+            Some(MediaImage {
+                id: 2,
+                size_slug: "full".to_string()
+            })
+        );
+        assert_eq!(
+            image("https://example.com/u/cat-300x200.jpg"),
+            Some(MediaImage {
+                id: 2,
+                size_slug: "medium".to_string()
+            })
+        );
+        // 大きさの名前に使えない文字があれば、結び付けない
+        assert_eq!(image("https://example.com/u/cat-10x10.jpg"), None);
+        assert_eq!(image("https://example.com/u/dog.jpg"), None);
+    }
+
+    /// Markdownの画像のうち、サイトのメディアライブラリのファイルにIDを
+    /// 付ける。ほかのホストの画像は探さず、探せなかった画像はURLのまま
+    /// （#875）
+    #[tokio::test]
+    async fn test_convert_content_links_media_library_images() {
+        // `{base_url}`は、サーバーが自分のURLに置き換える
+        let body = serde_json::json!([{
+            "id": 7,
+            "source_url": "{base_url}/wp-content/uploads/cat.jpg",
+            "media_details": {"sizes": {"medium": {
+                "source_url": "{base_url}/wp-content/uploads/cat-300x200.jpg"
+            }}}
+        }])
+        .to_string();
+        let base_url = spawn_routing_server(vec![
+            ("/wp-json/wp/v2/media?search=cat&", "200 OK", body),
+            ("/wp-json/wp/v2/media", "200 OK", "[]".to_string()),
+        ])
+        .await;
+        let found = format!("{base_url}/wp-content/uploads/cat-300x200.jpg");
+        let missing = format!("{base_url}/wp-content/uploads/dog.jpg");
+        let handler = handler_for_local_server(base_url);
+        let content = handler
+            .convert_content(
+                ContentFormat::Markdown,
+                &format!(
+                    "![猫]({found})\n\n![犬]({missing})\n\n![外](https://other.example/a.png)"
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            content,
+            format!(
+                "<!-- wp:image {{\"id\":7,\"sizeSlug\":\"medium\"}} -->\n<figure class=\"wp-block-image size-medium\"><img src=\"{found}\" alt=\"猫\" class=\"wp-image-7\"/></figure>\n<!-- /wp:image -->\n\n\
+                 <!-- wp:image -->\n<figure class=\"wp-block-image\"><img src=\"{missing}\" alt=\"犬\"/></figure>\n<!-- /wp:image -->\n\n\
+                 <!-- wp:image -->\n<figure class=\"wp-block-image\"><img src=\"https://other.example/a.png\" alt=\"外\"/></figure>\n<!-- /wp:image -->"
+            )
+        );
+    }
+
+    /// 変換できない本文は、メディアを探す前に断る（問い合わせを送らない）
+    #[tokio::test]
+    async fn test_convert_content_refuses_before_lookup() {
+        let (base_url, count) = spawn_silent_server().await;
+        let handler = handler_with_timeout(base_url.clone(), Duration::from_millis(200));
+        let result = handler
+            .convert_content(
+                ContentFormat::Markdown,
+                &format!("![猫]({base_url}/wp-content/uploads/cat.jpg)\n\n<!-- wp:x -->"),
+            )
+            .await;
+        assert!(matches!(result, Err(McpError::InvalidParams(_))));
+        assert_eq!(request_count(&count), 0);
+    }
+
+    /// 探せない（権限が無い等）ときも、変換は失敗させず、URLのまま入れる
+    #[tokio::test]
+    async fn test_convert_content_keeps_url_when_lookup_fails() {
+        let base_url = spawn_routing_server(vec![(
+            "/wp-json/wp/v2/media",
+            "403 Forbidden",
+            r#"{"code":"rest_forbidden","message":"no"}"#.to_string(),
+        )])
+        .await;
+        let image = format!("{base_url}/wp-content/uploads/cat.jpg");
+        let handler = handler_for_local_server(base_url);
+        let content = handler
+            .convert_content(ContentFormat::Markdown, &format!("![猫]({image})"))
+            .await
+            .unwrap();
+        assert_eq!(
+            content,
+            format!("<!-- wp:image -->\n<figure class=\"wp-block-image\"><img src=\"{image}\" alt=\"猫\"/></figure>\n<!-- /wp:image -->")
         );
     }
 }

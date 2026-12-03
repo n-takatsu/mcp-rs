@@ -137,7 +137,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "content_format": {
                         "type": "string",
                         "enum": ["html", "markdown"],
-                        "description": "'html' (the default): content is sent as it is. 'markdown': content is Markdown, converted to editor blocks (paragraphs, headings, lists, quotes, code, images, tables, separators; raw HTML becomes an HTML block)",
+                        "description": "'html' (the default): content is sent as it is. 'markdown': content is Markdown, converted to editor blocks (paragraphs, headings, lists, quotes, code, images, tables, separators; raw HTML becomes an HTML block). An image in a paragraph of its own whose file is in this site's media library gets its media ID",
                         "default": "html"
                     },
                     "post_type": {
@@ -853,7 +853,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "content_format": {
                         "type": "string",
                         "enum": ["html", "markdown"],
-                        "description": "'html' (the default): content is sent as it is. 'markdown': content is Markdown, converted to editor blocks (paragraphs, headings, lists, quotes, code, images, tables, separators; raw HTML becomes an HTML block)",
+                        "description": "'html' (the default): content is sent as it is. 'markdown': content is Markdown, converted to editor blocks (paragraphs, headings, lists, quotes, code, images, tables, separators; raw HTML becomes an HTML block). An image in a paragraph of its own whose file is in this site's media library gets its media ID",
                         "default": "html"
                     },
                     "excerpt": {
