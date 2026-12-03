@@ -533,7 +533,7 @@ From v0.33.0, mcp-rs helps you check a post that the AI wrote, for example on yo
 The values come from Yoast SEO (`yoast_head_json`) if it is installed. Otherwise they come from the post's title, excerpt and featured image, which themes and SEO plugins usually use. WordPress itself does not output these tags (OGP), so the theme or plugin may use other values; after publishing, check the page with each service's own preview tool. The result warns when:
 
 - the title or the description (excerpt) is empty
-- there is no featured image
+- there is no featured image, even when an SEO plugin shows a default image instead
 - the image is smaller than 1200x630 pixels, or taller than it is wide (social media crop it to about 1.91:1)
 
 ```

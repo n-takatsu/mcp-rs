@@ -110,8 +110,10 @@ fn media_image(media: &WordPressMedia) -> Option<PreviewImage> {
     })
 }
 
-/// 足りないもの・よくないものの警告
-fn preview_warnings(preview: &SocialPreview) -> Vec<String> {
+/// 足りないもの・よくないものの警告。`has_featured_image`は、記事に
+/// アイキャッチがあるか。SNSに出る画像とは別に見る（Yoast SEOは、
+/// アイキャッチが無くても既定の画像を出せる。PR #882のレビュー）
+fn preview_warnings(preview: &SocialPreview, has_featured_image: bool) -> Vec<String> {
     let mut warnings = Vec::new();
     if preview.title.is_empty() {
         warnings.push("The title is empty.".to_string());
@@ -122,6 +124,11 @@ fn preview_warnings(preview: &SocialPreview) -> Vec<String> {
         );
     }
     let (min_width, min_height) = RECOMMENDED_IMAGE_SIZE;
+    if preview.image.is_some() && !has_featured_image {
+        warnings.push(
+            "The post has no featured image: the image above is a default one (such as the SEO plugin's), the same for every post without one. To show an image for this post, set a featured image (set_featured_image, or featured_media_id in update_post).".to_string(),
+        );
+    }
     match &preview.image {
         None => warnings.push(
             "There is no image: set a featured image (set_featured_image, or featured_media_id in update_post). Without one, social media show no image, a small one, or one they pick from the page.".to_string(),
@@ -165,7 +172,7 @@ fn social_preview_text(post: &WordPressPost, post_type: &str, preview: &SocialPr
         }) => format!("{url} ({width}x{height})"),
         Some(PreviewImage { url, size: None }) => format!("{url} (size unknown)"),
     };
-    let warnings = preview_warnings(preview);
+    let warnings = preview_warnings(preview, post.featured_media.is_some_and(|id| id > 0));
     let warnings = if warnings.is_empty() {
         "Warnings: none".to_string()
     } else {
@@ -264,7 +271,7 @@ mod tests {
         let preview = post_preview(&post(serde_json::json!({})), image(1200, 630));
         assert_eq!(preview.title, "Rust\u{2019}s MCP");
         assert_eq!(preview.description, "Build an MCP server.");
-        assert!(preview_warnings(&preview).is_empty());
+        assert!(preview_warnings(&preview, true).is_empty());
     }
 
     #[test]
@@ -291,7 +298,7 @@ mod tests {
 
     #[test]
     fn test_warnings() {
-        let warnings = |preview: SocialPreview| preview_warnings(&preview).join("\n");
+        let warnings = |preview: SocialPreview| preview_warnings(&preview, true).join("\n");
         let empty = warnings(SocialPreview::default());
         assert!(empty.contains("The title is empty"), "{empty}");
         assert!(empty.contains("The description is empty"), "{empty}");
@@ -324,6 +331,28 @@ mod tests {
             unknown.contains("size of the image is unknown"),
             "{unknown}"
         );
+    }
+
+    /// Yoast SEOが既定の画像を出していても、アイキャッチの無いことは警告する
+    /// （PR #882のレビュー）。画像の大きさも、そのまま確かめる
+    #[test]
+    fn test_missing_featured_image_is_warned_even_with_a_default_image() {
+        let post = post(serde_json::json!({"yoast_head_json": {
+            "og_title": "t",
+            "og_description": "d",
+            "og_image": [{"url": "https://example.com/default.png", "width": 800, "height": 600}]
+        }}));
+        let preview = yoast_preview(&post).unwrap();
+        let text = social_preview_text(&post, "post", &preview);
+        assert!(
+            text.contains("Image: https://example.com/default.png (800x600)"),
+            "{text}"
+        );
+        assert!(text.contains("- The post has no featured image"), "{text}");
+        assert!(text.contains("800x600, smaller than 1200x630"), "{text}");
+        // アイキャッチがあれば、その警告は出さない
+        let warnings = preview_warnings(&preview, true).join("\n");
+        assert!(!warnings.contains("no featured image"), "{warnings}");
     }
 
     #[test]
