@@ -731,7 +731,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100,
-                        "description": "Quality of a rewritten JPEG or WebP image, 1-100 (optional, default 80). Passing it rewrites the image even when it is not shrunk. PNG is lossless, so quality does not apply to it"
+                        "description": "Quality of a rewritten JPEG or WebP image, 1-100 (optional, default 80). Passing it rewrites a JPEG or WebP image even when it is not shrunk. PNG is lossless, so quality does not apply to it and does not by itself rewrite a PNG"
                     }
                 },
                 "required": []

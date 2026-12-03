@@ -124,7 +124,7 @@ impl PreparedImage {
         let (rw, rh, rb) = self.result;
         if !self.rewritten {
             return format!(
-                "The image ({ow}x{oh}, {ob} bytes) was within max_width and max_height, so it was sent as it is"
+                "The image ({ow}x{oh}, {ob} bytes) did not need to be shrunk or converted, so it was sent as it is"
             );
         }
         format!(
@@ -178,7 +178,14 @@ pub(super) fn prepare_image(
     let (width, height) = oriented_dimensions(decoder.dimensions(), orientation);
     let original = (width, height, data.len());
     let target = fit_within(width, height, options.max_width, options.max_height);
-    if target == (width, height) && !options.convert_to_webp && options.quality.is_none() {
+    let output_format = if options.convert_to_webp {
+        ImageFormat::WebP
+    } else {
+        format
+    };
+    // PNGは可逆なので、`quality`だけでは書き直さない（PR #881のレビュー）
+    let reencode = options.quality.is_some() && output_format != ImageFormat::Png;
+    if target == (width, height) && output_format == format && !reencode {
         return Ok(PreparedImage {
             data: data.to_vec(),
             filename: filename.to_string(),
@@ -191,6 +198,12 @@ pub(super) fn prepare_image(
 
     // 色のプロファイルが読めなくても、画像は送れる
     let icc_profile = decoder.icc_profile().ok().flatten();
+    // 画素を読む前に、展開した大きさをメモリの上限と比べる。`into_decoder`
+    // と`from_decoder`は、`ImageReader::decode`と違って、これを行わない
+    // （PR #881のレビュー）
+    let mut limits = decode_limits();
+    limits.reserve(decoder.total_bytes()).map_err(invalid)?;
+    decoder.set_limits(limits).map_err(invalid)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(invalid)?;
     image.apply_orientation(orientation);
     let image = if target == (width, height) {
@@ -199,11 +212,6 @@ pub(super) fn prepare_image(
         image.resize_exact(target.0, target.1, image::imageops::FilterType::Lanczos3)
     };
     let quality = options.quality.unwrap_or(DEFAULT_QUALITY);
-    let output_format = if options.convert_to_webp {
-        ImageFormat::WebP
-    } else {
-        format
-    };
     let encoded = encode(&image, output_format, quality, icc_profile)?;
     let filename = if output_format == format {
         filename.to_string()
@@ -231,11 +239,16 @@ fn canonical_mime(format: ImageFormat) -> &'static str {
 /// 画像を読む準備をする（大きさの上限を付ける）。画素は、まだ読まない
 fn open_decoder(data: &[u8], format: ImageFormat) -> image::ImageResult<impl ImageDecoder + '_> {
     let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(decode_limits());
+    reader.into_decoder()
+}
+
+/// 画像を読むときの上限（大きさと、`image`の既定のメモリの上限）
+fn decode_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIMENSION);
     limits.max_image_height = Some(MAX_DECODE_DIMENSION);
-    reader.limits(limits);
-    reader.into_decoder()
+    limits
 }
 
 /// 向きを反映した後の（幅, 高さ）。90度・270度に回す向きなら、入れ替える
@@ -789,6 +802,70 @@ mod tests {
 
     /// 書き直さなくてよければ、画素を読まずに、そのまま送る（PR #881の
     /// レビュー）。画素のデータが壊れていても、大きさが読めれば通る
+    /// PNGは可逆なので、`quality`だけなら書き直さない（PR #881のレビュー）
+    #[test]
+    fn test_quality_alone_does_not_rewrite_png() {
+        let data = png_with_alpha(8, 8);
+        let quality = |convert_to_webp| ImageOptions {
+            quality: Some(70),
+            convert_to_webp,
+            ..Default::default()
+        };
+        let prepared = prepare_image(&data, "a.png", "image/png", &quality(false)).unwrap();
+        assert!(!prepared.rewritten);
+        assert_eq!(prepared.data, data);
+        // WebPに変えるなら、書き直す
+        let prepared = prepare_image(&data, "a.png", "image/png", &quality(true)).unwrap();
+        assert!(prepared.rewritten);
+        assert_eq!(prepared.mime_type, "image/webp");
+    }
+
+    /// PNGのチャンク（CRCも計算する）
+    fn png_chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in kind.iter().chain(body) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out
+    }
+
+    /// 展開するとメモリの上限を超える画像は、画素のバッファを確保する前に
+    /// 断る（PR #881のレビュー）。14000×14000のRGBA8は784,000,000バイトで、
+    /// `image`の既定の上限（512 MiB）を超える
+    #[test]
+    fn test_memory_limit_is_checked_before_decoding() {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&14_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&14_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend(png_chunk(b"IHDR", &ihdr));
+        data.extend(png_chunk(b"IDAT", &[0x78, 0x9c]));
+        data.extend(png_chunk(b"IEND", &[]));
+        match prepare_image(
+            &data,
+            "a.png",
+            "image/png",
+            &options(Some(100), None, false),
+        ) {
+            Err(McpError::InvalidParams(message)) => {
+                assert!(message.contains("Memory limit exceeded"), "{message}")
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
     #[test]
     fn test_no_rewrite_does_not_decode_pixels() {
         let data = jpeg(400, 300);
