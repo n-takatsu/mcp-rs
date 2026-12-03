@@ -93,6 +93,22 @@ pub(super) fn featured_media_label(media_id: Option<u64>, source_url: Option<&st
     }
 }
 
+/// 投稿を確かめるURLの行（#836）。公開した投稿は`link`。まだ公開して
+/// いない投稿（下書き・予約・レビュー待ち・非公開）は、WordPressの
+/// プレビューと同じく`preview=true`を足す。ログインしないと見られないので、
+/// そう添える（ログインせずに見られるURLは、Public Post Preview等の
+/// プラグインが、サーバーで鍵を作るので、mcp-rsでは作れない）
+pub(super) fn post_view_label(post: &WordPressPost) -> Option<String> {
+    let link = post.link.as_deref().filter(|link| !link.is_empty())?;
+    if post.status == "publish" {
+        return Some(format!("Link: {link}"));
+    }
+    let separator = if link.contains('?') { '&' } else { '?' };
+    Some(format!(
+        "Preview: {link}{separator}preview=true (open it in a browser signed in to WordPress; it cannot be seen without signing in, and the URL changes when the post is published)"
+    ))
+}
+
 /// `get_post`・`update_post`に出す公開日時。予約済みなら、そう添える
 /// （#625）。WordPressの`date`は、サイトのタイムゾーンの時刻
 pub(super) fn post_date_label(post: &WordPressPost) -> String {
@@ -779,6 +795,34 @@ mod tests {
         assert!(text.chars().count() > 100);
     }
 
+    /// 確かめるURL（#836）。公開した投稿は`link`、まだのものはプレビュー
+    #[test]
+    fn test_post_view_label() {
+        let post = |status: &str, link: Option<&str>| WordPressPost {
+            status: status.to_string(),
+            link: link.map(str::to_string),
+            ..post_with_content(WordPressContent::default())
+        };
+        assert_eq!(
+            post_view_label(&post("publish", Some("https://example.com/hello/"))).unwrap(),
+            "Link: https://example.com/hello/"
+        );
+        for status in ["draft", "future", "pending", "private"] {
+            let label = post_view_label(&post(status, Some("https://example.com/?p=7"))).unwrap();
+            assert!(
+                label.starts_with("Preview: https://example.com/?p=7&preview=true (open it in a browser signed in"),
+                "{status}: {label}"
+            );
+        }
+        let label = post_view_label(&post("draft", Some("https://example.com/hello/"))).unwrap();
+        assert!(
+            label.starts_with("Preview: https://example.com/hello/?preview=true "),
+            "{label}"
+        );
+        assert_eq!(post_view_label(&post("draft", None)), None);
+        assert_eq!(post_view_label(&post("draft", Some(""))), None);
+    }
+
     #[test]
     fn test_featured_media_label() {
         // WordPressは未設定を0で返す。欠落も未設定として扱う
@@ -1128,6 +1172,7 @@ mod tests {
             let mut post: serde_json::Value =
                 serde_json::from_str(&post_response_json("t")).unwrap();
             post["featured_media"] = serde_json::json!(media);
+            post["link"] = serde_json::json!("https://example.com/?p=7");
             post.to_string()
         };
 
@@ -1149,6 +1194,11 @@ mod tests {
         let text = tool_text(&result);
         assert!(text.starts_with("Created post with ID: 7"), "got: {text}");
         assert!(!text.contains("did not set"), "got: {text}");
+        // 下書きを確かめるURL（#836）
+        assert!(
+            text.contains("\nPreview: https://example.com/?p=7&preview=true"),
+            "got: {text}"
+        );
     }
 
     /// 前の版のツールの名前は、今のツールとして動かし、次の版でなくなることと
@@ -1917,6 +1967,7 @@ mod tests {
             let mut post: serde_json::Value =
                 serde_json::from_str(&post_response_json("t")).unwrap();
             post["featured_media"] = serde_json::json!(media);
+            post["link"] = serde_json::json!("https://example.com/?p=7");
             post.to_string()
         };
         let args = serde_json::json!({"post_id": 7, "media_id": 42});
@@ -2202,7 +2253,8 @@ mod tests {
             .list_tools()
             .await
             .unwrap();
-        assert_eq!(tools.len(), 32);
+        // 33個目は`check_social_preview`（#836）
+        assert_eq!(tools.len(), 33);
         for old in [
             "get_categories",
             "get_tags",

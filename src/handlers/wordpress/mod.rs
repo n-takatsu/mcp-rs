@@ -4,7 +4,7 @@
 //! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧
 //! - `client`: REST APIとのやりとり。`types`: REST APIの型とツールの引数の型
 //! - `posts`・`blocks`・`terms`・`comments`・`media`・`revisions`・`settings`・
-//!   `embeds`・`health`: 機能ごとのツールの処理
+//!   `embeds`・`health`・`social_preview`: 機能ごとのツールの処理
 //! - `listing`・`format`・`markdown`・`slug`・`upload`・`resources`: ツールが共有する道具
 
 use async_trait::async_trait;
@@ -43,6 +43,7 @@ mod resources;
 mod revisions;
 mod settings;
 mod slug;
+mod social_preview;
 mod terms;
 #[cfg(test)]
 mod test_support;
@@ -336,7 +337,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "compare_revisions"
         | "get_post_blocks"
         | "update_post_block"
-        | "restore_revision" => "post_id",
+        | "restore_revision"
+        | "check_social_preview" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
