@@ -332,17 +332,12 @@ impl WordPressHandler {
                     .get("content")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
-                // Markdownで書いた本文は、ブロックに変換して送る（#835）
-                let content = self
-                    .convert_content(ContentFormat::parse(&args)?, content)
-                    .await?;
+                let content_format = ContentFormat::parse(&args)?;
                 // 本文の後ろに足す動画・SNSの埋め込み（#876。以前の
                 // `create_post_with_embeds`）
                 let youtube_urls = embed_urls_arg(&args, "youtube_urls")?;
                 let social_urls = embed_urls_arg(&args, "social_urls")?;
                 let skipped = Self::skipped_embed_urls(&youtube_urls, &social_urls);
-                let content = Self::content_with_embeds(&content, &youtube_urls, &social_urls);
-                let content = content.as_str();
 
                 let post_type = args
                     .get("post_type")
@@ -382,11 +377,18 @@ impl WordPressHandler {
                     }
                 };
                 let excerpt_given = excerpt.is_some();
+                let terms = terms_arg(&args)?;
+
+                // Markdownで書いた本文は、ブロックに変換して送る（#835）。
+                // 画像のメディアを探す問い合わせを送るので、ほかの引数を
+                // 確かめた後に行う（PR #880のレビュー）
+                let content = self.convert_content(content_format, content).await?;
+                let content = Self::content_with_embeds(&content, &youtube_urls, &social_urls);
 
                 let post = self
                     .create_advanced_post(PostCreateParams {
                         title: title.to_string(),
-                        content: content.to_string(),
+                        content,
                         post_type: post_type.clone(),
                         status,
                         date,
@@ -396,7 +398,7 @@ impl WordPressHandler {
                         meta,
                         slug,
                         excerpt,
-                        terms: terms_arg(&args)?,
+                        terms,
                     })
                     .await?;
 
@@ -795,12 +797,7 @@ impl WordPressHandler {
                     .get("title")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                // Markdownで書いた本文は、ブロックに変換して送る（#835）
                 let content_format = ContentFormat::parse(&args)?;
-                let content = match args.get("content").and_then(|v| v.as_str()) {
-                    Some(content) => Some(self.convert_content(content_format, content).await?),
-                    None => None,
-                };
                 let status = args
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -828,6 +825,13 @@ impl WordPressHandler {
                 };
                 let excerpt_given = excerpt.is_some();
                 let terms = terms_arg(&args)?;
+                // Markdownで書いた本文は、ブロックに変換して送る（#835）。
+                // 画像のメディアを探す問い合わせを送るので、ほかの引数を
+                // 確かめた後に行う（PR #880のレビュー）
+                let content = match args.get("content").and_then(|v| v.as_str()) {
+                    Some(content) => Some(self.convert_content(content_format, content).await?),
+                    None => None,
+                };
                 // 抜粋のほかに、WordPressに送る項目があるか（#779）。空の`date`・
                 // 空の`terms`（`{}`）は送らない。日時の無い`future`も、予約済みの
                 // 投稿なら送らない（予約済みでなければ、`update_post`がエラーにする）

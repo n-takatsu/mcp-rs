@@ -178,23 +178,55 @@ impl WordPressHandler {
     /// （Markdownの画像をメディアのIDと結び付ける、#875）。探すのは
     /// サイトと同じホストのURLだけで、多くても`MAX_MEDIA_IMAGE_LOOKUPS`個。
     /// 見つからない・探せない（権限が無い・通信の失敗等）画像は、結果に
-    /// 入れない（URLのまま入れる）
+    /// 入れない（URLのまま入れる）。
+    ///
+    /// 記事の保存を待たせすぎないよう、同時に送る問い合わせは
+    /// `MEDIA_IMAGE_LOOKUP_CONCURRENCY`個まで、再送はせず、全体で
+    /// `MEDIA_IMAGE_LOOKUP_TIMEOUT`を超えたら、そこまでに見つかった分だけを
+    /// 使う（PR #880のレビュー）
     pub(super) async fn find_media_images(&self, urls: &[String]) -> MediaImages {
+        self.find_media_images_within(urls, MEDIA_IMAGE_LOOKUP_TIMEOUT)
+            .await
+    }
+
+    /// `find_media_images`と同じ。全体で`timeout`を超えたら打ち切る
+    async fn find_media_images_within(&self, urls: &[String], timeout: Duration) -> MediaImages {
+        use futures::StreamExt;
+
         let candidates: Vec<&String> = urls
             .iter()
             .filter(|url| is_same_host(url, &self.base_url))
             .take(MAX_MEDIA_IMAGE_LOOKUPS)
             .collect();
-        let found = futures::future::join_all(
-            candidates
-                .into_iter()
-                .map(|url| async move { (url.clone(), self.find_media_image(url).await) }),
-        )
-        .await;
-        found
+        // 問い合わせの型を先に決めて箱に入れる（ストリームの中のクロージャーの
+        // ままでは、`call_tool`の`Send`の推論が通らない）
+        type Lookup<'f> = std::pin::Pin<
+            Box<dyn std::future::Future<Output = (&'f String, Option<MediaImage>)> + Send + 'f>,
+        >;
+        let futures: Vec<Lookup<'_>> = candidates
             .into_iter()
-            .filter_map(|(url, media)| media.map(|media| (url, media)))
-            .collect()
+            .map(|url| -> Lookup<'_> {
+                Box::pin(async move { (url, self.find_media_image(url).await) })
+            })
+            .collect();
+        let mut lookups =
+            futures::stream::iter(futures).buffer_unordered(MEDIA_IMAGE_LOOKUP_CONCURRENCY);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut found = MediaImages::new();
+        loop {
+            match tokio::time::timeout_at(deadline, lookups.next()).await {
+                Ok(Some((url, Some(media)))) => {
+                    found.insert(url.clone(), media);
+                }
+                Ok(Some((_, None))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    debug!("Stopped looking up the media of images: it took too long");
+                    break;
+                }
+            }
+        }
+        found
     }
 
     /// 画像のURLのメディアを探す。ファイル名の語でメディアを検索し、
@@ -208,8 +240,13 @@ impl WordPressHandler {
             .append_pair("media_type", "image")
             .append_pair("per_page", "100")
             .append_pair("_fields", "id,source_url,media_details");
+        let mut request = self.client.get(search.as_str());
+        if let (Some(username), Some(password)) = (&self.username, &self.password) {
+            request = request.basic_auth(username, Some(password));
+        }
+        // 見つからなくてもURLのまま入れるだけなので、再送しない
         match self
-            .fetch_json::<Vec<serde_json::Value>>(search.as_str(), None)
+            .execute_request_once::<Vec<serde_json::Value>>(request)
             .await
         {
             Ok(items) => media_image_for_url(&items, url),
@@ -224,6 +261,13 @@ impl WordPressHandler {
 /// Markdownの画像のうち、メディアを探す数の上限（#875）。本文1つの変換で
 /// 送る問い合わせが多くなりすぎないように
 const MAX_MEDIA_IMAGE_LOOKUPS: usize = 20;
+
+/// メディアを探す問い合わせを、同時に送る数（PR #880のレビュー）
+const MEDIA_IMAGE_LOOKUP_CONCURRENCY: usize = 4;
+
+/// メディアを探すのにかける時間の上限（全体、PR #880のレビュー）。超えたら、
+/// 残りの画像はURLのまま入れる
+const MEDIA_IMAGE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `url`が、サイト（`base_url`）と同じホストのhttp(s)のURLか
 fn is_same_host(url: &str, base_url: &str) -> bool {
@@ -666,5 +710,59 @@ mod tests {
             content,
             format!("<!-- wp:image -->\n<figure class=\"wp-block-image\"><img src=\"{image}\" alt=\"猫\"/></figure>\n<!-- /wp:image -->")
         );
+    }
+
+    /// メディアを探す問い合わせは再送しない（PR #880のレビュー）
+    #[tokio::test]
+    async fn test_media_lookup_is_not_resent() {
+        let (base_url, count) =
+            spawn_fixed_response_server("503 Service Unavailable", "{}".to_string()).await;
+        let handler = handler_for_local_server(base_url.clone());
+        let found = handler
+            .find_media_images(&[format!("{base_url}/wp-content/uploads/cat.jpg")])
+            .await;
+        assert!(found.is_empty());
+        assert_eq!(request_count(&count), 1);
+    }
+
+    /// 全体の時間の上限を超えたら打ち切り、URLのまま入れる（PR #880のレビュー）
+    #[tokio::test]
+    async fn test_media_lookup_stops_at_the_deadline() {
+        let (base_url, _) = spawn_silent_server().await;
+        let handler = handler_for_local_server(base_url.clone());
+        let started = std::time::Instant::now();
+        let found = handler
+            .find_media_images_within(
+                &[format!("{base_url}/wp-content/uploads/cat.jpg")],
+                Duration::from_millis(200),
+            )
+            .await;
+        assert!(found.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// ほかの引数が誤っていれば、メディアを探す前に断る（PR #880のレビュー）
+    #[tokio::test]
+    async fn test_post_tools_check_arguments_before_media_lookup() {
+        let (base_url, count) = spawn_silent_server().await;
+        let handler = handler_with_timeout(base_url.clone(), Duration::from_millis(200));
+        let content = format!("![猫]({base_url}/wp-content/uploads/cat.jpg)");
+        for (tool, args) in [
+            (
+                "create_post",
+                serde_json::json!({"title": "t", "content": content, "content_format": "markdown", "excerpt": 1}),
+            ),
+            (
+                "update_post",
+                serde_json::json!({"post_id": 7, "content": content, "content_format": "markdown", "excerpt": 1}),
+            ),
+        ] {
+            let result = call_tool_with(&handler, tool, args).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref m)) if m.contains("excerpt")),
+                "{tool}: {result:?}"
+            );
+        }
+        assert_eq!(request_count(&count), 0);
     }
 }

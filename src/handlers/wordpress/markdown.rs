@@ -133,13 +133,11 @@ fn run_converter(
 /// 画像のブロックにする画像（画像1つだけの段落）のURL。同じURLは1つにまとめる
 pub(super) fn markdown_image_urls(markdown: &str) -> Vec<String> {
     let (_, _, urls) = run_converter(markdown, &MediaImages::new());
-    let mut unique = Vec::new();
-    for url in urls {
-        if !unique.contains(&url) {
-            unique.push(url);
-        }
-    }
-    unique
+    // 出てきた順を保ち、重複は`HashSet`で見分ける（PR #880のレビュー）
+    let mut seen = std::collections::HashSet::new();
+    urls.into_iter()
+        .filter(|url| seen.insert(url.clone()))
+        .collect()
 }
 
 /// `markdown_to_blocks`と同じ。`media`にあるURLの画像には、メディアのIDと
