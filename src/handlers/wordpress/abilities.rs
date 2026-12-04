@@ -136,30 +136,51 @@ impl AbilityKind {
 }
 
 /// `GET`・`DELETE`の入力を、`input[...]`の問い合わせにする（WordPressは
-/// PHPの形で読む）。`null`と空の配列・オブジェクトは、問い合わせでは
-/// 表せないので送らない
-fn input_query(input: &serde_json::Value) -> Vec<(String, String)> {
-    fn walk(key: String, value: &serde_json::Value, pairs: &mut Vec<(String, String)>) {
+/// PHPの形で読む）。入れ子の`null`と空の配列・オブジェクトは問い合わせで
+/// 表せず、黙って落とすと、WordPressが入力を欠けたもの・既定値として読む
+/// ので、送らずに断る（PR #886のレビュー）。入力全体が`null`か`{}`なら、
+/// 入力なしで送る
+fn input_query(input: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+    fn walk(
+        key: String,
+        value: &serde_json::Value,
+        pairs: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
         match value {
-            serde_json::Value::Null => {}
+            serde_json::Value::Null => return Err(format!("{key} is null")),
             serde_json::Value::Bool(b) => pairs.push((key, b.to_string())),
             serde_json::Value::Number(n) => pairs.push((key, n.to_string())),
             serde_json::Value::String(s) => pairs.push((key, s.clone())),
+            serde_json::Value::Array(items) if items.is_empty() => {
+                return Err(format!("{key} is an empty array"))
+            }
+            serde_json::Value::Object(map) if map.is_empty() => {
+                return Err(format!("{key} is an empty object"))
+            }
             serde_json::Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    walk(format!("{key}[{i}]"), item, pairs);
+                    walk(format!("{key}[{i}]"), item, pairs)?;
                 }
             }
             serde_json::Value::Object(map) => {
                 for (k, v) in map {
-                    walk(format!("{key}[{k}]"), v, pairs);
+                    walk(format!("{key}[{k}]"), v, pairs)?;
                 }
             }
         }
+        Ok(())
     }
     let mut pairs = Vec::new();
-    walk("input".to_string(), input, &mut pairs);
-    pairs
+    match input {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(map) if map.is_empty() => {}
+        _ => walk("input".to_string(), input, &mut pairs).map_err(|reason| {
+            format!(
+                "{reason}: this ability is run with GET or DELETE, where the input is sent in the URL query, which cannot carry null or empty arrays and objects. Leave the field out instead"
+            )
+        })?,
+    }
+    Ok(pairs)
 }
 
 /// 一覧の1行（JSON）
@@ -285,6 +306,17 @@ impl WordPressHandler {
             })
             .await
             .map_err(explain_missing_api)?;
+        // WordPressの版によっては`namespace`で絞らないので、ここでも絞る
+        // （PR #886のレビュー）
+        let prefix = namespace.map(|namespace| format!("{namespace}/"));
+        let abilities: Vec<&Ability> = abilities
+            .iter()
+            .filter(|ability| {
+                prefix
+                    .as_deref()
+                    .is_none_or(|prefix| ability.name.starts_with(prefix))
+            })
+            .collect();
         let summary: Vec<serde_json::Value> = abilities
             .iter()
             .map(|ability| ability_summary(ability, &self.allowed_abilities))
@@ -336,7 +368,10 @@ impl WordPressHandler {
             };
             self.client.post(&url).json(&body)
         } else {
-            let query = input.map(input_query).unwrap_or_default();
+            let query = match input {
+                Some(input) => input_query(input).map_err(McpError::InvalidParams)?,
+                None => Vec::new(),
+            };
             self.client.request(method, &url).query(&query)
         };
         info!("Running WordPress ability {} ({})", name, kind.label());
@@ -380,10 +415,9 @@ mod tests {
         let input = serde_json::json!({
             "post_id": 510,
             "flags": [true, false],
-            "filter": {"status": "publish", "none": null},
-            "empty": []
+            "filter": {"status": "publish"}
         });
-        let mut pairs = input_query(&input);
+        let mut pairs = input_query(&input).unwrap();
         pairs.sort();
         assert_eq!(
             pairs,
@@ -395,9 +429,25 @@ mod tests {
             ]
         );
         assert_eq!(
-            input_query(&serde_json::json!("x")),
+            input_query(&serde_json::json!("x")).unwrap(),
             vec![("input".to_string(), "x".to_string())]
         );
+        // 入力なしは、何も送らない
+        assert!(input_query(&serde_json::json!(null)).unwrap().is_empty());
+        assert!(input_query(&serde_json::json!({})).unwrap().is_empty());
+        // 問い合わせで表せないものは、落とさずに断る（PR #886のレビュー）
+        for (input, path) in [
+            (
+                serde_json::json!({"ids": []}),
+                "input[ids] is an empty array",
+            ),
+            (serde_json::json!({"a": {}}), "input[a] is an empty object"),
+            (serde_json::json!({"a": {"b": null}}), "input[a][b] is null"),
+            (serde_json::json!([]), "input is an empty array"),
+        ] {
+            let error = input_query(&input).unwrap_err();
+            assert!(error.starts_with(path), "{error}");
+        }
     }
 
     #[test]
@@ -577,5 +627,44 @@ mod tests {
             .await
             .iter()
             .any(|(line, _)| line.contains("demo/write/run")));
+
+        // 問い合わせで表せない入力は、落とさずに断り、送らない
+        // （PR #886のレビュー）
+        let before = requests.lock().await.len();
+        let message = invalid_params_message(
+            call_tool_with(
+                &handler,
+                "get_ability_result",
+                serde_json::json!({"name": "demo/read", "input": {"ids": []}}),
+            )
+            .await,
+        );
+        assert!(
+            message.contains("input[ids] is an empty array"),
+            "{message}"
+        );
+        let after: Vec<String> = requests
+            .lock()
+            .await
+            .iter()
+            .skip(before)
+            .map(|(line, _)| line.clone())
+            .collect();
+        assert!(!after.iter().any(|l| l.contains("/run")), "{after:?}");
+
+        // `namespace`で絞らないサイトでも、名前の始まりで絞る
+        for (namespace, found) in [
+            ("demo", "Found 3 abilities"),
+            ("other", "Found 0 abilities"),
+        ] {
+            let list = call_tool_with(
+                &handler,
+                "get_abilities",
+                serde_json::json!({"namespace": namespace}),
+            )
+            .await
+            .unwrap();
+            assert!(tool_text(&list).starts_with(found), "{}", tool_text(&list));
+        }
     }
 }

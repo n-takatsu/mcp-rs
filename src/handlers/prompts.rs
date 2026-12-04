@@ -96,7 +96,7 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
             "Review a post's SEO",
             "Check a post's title, slug, excerpt, headings and links, and suggest improvements. The post is changed only after you approve",
             vec![argument("post_id", "ID of the post to review", true)],
-            &["get_post", "check_post_structure", "get_abilities"],
+            &["get_post", "check_post_structure", "get_abilities", "get_ability_result"],
         ),
         spec(
             "moderate_comments",

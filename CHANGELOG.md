@@ -25,8 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     noindex等の読み書き（`yoast-seo/get-post-seo-data`・
     `yoast-seo/update-post-seo-data`）、Rank MathのSEOの値の読み取り
     （`rank-math/get-post-seo-meta`）ができる
-  - `create_post`の`meta`で、WordPressが保存しなかった（REST APIに登録
-    されていない）メタを、結果で知らせる
+  - `create_post`の`meta`で、作成の応答の`meta`に無かった（保存されて
+    いないかもしれない。REST APIに登録されていないと、WordPressは黙って
+    捨てる）メタを、結果で知らせる。応答に`meta`が無ければ、確かめられ
+    なかったことを知らせる
   - プロンプト`review_post_seo`で、SEOプラグインの値もabilityで読ませる
 - SEOの見直しに使う道具を足した（#783）。
   - ツール`check_post_structure`で、記事の見出し（`h1`〜`h6`）・リンク・

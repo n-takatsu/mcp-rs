@@ -107,7 +107,12 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
     // ブロックの差し込みは、同じ呼び出しを繰り返すと2つ入る。版の確かめは、
     // 前の保存が終わったかどうかを見分けられない（PR #874のレビュー）
     // 一括の置き換えも、繰り返すと、置き換えた文字列をさらに置き換えうる
-    let idempotent = !creates && name != "update_post_block" && name != "replace_in_posts";
+    // abilityの実行は、作成するもの等、繰り返すと結果が変わるものもある
+    // （PR #886のレビュー）
+    let idempotent = !creates
+        && name != "update_post_block"
+        && name != "replace_in_posts"
+        && name != "run_ability";
     ToolAnnotations {
         read_only_hint: Some(false),
         destructive_hint: Some(!creates),
@@ -1209,6 +1214,8 @@ mod tests {
         assert_eq!(create.destructive_hint, Some(false));
         assert_eq!(create.idempotent_hint, Some(false));
         assert_eq!(annotations("upload_media").destructive_hint, Some(false));
+        // 繰り返すと結果が変わるabilityもある（PR #886のレビュー）
+        assert_eq!(annotations("run_ability").idempotent_hint, Some(false));
 
         for name in [
             "update_post",

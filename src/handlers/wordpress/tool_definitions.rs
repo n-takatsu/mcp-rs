@@ -290,7 +290,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "meta": {
                         "type": "object",
-                        "description": "Meta fields to set (optional). WordPress saves only meta registered in its REST API and silently drops the rest; the result lists any that were not saved. Yoast SEO 29 registers its fields (e.g. _yoast_wpseo_metadesc, _yoast_wpseo_meta-robots-noindex). For SEO plugin values, the plugin's abilities (get_abilities) are more reliable",
+                        "description": "Meta fields to set (optional). WordPress saves only meta registered in its REST API and silently drops the rest; the result lists any that are not in the response (which may not have been saved). Yoast SEO 29 registers its fields (e.g. _yoast_wpseo_metadesc, _yoast_wpseo_meta-robots-noindex). For SEO plugin values, the plugin's abilities (get_abilities) are more reliable",
                         "additionalProperties": {"type": "string"}
                     },
                     "slug": {

@@ -265,25 +265,39 @@ pub(super) fn with_allowed_post_types(tool: &mut Tool, allowed: &[String]) {
     );
 }
 
-/// `create_post`の`meta`で、WordPressが保存しなかった名前を知らせる（#783）。
-/// REST APIに登録されていないメタ（`_`で始まるもの等）は、WordPressが黙って
-/// 捨て、応答の`meta`にも無い。応答に`meta`が無ければ、確かめられないので
-/// 何も言わない
+/// `create_post`の`meta`で、作成の応答で確かめられなかった名前を知らせる
+/// （#783）。REST APIに登録されていないメタ（`_`で始まるもの等）は、
+/// WordPressが黙って捨て、応答の`meta`にも無い。ただし、登録されていても
+/// 応答に出ないメタ（`context`が`view`だけ）もあるので、保存しなかったとは
+/// 言い切らない。公開するメタが無いサイトは`meta: []`を返すので、空として
+/// 扱う。応答に`meta`が無ければ、どれも確かめられないと知らせる
+/// （PR #886のレビュー）
 pub(super) fn unsaved_meta_note(sent: &[String], post: &WordPressPost) -> String {
-    let Some(saved) = post.extra.get("meta").and_then(|meta| meta.as_object()) else {
+    if sent.is_empty() {
         return String::new();
+    }
+    let unconfirmed: Vec<&str> = match post.extra.get("meta") {
+        Some(serde_json::Value::Object(saved)) => sent
+            .iter()
+            .filter(|key| !saved.contains_key(key.as_str()))
+            .map(String::as_str)
+            .collect(),
+        Some(serde_json::Value::Array(items)) if items.is_empty() => {
+            sent.iter().map(String::as_str).collect()
+        }
+        _ => {
+            return format!(
+                ". The response has no meta, so mcp-rs could not confirm that the meta {} were saved. The item is saved, so do not create it again; check with get_post or the plugin's abilities (get_abilities)",
+                sent.join(", ")
+            )
+        }
     };
-    let unsaved: Vec<&str> = sent
-        .iter()
-        .filter(|key| !saved.contains_key(key.as_str()))
-        .map(String::as_str)
-        .collect();
-    if unsaved.is_empty() {
+    if unconfirmed.is_empty() {
         return String::new();
     }
     format!(
-        ". WordPress did not save the meta {}: it is not registered in the REST API on this site. The item is saved, so do not create it again. For SEO plugin values, use the plugin's abilities (get_abilities, e.g. yoast-seo/update-post-seo-data with run_ability)",
-        unsaved.join(", ")
+        ". The meta {} are not in the response, so they may not have been saved: WordPress silently drops meta not registered in its REST API. The item is saved, so do not create it again. For SEO plugin values, use the plugin's abilities (get_abilities, e.g. yoast-seo/update-post-seo-data with run_ability)",
+        unconfirmed.join(", ")
     )
 }
 
@@ -838,11 +852,11 @@ mod tests {
             &post(Some(serde_json::json!({"_yoast_wpseo_metadesc": "x"}))),
         );
         assert!(
-            note.contains("did not save the meta _unregistered:"),
+            note.contains("The meta _unregistered are not in the response, so they may not"),
             "{note}"
         );
         assert!(!note.contains("_yoast_wpseo_metadesc"), "{note}");
-        // 全部保存された・応答に`meta`が無い（確かめられない）なら、何も言わない
+        // 全部確かめられた・送っていないなら、何も言わない
         assert_eq!(
             unsaved_meta_note(
                 &sent[..1],
@@ -850,7 +864,18 @@ mod tests {
             ),
             ""
         );
-        assert_eq!(unsaved_meta_note(&sent, &post(None)), "");
+        assert_eq!(unsaved_meta_note(&[], &post(None)), "");
+        // 公開するメタが無いサイトの`meta: []`は、空として扱う
+        // （PR #886のレビュー）
+        let note = unsaved_meta_note(&sent, &post(Some(serde_json::json!([]))));
+        assert!(
+            note.contains("The meta _yoast_wpseo_metadesc, _unregistered are not in the response"),
+            "{note}"
+        );
+        // 応答に`meta`が無ければ、確かめられないと知らせる
+        let note = unsaved_meta_note(&sent, &post(None));
+        assert!(note.contains("could not confirm that the meta"), "{note}");
+        assert!(note.contains("do not create it again"), "{note}");
     }
 
     /// 確かめるURL（#836）。公開した投稿は`link`、まだのものはプレビュー
