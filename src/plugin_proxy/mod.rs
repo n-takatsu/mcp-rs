@@ -44,7 +44,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::config::{McpConfig, PluginConfig, PluginContainerConfig};
+use crate::config::{PluginConfig, PluginContainerConfig};
 
 mod cleanup;
 mod connection;
@@ -59,7 +59,9 @@ pub use self::cleanup::{wait_for_cleanups, CleanupReport};
 use self::connection::*;
 use self::container::*;
 use self::env::*;
-pub use self::env::{check_keyring, check_wordpress_sites, env_warnings, same_env_name};
+pub use self::env::{
+    check_env_references, check_keyring, check_wordpress_sites, env_warnings, same_env_name,
+};
 use crate::mcp::{
     InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolAnnotations,
     ToolCallParams, LATEST_PROTOCOL_VERSION,
@@ -1306,13 +1308,8 @@ pub(crate) mod tests {
         let exe = std::env::current_exe().unwrap();
         let mut env = HashMap::new();
         env.insert(TEST_PLUGIN_ENV.to_string(), "1".to_string());
-        // 本体の環境変数を参照して展開できること（PATHはどの環境にもある）
-        env.insert("PLUGIN_TOKEN".to_string(), "${PATH}".to_string());
-        // 見つからない変数を参照する値は渡さない
-        env.insert(
-            "MISSING_TOKEN".to_string(),
-            "${MCP_RS_TEST_SURELY_UNSET_VAR}".to_string(),
-        );
+        // 書いた値のまま渡す（`${...}`は、v0.33.0で使えなくした。#866）
+        env.insert("PLUGIN_TOKEN".to_string(), "token-value".to_string());
         PluginConfig {
             name: name.to_string(),
             command: exe.to_string_lossy().into_owned(),
@@ -1561,8 +1558,7 @@ pub(crate) mod tests {
             .filter(|k| !INHERITED_ENV_VARS.iter().any(|i| i.eq_ignore_ascii_case(k)))
             .collect();
         keys.sort();
-        // 本体の環境変数（PATH等）は渡らず、設定したものだけが渡る。
-        // 参照先が見つからないMISSING_TOKENは渡さない
+        // 本体の環境変数（PATH等）は渡らず、設定したものだけが渡る
         assert_eq!(keys, vec![TEST_PLUGIN_ENV, "PLUGIN_TOKEN"]);
     }
 
@@ -2096,7 +2092,7 @@ password = \"secret\"
         let mut config = container_plugin_config("tool", container_config("example/image"));
         config
             .env
-            .insert("API_KEY".to_string(), "${MCP_RS_TEST_API_KEY}".to_string());
+            .insert("API_KEY".to_string(), "api-key-value".to_string());
         assert!(launcher_program(&config).is_ok());
         config
             .env

@@ -37,9 +37,8 @@ pub(super) fn is_docker_cli_env_var(key: &str) -> bool {
         || key.to_ascii_uppercase().starts_with("DOCKER_")
 }
 
-/// プラグインに渡す環境変数（設定の`env`の`${VAR}`を展開したもの）。
-/// 参照先が見つからない値・`${`の書き方がおかしい値は渡さない（#454）。
-/// 名前順。
+/// プラグインに渡す環境変数（設定の`env`と、`keyring`の項目）。`env`の
+/// 値に`${...}`があれば、起動しない（#866）。名前順。
 pub(super) fn plugin_env(config: &PluginConfig) -> Result<Vec<(String, String)>, String> {
     plugin_env_with(config, &crate::security::keyring_store::OsKeyring)
 }
@@ -74,8 +73,8 @@ pub fn check_wordpress_sites(
     }
     wordpress::check(config, sites)?;
     // 起動のときと同じく、mcp-rsが使う環境変数の名前を確かめる（PR #856の
-    // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含め、
-    // `${VAR}`を展開できずに渡さない変数は除いて確かめる
+    // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含めて
+    // 確かめる
     if plugin_env(config)?
         .iter()
         .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
@@ -127,10 +126,37 @@ fn looks_like_secret(value: &str) -> bool {
             .any(|prefix| value.starts_with(prefix))
 }
 
-/// `env`の書き方への警告（`mcp-rs check`。#866）。値の`${VAR}`（mcp-rsの
-/// 環境変数の参照）は非推奨。直接書いたAPIキーらしい値は、資格情報ストア
-/// （`keyring`）へ移す案内を出す。値は出さない。`${...}`の中も、値を書いて
-/// いることがあるので出さない（PR #871のレビュー）。名前順
+/// `env`の値の`${...}`（mcp-rsの環境変数の参照）を断る（#866）。v0.33.0で
+/// 使えなくした。MCPのクライアント（Claude Desktop等）は、利用者の環境変数を
+/// mcp-rsに渡さず、無い変数は黙って渡さなかったため。`${...}`をそのままの
+/// 文字で渡すと、APIキーの代わりに`${API_KEY}`の文字が渡るので、プラグインを
+/// 起動しない。値は出さない（`${...}`の中に値を書いていることがある。
+/// PR #871のレビュー）。名前の制御文字で、行を崩さない
+pub fn check_env_references(config: &PluginConfig) -> Result<(), String> {
+    let mut names: Vec<&String> = config
+        .env
+        .iter()
+        .filter(|(_, value)| value.contains("${"))
+        .map(|(name, _)| name)
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort();
+    let names = names
+        .iter()
+        .map(|name| name.escape_debug().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "env: the value of {names} contains ${{...}} (what is inside is not shown). mcp-rs no longer reads its own environment variables for plugins (v0.33.0 and later), so the plugin is not started. For an API key or token, remove it from env, then store it with `mcp-rs plugin keyring set {}`; otherwise write the value itself",
+        config.name.escape_debug()
+    ))
+}
+
+/// `env`の書き方への警告（`mcp-rs check`。#866）。直接書いたAPIキーらしい
+/// 値は、資格情報ストア（`keyring`）へ移す案内を出す。値は出さない。名前順。
+/// `${...}`のある値は、`check_env_references`が断るので、ここでは見ない
 pub fn env_warnings(config: &PluginConfig) -> Vec<String> {
     let set = format!("mcp-rs plugin keyring set {}", config.name);
     let mut keys: Vec<&String> = config.env.keys().collect();
@@ -141,10 +167,9 @@ pub fn env_warnings(config: &PluginConfig) -> Vec<String> {
         // 名前の制御文字で、報告の行を崩さない（PR #871のレビュー）
         let key = name.escape_debug();
         if value.contains("${") {
-            warnings.push(format!(
-                "env: {key} reads an environment variable of mcp-rs with ${{...}} (what is inside is not shown). This is deprecated: MCP clients such as Claude Desktop do not pass your environment variables to mcp-rs, and an unset variable is silently not passed. For an API key or token, remove {key} from env, then store it with `{set}`; otherwise write the value itself"
-            ));
-        } else if looks_like_secret(value) {
+            continue;
+        }
+        if looks_like_secret(value) {
             warnings.push(format!(
                 "env: the value of {key} looks like an API key or token written in the config file (the value is not shown). Remove {key} from env, then store it with `{set}`"
             ));
@@ -160,7 +185,7 @@ pub(super) fn plugin_env_with(
     config: &PluginConfig,
     store: &dyn crate::security::keyring_store::SecretStore,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut env = plugin_env_from_config(config);
+    let mut env = plugin_env_from_config(config)?;
     let Some(name) = config.keyring.as_deref() else {
         return Ok(env);
     };
@@ -203,20 +228,19 @@ pub(super) fn plugin_env_with(
     Ok(env)
 }
 
-/// `env`に書いた環境変数（`${VAR}`を展開したもの）
-pub(super) fn plugin_env_from_config(config: &PluginConfig) -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    for (key, value) in &config.env {
-        match McpConfig::expand_env_vars(value) {
-            Ok(expanded) => env.push((key.clone(), expanded)),
-            Err(e) => warn!(
-                "Plugin '{}': environment variable '{}' is not passed ({})",
-                config.name, key, e
-            ),
-        }
-    }
+/// `env`に書いた環境変数（書いた値のまま）。`${...}`のある値があれば、
+/// 起動しない（#866）
+pub(super) fn plugin_env_from_config(
+    config: &PluginConfig,
+) -> Result<Vec<(String, String)>, String> {
+    check_env_references(config)?;
+    let mut env: Vec<(String, String)> = config
+        .env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     env.sort();
-    env
+    Ok(env)
 }
 
 /// dockerコマンド自体に渡す、本体の環境変数
@@ -301,27 +325,54 @@ mod tests {
             ("SHORT".to_string(), "sk-short".to_string()),
             ("LABEL".to_string(), "sk-learn model for tests".to_string()),
         ]);
+        // `${...}`のある値は、`check_env_references`が断るので、警告しない
         let warnings = env_warnings(&config);
-        assert_eq!(warnings.len(), 6, "{warnings:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         // 名前順
-        assert!(warnings[0]
-            .starts_with("env: API_KEY reads an environment variable of mcp-rs with ${...} "));
-        assert!(warnings[0].contains("deprecated"));
+        assert!(warnings[0].starts_with("env: the value of GITHUB_TOKEN looks like"));
+        assert!(warnings[0].contains("`mcp-rs plugin keyring set p`"));
+        assert!(warnings[1].starts_with("env: the value of OPENAI_API_KEY looks like"));
+        assert!(warnings
+            .iter()
+            .all(|w| !w.contains(key) && !w.contains("ghp_0")));
         // 名前の制御文字は、そのまま出さない
         let mut control = config.clone();
-        control.env = HashMap::from([("A\nB".to_string(), "${X}".to_string())]);
-        assert!(env_warnings(&control)[0].starts_with("env: A\\nB reads"));
-        assert!(warnings[0].contains("`mcp-rs plugin keyring set p`"));
-        assert!(warnings[1].starts_with("env: BROKEN reads an environment variable"));
-        assert!(warnings[2].starts_with("env: DEFAULTED reads an environment variable"));
-        assert!(warnings[3].starts_with("env: the value of GITHUB_TOKEN looks like"));
-        assert!(warnings[4].starts_with("env: INNER reads an environment variable"));
-        assert!(warnings[5].starts_with("env: the value of OPENAI_API_KEY looks like"));
-        assert!(warnings.iter().all(|w| !w.contains(key)
-            && !w.contains("ghp_0")
-            && !w.contains("SEARCH_API_KEY")
-            && !w.contains("Plain0123")
-            && !w.contains("HOME")));
+        control.env = HashMap::from([("A\nB".to_string(), key.to_string())]);
+        assert!(env_warnings(&control)[0].starts_with("env: the value of A\\nB looks like"));
+    }
+
+    /// `env`の値の`${...}`は、v0.33.0で使えなくした。プラグインを起動せず、
+    /// 名前だけを出し、`keyring`へ案内する（#866）
+    #[test]
+    fn test_env_references_are_refused() {
+        let mut config = test_plugin_config("p");
+        config.env = HashMap::from([("REGION".to_string(), "eu".to_string())]);
+        assert!(check_env_references(&config).is_ok());
+        assert_eq!(
+            plugin_env_from_config(&config).unwrap(),
+            vec![("REGION".to_string(), "eu".to_string())]
+        );
+        config.env = HashMap::from([
+            ("REGION".to_string(), "eu".to_string()),
+            ("TOKEN".to_string(), "${GITHUB_TOKEN}".to_string()),
+            (
+                "API_KEY".to_string(),
+                "${KEY:-sk-proj-0123456789abcdefghij}".to_string(),
+            ),
+            ("A\nB".to_string(), "x-${Y}".to_string()),
+        ]);
+        let e = check_env_references(&config).unwrap_err();
+        assert!(
+            e.starts_with("env: the value of A\\nB, API_KEY, TOKEN contains ${...}"),
+            "{e}"
+        );
+        assert!(e.contains("`mcp-rs plugin keyring set p`"), "{e}");
+        assert!(
+            !e.contains("GITHUB_TOKEN") && !e.contains("sk-proj") && !e.contains("REGION"),
+            "{e}"
+        );
+        // 起動に使う`plugin_env`も、同じく断る
+        assert_eq!(plugin_env(&config).unwrap_err(), e);
     }
 
     /// Windowsでは、環境変数の名前の大文字・小文字を区別しない（PR #843のレビュー）
@@ -514,11 +565,12 @@ password = \"secret\"
             .insert("MCP_RS_WORDPRESS_SITES".to_string(), "x".to_string());
         let e = check_wordpress_sites(&config, &sites).unwrap_err();
         assert!(e.contains("is set by mcp-rs"), "{e}");
-        // 展開できずに渡さない値は、起動と同じく衝突にしない（PR #856のレビュー）
+        // `${...}`のある値は、起動と同じく断る（#866）
         config.env.insert(
             "MCP_RS_WORDPRESS_SITES".to_string(),
             "${MCP_RS_TEST_SURELY_UNSET_VAR}".to_string(),
         );
-        assert!(check_wordpress_sites(&config, &sites).is_ok());
+        let e = check_wordpress_sites(&config, &sites).unwrap_err();
+        assert!(e.contains("contains ${...}"), "{e}");
     }
 }

@@ -45,10 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   として示し（`destructive_hint`）、監査ログの対象にする（`replace_`で
   始まるツールを、書き換えるツールに足した）。`@read_only`には入らない。
   WordPressのツールは32個になった
-- `mcp-rs check`が、プラグインの`env`の`${VAR}`と、`env`に直接書いたAPIキー・
-  トークンらしい値（`sk-`・`ghp_`・`github_pat_`・`glpat-`・`xoxb-`・`AKIA`等で
-  始まる値）を警告し、`mcp-rs plugin keyring set`へ移す案内を出すようにした
-  （#866）。値は出さない。起動しないプラグイン（`enabled = false`）も確かめる
+- `mcp-rs check`が、プラグインの`env`に直接書いたAPIキー・トークンらしい値
+  （`sk-`・`ghp_`・`github_pat_`・`glpat-`・`xoxb-`・`AKIA`等で始まる値）を
+  警告し、`mcp-rs plugin keyring set`へ移す案内を出すようにした（#866）。
+  値は出さない。起動しないプラグイン（`enabled = false`）も確かめる。`env`の
+  `${VAR}`は、使えなくした（「Removed」を参照）
 - WordPressの記事・固定ページの2つの版の差分を返すツール`compare_revisions`を
   足した（#811）。リビジョンと今の記事、または2つのリビジョンの、タイトル・
   本文・抜粋を、編集用の原文（ブロックのコメントを含むHTML）のまま行ごとに
@@ -178,10 +179,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_terms`を使う。`tools`に`get_categories`・`get_tags`だけを書いていると、
   このプロンプトは一覧に出ない。`get_terms`を足す
 
-- プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の参照）を非推奨にした（#866）。
-  Claude Desktop等のMCPのクライアントはmcp-rsに環境変数を渡さず、変数が無いと
-  黙って渡さないため。APIキーは、資格情報ストア（`keyring`、
-  `mcp-rs plugin keyring set <name>`）へ移す。今は、これまでどおり展開する
+### Removed
+
+- **（互換性の無い変更）** プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の
+  参照）を使えなくした（#866）。Claude Desktop等のMCPのクライアントはmcp-rsに
+  環境変数を渡さず、変数が無いと黙って渡さなかったため。`env`の値は、書いた
+  ままプラグインに渡す。値に`${...}`があるプラグインは起動せず、`mcp_rs_status`
+  と`mcp-rs check`が、どの変数か（値は出さない）と移し方を示す（`${...}`の
+  文字のまま渡すと、APIキーの代わりに`${API_KEY}`の文字が渡るため）。APIキーは
+  `env`から消し、`mcp-rs plugin keyring set <name>`で資格情報ストアへ入れる。
+  秘密でない値は、値そのものを書く。WordPress・`[database]`・HTTPのAPIキーの
+  `${VAR}`は、これまでどおり使える
 
 ### Fixed
 
