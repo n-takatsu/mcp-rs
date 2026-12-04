@@ -96,7 +96,7 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
             "Review a post's SEO",
             "Check a post's title, slug, excerpt, headings and links, and suggest improvements. The post is changed only after you approve",
             vec![argument("post_id", "ID of the post to review", true)],
-            &["get_post", "check_post_structure"],
+            &["get_post", "check_post_structure", "get_abilities"],
         ),
         spec(
             "moderate_comments",
@@ -158,10 +158,10 @@ pub fn wordpress_prompt(
                 .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
             format!(
                 "Review the SEO of post {post_id} on my WordPress site.\n\n\
-                 1. Read it with get_post (format \"raw\"), and check its headings, links and images with check_post_structure.\n\
-                 2. Check the title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the excerpt used as the meta description (about 120 characters), the heading structure, internal links (broken or redirected ones, and other posts worth linking to), image alt text and readability.\n\
-                 3. List concrete improvements, with a proposed title, slug and excerpt.\n\n\
-                 Do not change the post. If I approve changes, make them with update_post and keep its status as it is.\n\n\
+                 1. Read it with get_post (format \"raw\"), and check its headings, links and images with check_post_structure. If the site has an SEO plugin, also read the post's SEO title, meta description and robots with the plugin's ability (get_abilities lists them; run read-only ones such as yoast-seo/get-post-seo-data or rank-math/get-post-seo-meta with get_ability_result).\n\
+                 2. Check the title and SEO title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the meta description or the excerpt used as one (about 120 characters), the heading structure, internal links (broken or redirected ones, and other posts worth linking to), image alt text and readability.\n\
+                 3. List concrete improvements, with a proposed title, slug, excerpt and meta description.\n\n\
+                 Do not change the post. If I approve changes, make them with update_post and keep its status as it is; change SEO plugin values with run_ability if the mcp-rs config allows it.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
             )
         }

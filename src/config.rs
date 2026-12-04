@@ -1394,6 +1394,13 @@ pub struct WordPressConfig {
     /// `post`・`page`だけにする（#684）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_types: Option<Vec<String>>,
+    /// `run_ability`で実行してよい、読むだけでないability（#885。例:
+    /// `["yoast-seo/update-post-seo-data"]`、名前空間ごとなら
+    /// `["yoast-seo/*"]`）。省略か空なら、読むだけのabilityだけを使う。
+    /// `sites`では、サイトで省くと`[handlers.wordpress]`のものを使い、
+    /// `[]`と書くと、そのサイトでは読むだけのものだけにする
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<Vec<String>>,
     /// ツールの`site`の引数を省いたときに使うサイトの名前（#640）。
     /// `[handlers.wordpress]`にだけ書く。使うサイトが1つなら省ける
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1443,6 +1450,7 @@ impl fmt::Debug for WordPressConfig {
             .field("keyring", &self.keyring)
             .field("upload_allowed_dirs", &self.upload_allowed_dirs)
             .field("post_types", &self.post_types)
+            .field("abilities", &self.abilities)
             .field("default_site", &self.default_site)
             .field("sites", &self.sites)
             .finish()
@@ -1500,6 +1508,7 @@ impl WordPressConfig {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         })
@@ -1676,7 +1685,7 @@ impl WordPressConfig {
     /// - `sites`が無ければ、`[handlers.wordpress]`の1つ（名前は`default`）
     /// - `sites`があれば、使うサイトを、既定のサイト、残りを名前の順に。
     ///   全サイト共通の設定（`timeout_seconds`・`rate_limit`・
-    ///   `upload_allowed_dirs`・`post_types`）は、サイトに無ければ
+    ///   `upload_allowed_dirs`・`post_types`・`abilities`）は、サイトに無ければ
     ///   `[handlers.wordpress]`のものを使う（`[]`と書いたサイトは受け継がない）。
     ///   使うサイトが2つ以上なら、`default_site`が要る
     ///
@@ -1714,6 +1723,9 @@ impl WordPressConfig {
             }
             if site.post_types.is_none() {
                 site.post_types = self.post_types.clone();
+            }
+            if site.abilities.is_none() {
+                site.abilities = self.abilities.clone();
             }
             list.push((name.clone(), site));
         }
@@ -2037,6 +2049,7 @@ fn apply_wordpress_env_overrides(
                 keyring: None,
                 upload_allowed_dirs: None,
                 post_types: None,
+                abilities: None,
                 default_site: None,
                 sites: Default::default(),
             });
@@ -2722,6 +2735,7 @@ impl McpConfig {
                     keyring: None,
                     upload_allowed_dirs: None,
                     post_types: None,
+                    abilities: None,
                     default_site: None,
                     sites: Default::default(),
                 }),
@@ -4408,6 +4422,7 @@ mod additional_tests {
             keyring: keyring.map(str::to_string),
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4455,6 +4470,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         });
@@ -4490,6 +4506,7 @@ mod additional_tests {
                 keyring: None,
                 upload_allowed_dirs: None,
                 post_types: None,
+                abilities: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -4508,6 +4525,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4527,6 +4545,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4559,6 +4578,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4601,6 +4621,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4628,6 +4649,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4651,6 +4673,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4675,6 +4698,7 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4787,12 +4811,14 @@ mod additional_tests {
 default_site = \"blog\"
              upload_allowed_dirs = [\"/shared\"]
 post_types = [\"product\"]
+abilities = [\"yoast-seo/*\"]
              [sites.blog]
 url = \"https://blog.example.com\"
              [sites.shop]
 url = \"https://shop.example.com\"
              upload_allowed_dirs = []
 post_types = []
+abilities = []
 ",
         );
         let list = config.site_list().unwrap();
@@ -4800,6 +4826,12 @@ post_types = []
         assert_eq!(list[1].0, "shop");
         assert_eq!(shop.upload_allowed_dirs.as_deref(), Some(&[][..]));
         assert_eq!(shop.post_types.as_deref(), Some(&[][..]));
+        // 実行してよいabilityも、同じく受け継ぐ（#885）
+        assert_eq!(shop.abilities.as_deref(), Some(&[][..]));
+        assert_eq!(
+            blog.abilities.as_deref(),
+            Some(&["yoast-seo/*".to_string()][..])
+        );
         assert_eq!(
             blog.upload_allowed_dirs.as_deref(),
             Some(&["/shared".to_string()][..])

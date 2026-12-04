@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WordPressのAbilities API（`wp-abilities/v1`。WordPress 6.9から）を使う
+  ツールを足した（#885、#783）。本体とプラグインが登録したability
+  （できること）を、プラグインごとのツールを作らずに使える。
+  - `get_abilities`で、abilityの一覧（種類が読むだけ・変える・壊す、の
+    どれか、どのツールで実行するか）と、1つのabilityの入力・出力の
+    Schemaを返す
+  - `get_ability_result`で、読むだけのabilityを実行する（`GET`。入力は
+    `input[...]`の問い合わせ）。`@read_only`のAPIキーでも使える
+  - `run_ability`で、データを変えるabilityを実行する（`POST`、壊すかつ
+    何度でも同じ結果のものは`DELETE`）。設定の`abilities`（名前か、末尾の
+    `*`で始まりの一致）で許したものだけを実行する。`sites`では、
+    `post_types`と同じく受け継ぐ
+  - これで、Yoast SEOの記事のSEOタイトル・メタディスクリプション・
+    noindex等の読み書き（`yoast-seo/get-post-seo-data`・
+    `yoast-seo/update-post-seo-data`）、Rank MathのSEOの値の読み取り
+    （`rank-math/get-post-seo-meta`）ができる
+  - `create_post`の`meta`で、WordPressが保存しなかった（REST APIに登録
+    されていない）メタを、結果で知らせる
+  - プロンプト`review_post_seo`で、SEOプラグインの値もabilityで読ませる
 - SEOの見直しに使う道具を足した（#783）。
   - ツール`check_post_structure`で、記事の見出し（`h1`〜`h6`）・リンク・
     画像を、サイトに表示されるHTMLから取り出す。サイトの中へのリンクは、

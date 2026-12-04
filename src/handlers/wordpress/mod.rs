@@ -26,6 +26,7 @@ use crate::security::{
     AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter, SecureCredentials,
 };
 
+mod abilities;
 mod blocks;
 mod client;
 mod comments;
@@ -52,6 +53,7 @@ mod tool_definitions;
 mod types;
 mod upload;
 
+use self::abilities::*;
 use self::blocks::*;
 use self::client::*;
 use self::comments::*;
@@ -118,7 +120,7 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
 /// （`create_*`/`update_*`/`delete_*`/`upload_*`/`set_*`/`restore_*`/`replace_*`）に合わせており、
 /// 新規ツール追加時も個別対応なしに自動的に監査ログ対象へ含まれる。
 const MUTATING_TOOL_PREFIXES: &[&str] = &[
-    "create_", "update_", "delete_", "upload_", "set_", "restore_", "replace_",
+    "create_", "update_", "delete_", "upload_", "set_", "restore_", "replace_", "run_",
 ];
 
 /// ツール名が変更系（WordPress側の状態を変更する）かどうかを判定する。
@@ -342,6 +344,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "check_social_preview"
         | "check_post_structure" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
+        // abilityの名前（#885）
+        "get_ability_result" | "run_ability" => "name",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
         "update_category" | "delete_category" => "category_id",
@@ -389,6 +393,8 @@ pub struct WordPressHandler {
     show_upload_dirs: bool,
     /// `post`・`page`のほかに使ってよいカスタム投稿タイプ（#642）
     allowed_post_types: Arc<Vec<String>>,
+    /// `run_ability`で実行してよい、読むだけでないability（#885）
+    allowed_abilities: Arc<Vec<String>>,
     /// カスタム投稿タイプのREST APIの場所（`rest_base`）。サイトに1回だけ聞く
     type_endpoints: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
 }
@@ -528,6 +534,11 @@ impl WordPressHandler {
             }
         }
 
+        let allowed_abilities = config.abilities.clone().unwrap_or_default();
+        for pattern in &allowed_abilities {
+            check_ability_pattern(pattern)?;
+        }
+
         Ok(Self {
             client,
             base_url: config.url.clone(),
@@ -539,6 +550,7 @@ impl WordPressHandler {
             upload_allowed_dirs: Arc::new(upload_allowed_dirs),
             show_upload_dirs: false,
             allowed_post_types: Arc::new(allowed_post_types),
+            allowed_abilities: Arc::new(allowed_abilities),
             type_endpoints: Default::default(),
         })
     }
@@ -852,6 +864,7 @@ mod tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -885,6 +898,7 @@ mod tests {
                 keyring: None,
                 upload_allowed_dirs: None,
                 post_types: None,
+                abilities: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -915,6 +929,7 @@ mod tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -936,6 +951,7 @@ mod tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -964,6 +980,7 @@ mod tests {
                 keyring: None,
                 upload_allowed_dirs: None,
                 post_types: None,
+                abilities: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -1477,6 +1494,22 @@ mod tests {
         }
     }
 
+    /// 実行してよいabilityの名前の誤りは、起動の時に断る（#885）
+    #[test]
+    fn test_try_new_rejects_bad_abilities() {
+        let config = |pattern: &str| -> WordPressConfig {
+            toml::from_str(&format!(
+                "url = \"https://example.com\"\nenabled = true\nusername = \"u\"\npassword = \"p\"\nabilities = [\"{pattern}\"]\n"
+            ))
+            .unwrap()
+        };
+        for pattern in ["*", "yoast-seo", "Yoast/x"] {
+            let err = WordPressHandler::try_new(config(pattern)).unwrap_err();
+            assert!(err.contains("is not an ability name"), "{pattern}: {err}");
+        }
+        assert!(WordPressHandler::try_new(config("yoast-seo/*")).is_ok());
+    }
+
     // ---- #644: リソースのテンプレート ----
 
     /// サイトのURLの問い合わせ・フラグメントは断る。サブディレクトリはよい
@@ -1494,6 +1527,7 @@ mod tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
             default_site: None,
             sites: Default::default(),
         };

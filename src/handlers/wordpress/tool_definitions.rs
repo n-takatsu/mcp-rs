@@ -145,6 +145,68 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "get_abilities".to_string(),
+            title: Some("List the site's abilities".to_string()),
+            description: "List the abilities that WordPress and its plugins offer through the Abilities API (WordPress 6.9 and later), such as reading or changing a post's SEO data with Yoast SEO, or a site audit with Rank Math. Each has its name, label, category, kind (read-only, changes data, or destructive) and which tool runs it. With name, returns one ability's description and its input and output schema: read it before running the ability. Run read-only abilities with get_ability_result, and the others with run_ability, only if the mcp-rs config allows them.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "One ability's name, e.g. 'yoast-seo/get-post-seo-data' (optional): returns its input and output schema"
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Only abilities in this category (optional)"
+                    },
+                    "namespace": {
+                        "type": "string",
+                        "description": "Only abilities of this plugin, e.g. 'yoast-seo' or 'rank-math' (optional)"
+                    }
+                },
+                "required": []
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_ability_result".to_string(),
+            title: Some("Run a read-only ability".to_string()),
+            description: "Run a read-only ability of the WordPress Abilities API and return its result, for example 'yoast-seo/get-post-seo-data' or 'rank-math/get-post-seo-meta' with input {\"post_id\": 123} to read a post's SEO title, meta description, robots and social media values. Changes nothing. Use get_abilities to find abilities and read their input schema. Abilities that change data are refused here: use run_ability.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The ability's name, e.g. 'yoast-seo/get-post-seo-data'"
+                    },
+                    "input": {
+                        "description": "The ability's input, as its input schema says (get_abilities with name), usually an object such as {\"post_id\": 123}. Omit it for an ability without input"
+                    }
+                },
+                "required": ["name"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "run_ability".to_string(),
+            title: Some("Run an ability that changes data".to_string()),
+            description: "Run an ability of the WordPress Abilities API that changes data, for example 'yoast-seo/update-post-seo-data' to set a post's SEO title, meta description or noindex. Only abilities listed in abilities in the mcp-rs config can be run; get_abilities shows which. Read the ability's input schema with get_abilities first, and confirm the change with the user. Read-only abilities are refused here: use get_ability_result.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The ability's name, e.g. 'yoast-seo/update-post-seo-data'"
+                    },
+                    "input": {
+                        "description": "The ability's input, as its input schema says (get_abilities with name), e.g. {\"post_id\": 123, \"meta_description\": \"...\"}"
+                    }
+                },
+                "required": ["name"]
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "check_post_structure".to_string(),
             title: Some("Check a post's headings, links and images".to_string()),
             description: "Check the structure of a post, page or custom post type item for SEO, as its content is shown on the site. Changes nothing. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested. At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
@@ -228,7 +290,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "meta": {
                         "type": "object",
-                        "description": "Meta fields for SEO (e.g., _yoast_wpseo_metadesc, _yoast_wpseo_meta-robots-noindex, _yoast_wpseo_meta-robots-nofollow)",
+                        "description": "Meta fields to set (optional). WordPress saves only meta registered in its REST API and silently drops the rest; the result lists any that were not saved. Yoast SEO 29 registers its fields (e.g. _yoast_wpseo_metadesc, _yoast_wpseo_meta-robots-noindex). For SEO plugin values, the plugin's abilities (get_abilities) are more reliable",
                         "additionalProperties": {"type": "string"}
                     },
                     "slug": {

@@ -18,6 +18,7 @@ pub(super) fn rate_limited_handler(rate_limit: RateLimitConfig) -> WordPressHand
         keyring: None,
         upload_allowed_dirs: None,
         post_types: None,
+        abilities: None,
         default_site: None,
         sites: Default::default(),
     };
@@ -54,6 +55,7 @@ pub(super) fn handler_with_upload_dirs(dirs: &[&Path]) -> WordPressHandler {
                 .collect(),
         ),
         post_types: None,
+        abilities: None,
         default_site: None,
         sites: Default::default(),
     };
@@ -251,6 +253,7 @@ pub(super) fn handler_for_local_server(base_url: String) -> WordPressHandler {
         upload_allowed_dirs: Arc::new(Vec::new()),
         show_upload_dirs: false,
         allowed_post_types: Arc::new(vec!["product".to_string()]),
+        allowed_abilities: Arc::new(vec!["demo/allowed-*".to_string(), "other/*".to_string()]),
         type_endpoints: Default::default(),
     }
 }

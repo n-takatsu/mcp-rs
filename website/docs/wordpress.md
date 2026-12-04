@@ -41,6 +41,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Bulk Replace**: Replace a text in the content of many posts at once, after a dry run (`replace_in_posts`; v0.33.0 and later)
 - **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
 - **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
+- **Abilities API**: List and run the abilities that WordPress and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as SEO plugin values (v0.33.0 and later). See [Abilities API](#abilities)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
 ## 🖼️ Media Management
@@ -145,8 +146,8 @@ keyring = "shop"
 ```
 
 - **Tools**: the tools stay the same (the number of tools does not grow). Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default
-- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs` and `post_types` apply to every site that does not set its own. A site with `upload_allowed_dirs = []` or `post_types = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
-- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs` and `post_types`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
+- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types` and `abilities` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []` or `abilities = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
+- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types` and `abilities`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
 - **Credentials**: each site has its own, preferably a dedicated user with an Application Password on that site. Store them with `mcp-rs wordpress-keyring set <name>` for each site
 - **Rate limit and audit log**: each site has its own rate limit. The audit log records the site's URL with each tool call
 - `mcp-rs check` checks each site, and `mcp_rs_status` lists them. `mcp-rs uninstall` offers to delete each site's entry in the OS credential store
@@ -228,7 +229,7 @@ From v0.33.0, this one tool replaces `create_advanced_post`, `create_post_with_c
 - `categories` (array of IDs, optional): Category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
 - `tags` (array of IDs, optional): Tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
 - `featured_media_id` (number, optional): Featured image media ID, from `upload_media` or `get_media`. If WordPress does not set it (for example, the ID does not exist), the item is still created: the result says so and gives the ID. Do not create it again; check the media ID and use `set_featured_image`
-- `meta` (object, optional): Meta fields for SEO (e.g., Yoast SEO fields)
+- `meta` (object, optional): Meta fields to set. WordPress saves only meta registered in its REST API and silently drops the rest; from v0.33.0 the result lists the meta that were not saved. Yoast SEO 29 registers its fields (`_yoast_wpseo_metadesc` and others), but older versions and other plugins may not. For SEO plugin values, use the plugin's abilities (see [Abilities API](#abilities))
 - `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
 - `excerpt` (string, optional): A short summary of the post, shown in post lists and often used as the meta description. If omitted, WordPress makes one from the content (v0.30.0 and later). Posts and pages keep it. Custom post types without excerpt support do not: WordPress ignores it, and the result says that the excerpt was not saved. The item is still created, so do not create it again
 
@@ -602,6 +603,44 @@ Warnings:
 ```
 
 **Images without alt text in the media library.** `get_media` with `missing_alt: true` lists the images whose alt text is empty. Set it with `update_media` (`alt_text`). This does not change images already in posts: the block editor copies the alt text into the post when the image is inserted, so fix those in the post (`check_post_structure` lists them).
+
+### Abilities API {#abilities}
+
+From WordPress 6.9, WordPress and its plugins register *abilities*: things they can do, each with a name such as `yoast-seo/get-post-seo-data`, a description, an input and output schema, and whether it only reads, changes data, or is destructive. From v0.33.0, mcp-rs uses them through the REST API (`wp-abilities/v1`), so the AI can use what a plugin offers without a tool written for that plugin. For example, on a site with Yoast SEO 29 and Rank Math:
+
+| Ability | What it does |
+|---|---|
+| `yoast-seo/get-post-seo-data` | Reads a post's SEO title, meta description, focus keyphrase, canonical, robots (noindex and others), Open Graph and X values, both as stored and as output |
+| `yoast-seo/update-post-seo-data` | Changes those values for one post (only the fields given; an empty value clears one) |
+| `rank-math/get-post-seo-meta` | Reads a post's Rank Math title, description, focus keyword, robots, canonical, Open Graph and X values, and SEO score |
+| `rank-math/audit-site-seo` | Runs Rank Math's site SEO audit |
+
+Which abilities exist depends on the site's WordPress and plugins, and on what the credentials may do.
+
+- **`get_abilities`**: Lists the abilities: name, label, category, kind (`read-only`, `changes data` or `destructive`) and the tool that runs it. `namespace` (for example `yoast-seo`) and `category` narrow the list. With `name`, it returns one ability's description and its input and output schema
+- **`get_ability_result`**: Runs a read-only ability and returns its result. Parameters: `name`, and `input` as the ability's input schema says, usually an object such as `{"post_id": 123}`. It refuses abilities that are not read-only
+- **`run_ability`**: Runs an ability that changes data, with the same parameters. It runs only the abilities listed in `abilities` in the config, and refuses read-only ones (use `get_ability_result`)
+
+```toml
+[handlers.wordpress]
+# Abilities that run_ability may run. A name, or a prefix ending with *
+abilities = ["yoast-seo/update-post-seo-data"]
+# or all the abilities of a plugin:
+# abilities = ["yoast-seo/*"]
+```
+
+- Without `abilities`, only read-only abilities can be run. mcp-rs treats an ability as read-only only when it says so (`readonly: true`); one that does not say is treated as one that changes data
+- `get_ability_result` is read-only, so an API key or access token limited to `@read_only` can use it. `run_ability` is not
+- WordPress still checks the credentials: an ability runs only if the WordPress user may do what it does (for example, editing the post)
+- Long results are cut at 100,000 characters
+- On a site without the Abilities API (WordPress 6.8 and earlier), the tools return an error that says so
+
+```json
+{
+  "tool": "get_ability_result",
+  "arguments": { "name": "yoast-seo/get-post-seo-data", "input": { "post_id": 123 } }
+}
+```
 
 ## Media Management
 

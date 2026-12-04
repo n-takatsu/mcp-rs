@@ -265,6 +265,28 @@ pub(super) fn with_allowed_post_types(tool: &mut Tool, allowed: &[String]) {
     );
 }
 
+/// `create_post`の`meta`で、WordPressが保存しなかった名前を知らせる（#783）。
+/// REST APIに登録されていないメタ（`_`で始まるもの等）は、WordPressが黙って
+/// 捨て、応答の`meta`にも無い。応答に`meta`が無ければ、確かめられないので
+/// 何も言わない
+pub(super) fn unsaved_meta_note(sent: &[String], post: &WordPressPost) -> String {
+    let Some(saved) = post.extra.get("meta").and_then(|meta| meta.as_object()) else {
+        return String::new();
+    };
+    let unsaved: Vec<&str> = sent
+        .iter()
+        .filter(|key| !saved.contains_key(key.as_str()))
+        .map(String::as_str)
+        .collect();
+    if unsaved.is_empty() {
+        return String::new();
+    }
+    format!(
+        ". WordPress did not save the meta {}: it is not registered in the REST API on this site. The item is saved, so do not create it again. For SEO plugin values, use the plugin's abilities (get_abilities, e.g. yoast-seo/update-post-seo-data with run_ability)",
+        unsaved.join(", ")
+    )
+}
+
 impl WordPressHandler {
     /// 投稿の一覧。`status`が無ければ、公開済みの投稿だけ（WordPressの
     /// 既定）。`future`・`draft`等や`any`、カンマ区切りで、予約済み・下書き
@@ -793,6 +815,42 @@ mod tests {
         let text = post_content_for_display(&content, PostContentFormat::Text);
         assert_eq!(text.trim(), paragraph);
         assert!(text.chars().count() > 100);
+    }
+
+    /// 登録されていないメタは、WordPressが黙って捨てる。応答の`meta`に無い
+    /// 名前を知らせる（#783）
+    #[test]
+    fn test_unsaved_meta_note() {
+        let post = |meta: Option<serde_json::Value>| -> WordPressPost {
+            let mut json =
+                serde_json::json!({"id": 7, "status": "draft", "title": {"rendered": "t"}});
+            if let Some(meta) = meta {
+                json["meta"] = meta;
+            }
+            serde_json::from_value(json).unwrap()
+        };
+        let sent = vec![
+            "_yoast_wpseo_metadesc".to_string(),
+            "_unregistered".to_string(),
+        ];
+        let note = unsaved_meta_note(
+            &sent,
+            &post(Some(serde_json::json!({"_yoast_wpseo_metadesc": "x"}))),
+        );
+        assert!(
+            note.contains("did not save the meta _unregistered:"),
+            "{note}"
+        );
+        assert!(!note.contains("_yoast_wpseo_metadesc"), "{note}");
+        // 全部保存された・応答に`meta`が無い（確かめられない）なら、何も言わない
+        assert_eq!(
+            unsaved_meta_note(
+                &sent[..1],
+                &post(Some(serde_json::json!({"_yoast_wpseo_metadesc": "x"})))
+            ),
+            ""
+        );
+        assert_eq!(unsaved_meta_note(&sent, &post(None)), "");
     }
 
     /// 確かめるURL（#836）。公開した投稿は`link`、まだのものはプレビュー
@@ -2254,7 +2312,9 @@ mod tests {
             .await
             .unwrap();
         // 33個目は`check_social_preview`（#836）、34個目は`check_post_structure`（#783）
-        assert_eq!(tools.len(), 34);
+        // 35〜37個目は、Abilities APIの`get_abilities`・`get_ability_result`・
+        // `run_ability`（#885）
+        assert_eq!(tools.len(), 37);
         for old in [
             "get_categories",
             "get_tags",
