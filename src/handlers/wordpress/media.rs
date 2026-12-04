@@ -80,6 +80,17 @@ impl WordPressHandler {
         .await
     }
 
+    /// 画像だけの一覧（`media_type=image`。#783）
+    pub(super) async fn get_image_media(&self) -> Result<(Vec<WordPressMedia>, u64), McpError> {
+        self.fetch_all_pages(|page| {
+            format!(
+                "{}/wp-json/wp/v2/media?media_type=image&per_page=100&page={}",
+                self.base_url, page
+            )
+        })
+        .await
+    }
+
     /// Get a single media file by ID
     pub async fn get_media_item(&self, media_id: u64) -> Result<WordPressMedia, McpError> {
         let url = format!("{}/wp-json/wp/v2/media/{}", self.base_url, media_id);

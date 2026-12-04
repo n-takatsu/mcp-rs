@@ -37,6 +37,7 @@ mod image_prep;
 mod listing;
 mod markdown;
 mod media;
+mod post_structure;
 mod posts;
 mod replace;
 mod resources;
@@ -338,7 +339,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "get_post_blocks"
         | "update_post_block"
         | "restore_revision"
-        | "check_social_preview" => "post_id",
+        | "check_social_preview"
+        | "check_post_structure" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する

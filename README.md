@@ -15,7 +15,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 `mcp-rs` is an MCP server written in Rust. MCP clients such as Claude Desktop and Claude Code connect to it over STDIO, and other clients over HTTP. It offers:
 
-- 33 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
+- 34 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
 - Read-only tools for one PostgreSQL, MySQL, MariaDB, SQLite, Redis, or MongoDB database (writes only when allowed)
 - The tools of external MCP servers, started as plugins (child process, Docker container, or Kubernetes Job)
 - For HTTP mode: API key or OAuth 2.1 authentication, per-caller tool limits, TLS/mTLS, rate limiting, and an audit log
@@ -30,13 +30,13 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **Configuration**: One TOML file, with `${VAR}` for values from environment variables
 - **Status Tool**: `mcp_rs_status` shows the version, config file, log files, and what failed to start
 
-## **WordPress Integration (33 Tools)**
+## **WordPress Integration (34 Tools)**
 
 - **Posts & Pages Management**: Create, read (full editable source), update, and delete posts and pages, with SEO metadata and scheduling; list revisions and restore one
 - **Blocks and Markdown**: Read a post as editor blocks and change one block without sending the whole body; write posts in Markdown, converted to editor blocks
 - **Bulk Replace**: Replace a text (an old URL, a product name) in many posts at once, after a dry run that shows each place
 - **Checking Before Publishing**: Get a draft's preview URL, check the title, description and image that social media will show (`check_social_preview`), and draft announcements for each platform (the `announce_post` prompt)
-- **Checking Before Publishing**: Get a draft's preview URL, check the title, description and image that social media will show (`check_social_preview`), and draft announcements for each platform (the `announce_post` prompt)
+- **SEO Checks**: Check a post's headings, internal links (broken and redirected ones, and the post each goes to) and images without alt text (`check_post_structure`); list the images without alt text (`get_media` with `missing_alt`) and the posts not updated for a long time (`get_posts` with `modified_before`)
 - **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images. Shrink images and convert them to WebP before upload (`max_width`, `convert_to`)
 - **Categories & Tags Management**: Create, update, and delete, with hierarchical categories
 - **Comments**: List by status (awaiting moderation, spam and others), approve, mark as spam, reply, and delete

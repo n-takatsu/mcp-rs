@@ -2253,8 +2253,8 @@ mod tests {
             .list_tools()
             .await
             .unwrap();
-        // 33個目は`check_social_preview`（#836）
-        assert_eq!(tools.len(), 33);
+        // 33個目は`check_social_preview`（#836）、34個目は`check_post_structure`（#783）
+        assert_eq!(tools.len(), 34);
         for old in [
             "get_categories",
             "get_tags",

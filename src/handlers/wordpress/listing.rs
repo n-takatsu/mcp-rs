@@ -48,6 +48,10 @@ pub(super) struct PostListQuery {
     pub(super) after: Option<String>,
     /// この日時より前
     pub(super) before: Option<String>,
+    /// この日時より後に更新した（#783。長く更新していない記事を探す）
+    pub(super) modified_after: Option<String>,
+    /// この日時より前に更新した
+    pub(super) modified_before: Option<String>,
     pub(super) orderby: Option<String>,
     pub(super) order: Option<String>,
     pub(super) per_page: Option<u32>,
@@ -64,6 +68,8 @@ impl PostListQuery {
             || self.author.is_some()
             || self.after.is_some()
             || self.before.is_some()
+            || self.modified_after.is_some()
+            || self.modified_before.is_some()
             || self.orderby.is_some()
             || self.order.is_some()
             || self.per_page.is_some()
@@ -86,6 +92,8 @@ impl PostListQuery {
             ("author", self.author.map(|a| a.to_string())),
             ("after", self.after.clone()),
             ("before", self.before.clone()),
+            ("modified_after", self.modified_after.clone()),
+            ("modified_before", self.modified_before.clone()),
             ("orderby", self.orderby.clone()),
             ("order", self.order.clone()),
         ];
@@ -234,6 +242,8 @@ pub(super) fn post_list_query_arg(
         author: positive("author")?,
         after: datetime("after")?,
         before: datetime("before")?,
+        modified_after: datetime("modified_after")?,
+        modified_before: datetime("modified_before")?,
         orderby,
         order,
         per_page: per_page.map(|n| n as u32),
@@ -265,7 +275,7 @@ pub(super) fn list_result_text(
 }
 
 /// 投稿/固定ページの一覧を、各項目の要点（id・title・status・date・
-/// link・slug・抜粋）のみを含む簡潔なJSON配列にまとめる。
+/// modified・link・slug・抜粋）のみを含む簡潔なJSON配列にまとめる。
 /// 本文全体を含めないのは出力サイズを抑えるため；抜粋は文字境界を
 /// 跨がないよう安全に切り詰める。
 pub(super) fn summarize_posts(posts: &[WordPressPost]) -> Vec<serde_json::Value> {
@@ -283,6 +293,7 @@ pub(super) fn summarize_posts(posts: &[WordPressPost]) -> Vec<serde_json::Value>
                 "title": post.title.rendered,
                 "status": post.status,
                 "date": post.date,
+                "modified": post.modified,
                 "link": post.link,
                 "slug": post.slug.as_deref().map(decode_slug_for_display),
                 "excerpt": excerpt,
@@ -309,6 +320,14 @@ pub(super) fn summarize_media(media_items: &[WordPressMedia]) -> Vec<serde_json:
         .collect()
 }
 
+/// メディアにaltが無いか（空か空白だけ。#783）
+pub(super) fn media_has_no_alt(media: &WordPressMedia) -> bool {
+    media
+        .alt_text
+        .as_deref()
+        .is_none_or(|alt| alt.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,7 +340,7 @@ mod tests {
             date: Some("2026-01-01".to_string()),
             date_gmt: None,
             guid: None,
-            modified: None,
+            modified: Some("2026-03-01T10:00:00".to_string()),
             modified_gmt: None,
             slug: Some("%e3%83%86%e3%82%b9%e3%83%88".to_string()), // "テスト"
             status: "publish".to_string(),
@@ -355,9 +374,60 @@ mod tests {
         assert_eq!(item["id"], 328);
         assert_eq!(item["title"], "Test Post");
         assert_eq!(item["status"], "publish");
+        // 長く更新していない記事を探せるように、更新日も返す（#783）
+        assert_eq!(item["modified"], "2026-03-01T10:00:00");
         assert_eq!(item["link"], "https://example.com/test");
         assert_eq!(item["slug"], "テスト");
         assert!(item["excerpt"].as_str().unwrap().ends_with('…'));
+    }
+
+    /// `missing_alt`は、画像だけを読み、altの空のものを返す（#783）
+    #[tokio::test]
+    async fn test_get_media_missing_alt() {
+        let media = |id: u64, alt: &str| {
+            let mut media = sample_media_json(id);
+            media["alt_text"] = serde_json::json!(alt);
+            media
+        };
+        // 画像だけの一覧（media_type=image）にしか応えない
+        let base_url = spawn_routing_server(vec![(
+            "/wp-json/wp/v2/media?media_type=image&",
+            "200 OK",
+            serde_json::json!([media(1, "A cat"), media(2, ""), media(3, "  ")]).to_string(),
+        )])
+        .await;
+        let handler = handler_for_local_server(base_url);
+        let result = call_tool_with(
+            &handler,
+            "get_media",
+            serde_json::json!({"missing_alt": true}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(
+            text.starts_with("Found 2 images without alt text"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"id\": 2") && text.contains("\"id\": 3"),
+            "{text}"
+        );
+        assert!(!text.contains("\"id\": 1"), "{text}");
+        assert!(text.contains("update_media"), "{text}");
+
+        let refused = invalid_params_message(
+            call_tool_with(
+                &handler,
+                "get_media",
+                serde_json::json!({"missing_alt": "yes"}),
+            )
+            .await,
+        );
+        assert!(
+            refused.contains("missing_alt must be true or false"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -466,7 +536,29 @@ mod tests {
         assert_eq!(query.before.as_deref(), Some("2026-11-30T23:59:59"));
         assert_eq!((query.per_page, query.page), (Some(5), Some(2)));
 
+        // 長く更新していない記事を探す（#783）。1ページだけを読み、更新日で送る
+        let query = post_list_query_arg(
+            &list_args(serde_json::json!({"modified_before": "2025-12-01"})),
+            true,
+        )
+        .unwrap();
+        assert!(query.is_single_page());
+        assert_eq!(
+            query.query_string(),
+            "modified_before=2025-12-01T00%3A00%3A00"
+        );
+        let query = post_list_query_arg(
+            &list_args(serde_json::json!({"modified_after": "2026-01-01T09:00:00"})),
+            true,
+        )
+        .unwrap();
+        assert_eq!(query.modified_after.as_deref(), Some("2026-01-01T09:00:00"));
+
         for (bad, why) in [
+            (
+                serde_json::json!({"modified_before": "a year ago"}),
+                "ISO8601",
+            ),
             (serde_json::json!({"categories": [0]}), "positive integer"),
             (serde_json::json!({"categories": []}), "1 to 100"),
             (serde_json::json!({"author": -1}), "positive integer"),

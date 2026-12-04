@@ -41,6 +41,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Bulk Replace**: Replace a text in the content of many posts at once, after a dry run (`replace_in_posts`; v0.33.0 and later)
 - **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
 - **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
+- **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
 ## 🖼️ Media Management
 
@@ -161,7 +162,7 @@ With one site, `url` and the credentials can still be written directly in `[hand
 From v0.30.0, mcp-rs offers prompts: ready-made requests that you pick in the client (for example from the "+" menu in Claude Desktop) instead of typing them. They ask the AI to confirm with you before changing anything.
 
 - **Draft a blog post** (`draft_post`): give a topic and optional notes. The AI picks categories and tags from the site and creates a draft, without publishing it
-- **Review a post's SEO** (`review_post_seo`): give a post ID. The AI checks the title, slug, excerpt, headings and links and suggests changes, and changes the post only after you approve
+- **Review a post's SEO** (`review_post_seo`): give a post ID. The AI checks the title, slug, excerpt, headings and links (with `check_post_structure` from v0.33.0) and suggests changes, and changes the post only after you approve
 - **Moderate comments** (`moderate_comments`): optionally a post ID. The AI goes through the comments awaiting moderation and suggests what to do with each
 - **Draft social media posts for a post** (`announce_post`): give a post ID, and optionally the platforms (X, Bluesky, Threads and Facebook by default) and notes. The AI reads the post, checks it with `check_social_preview`, and writes one post for each platform within its length limit. It does not post anything (v0.33.0 and later)
 
@@ -482,16 +483,26 @@ Retrieve WordPress posts, pages or custom post type items. By default, only publ
 - `categories`, `tags` (arrays of IDs, optional): Only posts in any of these categories, or with any of these tags (`get_terms` lists the IDs). Refused for a custom post type without categories or tags on the site, because WordPress would ignore the filter and return the unfiltered list (v0.30.0 and later)
 - `author` (number, optional): Author user ID
 - `after`, `before` (string, optional): Only posts published after or before this date or date-time, in the site's time zone (`2026-11-01` or `2026-11-01T09:00:00`)
+- `modified_after`, `modified_before` (string, optional): Only posts last modified after or before this date or date-time, in the same form (v0.33.0 and later). Each item of the list also has its `modified` date-time
 - `orderby` (optional): `date` (default), `modified`, `title`, `id`, `slug`, `author`, or `relevance` (with `search`)
 - `order` (optional): `desc` (default) or `asc`
 - `per_page` (1-100), `page` (from 1) (optional)
 
-Without any of `search`, `categories`, `tags`, `author`, `after`, `before`, `orderby`, `order`, `per_page`, and `page`, `get_posts` returns all posts, up to 100 pages of 100 (10,000 posts). With more, it returns an error instead of a list that is missing posts: read them one page at a time with `per_page` and `page`, or narrow them down (v0.30.0 and later; up to v0.29.0, it returned the first 10,000 as if they were all). The full list is read 100 posts at a time, not as one snapshot: if posts are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or a post appears twice, but a post can still be missed in rare cases. With any of them (v0.29.0 and later), it reads only one page (20 posts unless `per_page` is given), and the first line shows the page and the total, for example `Found 3 posts (page 1 of 3, 3 per page; 8 in total)`. Use `page` for the next ones:
+Without any of `search`, `categories`, `tags`, `author`, `after`, `before`, `modified_after`, `modified_before`, `orderby`, `order`, `per_page`, and `page`, `get_posts` returns all posts, up to 100 pages of 100 (10,000 posts). With more, it returns an error instead of a list that is missing posts: read them one page at a time with `per_page` and `page`, or narrow them down (v0.30.0 and later; up to v0.29.0, it returned the first 10,000 as if they were all). The full list is read 100 posts at a time, not as one snapshot: if posts are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or a post appears twice, but a post can still be missed in rare cases. With any of them (v0.29.0 and later), it reads only one page (20 posts unless `per_page` is given), and the first line shows the page and the total, for example `Found 3 posts (page 1 of 3, 3 per page; 8 in total)`. Use `page` for the next ones:
 
 ```json
 {
   "tool": "get_posts",
   "arguments": { "search": "mcp-rs", "after": "2026-11-01", "per_page": 10 }
+}
+```
+
+To find posts not updated for a long time, list the posts last modified before a date, the oldest first:
+
+```json
+{
+  "tool": "get_posts",
+  "arguments": { "modified_before": "2025-12-01", "orderby": "modified", "order": "asc", "per_page": 50 }
 }
 ```
 
@@ -548,6 +559,49 @@ Warnings:
 ```
 
 **Announcements.** The prompt `announce_post` asks the AI to write posts announcing the post on social media, fitted to each platform's length limit (see [Prompts](#prompts)). It does not post them.
+
+### Checking headings, links and images {#post-structure}
+
+**`check_post_structure`** (v0.33.0 and later). Checks the structure of a post, page or custom post type item for SEO, in the HTML that the site shows. It changes nothing.
+
+- `post_id` (number): ID of the post or page
+- `post_type` (string, optional): `post` (default), `page`, or an allowed custom post type
+- `check_links` (boolean, optional): Request each link to this site (default `true`). `false` only lists the links
+
+The result has:
+
+- **Headings**: the `h1` to `h6` of the content, indented as an outline
+- **Internal links**: each link to this site (the site in `url`; `www.` or not, and `http://` or `https://`, count as the same site), with its text and status. mcp-rs requests each page once with `HEAD` (`GET` if the server refuses `HEAD`), without signing in, so a link to a draft shows as broken, as it does for readers. The status is `OK` with the post it goes to (from the `Link` header that WordPress sends, for example `posts 12`), `BROKEN` (404 or 410), a redirect, or another status. A redirect to another site is not followed. At most 50 different links are checked, 4 at a time, each for up to 10 seconds and 60 seconds in all
+- **External links**: links to other sites. They are only listed: mcp-rs sends no request to other sites
+- **Images**: the images without alt text (no `alt`, or an empty one)
+
+It warns about:
+
+- an `h1` in the content (the theme usually shows the title as the page's `h1`), a first heading below `h2`, a skipped level (`h2` followed by `h4`), and empty headings
+- broken links, redirected links, and links to this site with `http://` on an `https://` site
+- links without text, and images without alt text
+
+```
+Structure of post 123 (Status: publish): Building an MCP server in Rust
+Link: https://example.com/mcp-server/
+Headings (3):
+- h2 Setup
+- h2 Writing a tool
+    - h4 Testing
+Internal links (2):
+- https://example.com/rust-intro/ "Rust intro": OK (200), posts 45
+- https://example.com/old-page/ "the old guide": BROKEN (404)
+External links (1, not checked):
+- https://modelcontextprotocol.io/ "MCP"
+Images (2, 1 without alt text):
+- https://example.com/wp-content/uploads/diagram.png: no alt attribute
+Warnings:
+- h2 "Writing a tool" is followed by h4 "Testing", skipping a level: use h3 instead, so that the outline has no gaps.
+- 1 internal link(s) are broken: fix or remove them (update_post, or replace_in_posts for links in many posts).
+- 1 image(s) have no alt text: ...
+```
+
+**Images without alt text in the media library.** `get_media` with `missing_alt: true` lists the images whose alt text is empty. Set it with `update_media` (`alt_text`). This does not change images already in posts: the block editor copies the alt text into the post when the image is inserted, so fix those in the post (`check_post_structure` lists them).
 
 ## Media Management
 
@@ -629,7 +683,8 @@ A photo from a phone or camera is often several MB and over 4000 pixels on a sid
 
 Retrieve all WordPress media files.
 
-**Parameters:** None
+**Parameters:**
+- `missing_alt` (boolean, optional): List only the images whose alt text is empty (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
 ### `get_media_item`
 
