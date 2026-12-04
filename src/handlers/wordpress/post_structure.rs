@@ -20,13 +20,18 @@ const LINK_CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// 結果に並べる、種類ごとの項目の数の上限
 const MAX_LISTED_ITEMS: usize = 100;
 
+/// 開始タグの属性の部分。引用符の中の`>`では終わらない（PR #884のレビュー）
+const TAG_ATTRS: &str = r#"((?:[^>"']|"[^"]*"|'[^']*')*)"#;
 static HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<h([1-6])\b[^>]*>(.*?)</h[1-6]\s*>").expect("static regex is valid")
+    Regex::new(&format!(r"(?is)<h([1-6])\b{TAG_ATTRS}>(.*?)</h[1-6]\s*>"))
+        .expect("static regex is valid")
 });
-static LINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a\s*>").expect("static regex is valid"));
-static IMG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<img\b([^>]*)>").expect("static regex is valid"));
+static LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?is)<a\b{TAG_ATTRS}>(.*?)</a\s*>")).expect("static regex is valid")
+});
+static IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?is)<img\b{TAG_ATTRS}>")).expect("static regex is valid")
+});
 static ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)([a-z_:][-a-z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"#)
         .expect("static regex is valid")
@@ -169,7 +174,7 @@ fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
     for caps in HEADING_RE.captures_iter(&html) {
         structure.headings.push(Heading {
             level: caps[1].parse().unwrap_or(1),
-            text: element_text(&caps[2]),
+            text: element_text(&caps[3]),
         });
     }
     for caps in LINK_RE.captures_iter(&html) {
@@ -197,6 +202,10 @@ fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
             continue;
         }
         url.set_fragment(None);
+        // URLの中の利用者名・パスワードは使わない（確かめるときに、Basic認証
+        // として送らない。PR #884のレビュー）
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
         let mut text = element_text(&caps[2]);
         if text.is_empty() {
             // 画像だけのリンクは、画像のaltを文字にする
@@ -581,16 +590,22 @@ fn link_check_client(site: &url::Url) -> Result<Client, McpError> {
 /// サーバーには`GET`で送り直す（本文は読まない）
 async fn check_link(client: &Client, url: &str) -> LinkStatus {
     let send = |method: reqwest::Method| client.request(method, url).send();
-    let response = match send(reqwest::Method::HEAD).await {
-        Ok(response) if matches!(response.status().as_u16(), 405 | 501) => {
-            send(reqwest::Method::GET).await
+    // `HEAD`から`GET`に切り替えても、合わせて`LINK_CHECK_TIMEOUT`まで
+    // （PR #884のレビュー）
+    let response = tokio::time::timeout(LINK_CHECK_TIMEOUT, async {
+        match send(reqwest::Method::HEAD).await {
+            Ok(response) if matches!(response.status().as_u16(), 405 | 501) => {
+                send(reqwest::Method::GET).await
+            }
+            other => other,
         }
-        other => other,
-    };
+    })
+    .await;
     let response = match response {
-        Ok(response) => response,
-        Err(e) if e.is_timeout() => return LinkStatus::Failed("timed out".to_string()),
-        Err(e) => return LinkStatus::Failed(e.without_url().to_string()),
+        Ok(Ok(response)) => response,
+        Err(_) => return LinkStatus::Failed("timed out".to_string()),
+        Ok(Err(e)) if e.is_timeout() => return LinkStatus::Failed("timed out".to_string()),
+        Ok(Err(e)) => return LinkStatus::Failed(e.without_url().to_string()),
     };
     let status = response.status().as_u16();
     match status {
@@ -684,6 +699,21 @@ impl WordPressHandler {
         check_links: bool,
     ) -> Result<String, McpError> {
         let post = self.get_post(post_id, post_type, false).await?;
+        // 本文が返らなければ、空の本文として確かめない（PR #884のレビュー）
+        let unreadable = match &post.content {
+            None => {
+                Some("WordPress did not return its content (the post type may have no content)")
+            }
+            Some(content) if content.protected && content.rendered.trim().is_empty() => Some(
+                "it is password protected, and WordPress hid its content from these credentials",
+            ),
+            Some(_) => None,
+        };
+        if let Some(reason) = unreadable {
+            return Err(McpError::ExternalApi(format!(
+                "Cannot check the structure of {post_type} {post_id}: {reason}."
+            )));
+        }
         let html = post
             .content
             .as_ref()
@@ -755,6 +785,7 @@ mod tests {
 <h4>Deep</h4>
 <a href="https://example.com/img/"><img src="a.png" alt="A cat"></a>
 <a href="https://example.com/icon/"><img src="/icon.svg" alt=""></a>
+<a title="a > b" href="https://user:secret@example.com/quoted/">Quoted</a>
 <img src="data:image/gif;base64,AAA" data-src="https://example.com/b.jpg" alt="">
 <img src="https://example.com/c.jpg">
 <script>var s = "<a href='/x/'>x</a>";</script>
@@ -782,7 +813,8 @@ mod tests {
                 "https://example.com/?p=12&x=1",
                 "https://other.example/",
                 "https://example.com/img/",
-                "https://example.com/icon/"
+                "https://example.com/icon/",
+                "https://example.com/quoted/"
             ]
         );
         // altの空の画像だけのリンクは、文字の無いリンク
@@ -955,6 +987,50 @@ mod tests {
             }
         });
         base_url
+    }
+
+    /// 本文が返らない・パスワードで隠されたときは、空の本文として確かめない
+    /// （PR #884のレビュー）
+    #[tokio::test]
+    async fn test_unreadable_content_is_not_checked_as_empty() {
+        let post = |id: u64, content: Option<serde_json::Value>| {
+            let mut post = serde_json::json!({
+                "id": id,
+                "status": "publish",
+                "type": "post",
+                "link": "https://example.com/?p=1",
+                "title": {"rendered": "T"}
+            });
+            if let Some(content) = content {
+                post["content"] = content;
+            }
+            post.to_string()
+        };
+        let base_url = spawn_routing_server(vec![
+            ("/wp-json/wp/v2/posts/1", "200 OK", post(1, None)),
+            (
+                "/wp-json/wp/v2/posts/2",
+                "200 OK",
+                post(
+                    2,
+                    Some(serde_json::json!({"rendered": "", "protected": true})),
+                ),
+            ),
+        ])
+        .await;
+        let handler = handler_for_local_server(base_url);
+        for (id, why) in [(1, "did not return its content"), (2, "password protected")] {
+            let result = call_tool_with(
+                &handler,
+                "check_post_structure",
+                serde_json::json!({"post_id": id}),
+            )
+            .await;
+            match result {
+                Err(McpError::ExternalApi(msg)) => assert!(msg.contains(why), "{msg}"),
+                other => panic!("{id}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
