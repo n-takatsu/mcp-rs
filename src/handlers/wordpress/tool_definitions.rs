@@ -23,7 +23,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_posts".to_string(),
             title: Some("List posts".to_string()),
-            description: "List WordPress posts, pages (post_type 'page') or the items of an allowed custom post type, published ones by default. Use search, categories, tags, author, after and before to narrow them, and get_post to read one item's full content. post_type 'all' lists every published post and page at once (at most 10,000 of each), for an overview of the whole site, and takes no other argument. Any argument other than status (search, a filter, sorting, per_page or page) makes it return one page and the total. With none of them, or with status alone, it returns all posts, but at most 10,000, without the total; on larger sites pass page and per_page and read page after page. The full list is read 100 items at a time, not as one snapshot: if items are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or an item appears twice, but an item can still be missed in rare cases. Each item has its ID, title, status, date, link, slug and excerpt.".to_string(),
+            description: "List WordPress posts, pages (post_type 'page') or the items of an allowed custom post type, published ones by default. Use search, categories, tags, author, after and before (publish date), and modified_after and modified_before (last modified date) to narrow them, and get_post to read one item's full content. post_type 'all' lists every published post and page at once (at most 10,000 of each), for an overview of the whole site, and takes no other argument. Any argument other than status (search, a filter, sorting, per_page or page) makes it return one page and the total. With none of them, or with status alone, it returns all posts, but at most 10,000, without the total; on larger sites pass page and per_page and read page after page. The full list is read 100 items at a time, not as one snapshot: if items are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or an item appears twice, but an item can still be missed in rare cases. Each item has its ID, title, status, date, last modified date, link, slug and excerpt.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -62,6 +62,14 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "before": {
                         "type": "string",
                         "description": "Only items published before this date or date-time (optional)"
+                    },
+                    "modified_after": {
+                        "type": "string",
+                        "description": "Only items last modified after this date or date-time, ISO8601 in the site's time zone (optional)"
+                    },
+                    "modified_before": {
+                        "type": "string",
+                        "description": "Only items last modified before this date or date-time (optional). To find posts not updated for a long time, use it with orderby 'modified' and order 'asc'"
                     },
                     "orderby": {
                         "type": "string",
@@ -130,6 +138,33 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                         "enum": ["post", "page"],
                         "description": "Content type. Defaults to 'post'.",
                         "default": "post"
+                    }
+                },
+                "required": ["post_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "check_post_structure".to_string(),
+            title: Some("Check a post's headings, links and images".to_string()),
+            description: "Check the structure of a post, page or custom post type item for SEO, as its content is shown on the site. Changes nothing. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested. At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "number",
+                        "description": "Post or page ID to check"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "enum": ["post", "page"],
+                        "description": "Content type. Defaults to 'post'.",
+                        "default": "post"
+                    },
+                    "check_links": {
+                        "type": "boolean",
+                        "description": "Request each link to this site to find broken and redirected links (default true). false only lists the links",
+                        "default": true
                     }
                 },
                 "required": ["post_id"]
@@ -763,10 +798,16 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_media".to_string(),
             title: Some("List media files".to_string()),
-            description: "List the files in the WordPress media library (at most 10,000): ID, title, MIME type, URL, alt text and date, with the total number of files. Use get_media_item for one file, update_media to change its title, alt text or caption, and the ID as featured_media_id or with set_featured_image.".to_string(),
+            description: "List the files in the WordPress media library (at most 10,000): ID, title, MIME type, URL, alt text and date, with the total number of files. With missing_alt, list only the images without alt text, to fix them with update_media. Use get_media_item for one file, update_media to change its title, alt text or caption, and the ID as featured_media_id or with set_featured_image.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "missing_alt": {
+                        "type": "boolean",
+                        "description": "List only the images whose alt text is empty (optional, default false). Alt text describes the image for screen readers and search engines",
+                        "default": false
+                    }
+                },
                 "required": []
             }),
             ..Default::default()

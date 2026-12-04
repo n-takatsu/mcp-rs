@@ -96,7 +96,7 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
             "Review a post's SEO",
             "Check a post's title, slug, excerpt, headings and links, and suggest improvements. The post is changed only after you approve",
             vec![argument("post_id", "ID of the post to review", true)],
-            &["get_post"],
+            &["get_post", "check_post_structure"],
         ),
         spec(
             "moderate_comments",
@@ -158,8 +158,8 @@ pub fn wordpress_prompt(
                 .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
             format!(
                 "Review the SEO of post {post_id} on my WordPress site.\n\n\
-                 1. Read it with get_post (format \"raw\").\n\
-                 2. Check the title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the excerpt used as the meta description (about 120 characters), the heading structure, internal links, image alt text and readability.\n\
+                 1. Read it with get_post (format \"raw\"), and check its headings, links and images with check_post_structure.\n\
+                 2. Check the title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the excerpt used as the meta description (about 120 characters), the heading structure, internal links (broken or redirected ones, and other posts worth linking to), image alt text and readability.\n\
                  3. List concrete improvements, with a proposed title, slug and excerpt.\n\n\
                  Do not change the post. If I approve changes, make them with update_post and keep its status as it is.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
@@ -273,6 +273,8 @@ mod tests {
     fn test_review_post_seo_needs_a_post_id() {
         let result = wordpress_prompt("review_post_seo", &args(&[("post_id", "483")])).unwrap();
         assert!(text(&result).starts_with("Review the SEO of post 483"));
+        // 見出し・リンク・画像は、check_post_structureで確かめる（#783）
+        assert!(text(&result).contains("check_post_structure"));
         for value in ["abc", "0", "-1"] {
             let err =
                 wordpress_prompt("review_post_seo", &args(&[("post_id", value)])).unwrap_err();

@@ -342,6 +342,35 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "check_post_structure" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = args
+                    .get("post_id")
+                    .and_then(positive_integer_id)
+                    .ok_or_else(|| {
+                        McpError::InvalidParams("post_id must be a positive integer".to_string())
+                    })?;
+                let post_type = args
+                    .get("post_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("post");
+                let check_links = match args.get("check_links") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "check_links must be true or false".to_string(),
+                        ))
+                    }
+                };
+                let text = self
+                    .check_post_structure(post_id, post_type, check_links)
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "create_post" => {
                 let args = params.arguments.unwrap_or_default();
                 let title = args
@@ -642,18 +671,44 @@ impl WordPressHandler {
                 }))
             }
             "get_media" => {
-                let (media_list, total_from_header) = self.get_media().await?;
-                let summary = summarize_media(&media_list);
+                let args = params.arguments.unwrap_or_default();
+                // altの無い画像だけ（#783）
+                let missing_alt = match args.get("missing_alt") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "missing_alt must be true or false".to_string(),
+                        ))
+                    }
+                };
+                let (media_list, total_from_header) = if missing_alt {
+                    self.get_image_media().await?
+                } else {
+                    self.get_media().await?
+                };
+                let text = if missing_alt {
+                    let images = media_list.len();
+                    let without_alt: Vec<WordPressMedia> =
+                        media_list.into_iter().filter(media_has_no_alt).collect();
+                    format!(
+                        "Found {} images without alt text, of {} images:\n{}\nSet the alt text with update_media (alt_text): describe what the image shows, and leave it empty only for decorative images. This does not change images already in posts: each image in a post keeps the alt text it was inserted with. check_post_structure lists the images without alt text in a post.",
+                        without_alt.len(),
+                        images,
+                        serde_json::to_string_pretty(&summarize_media(&without_alt))
+                            .unwrap_or_else(|_| "Failed to serialize media".to_string())
+                    )
+                } else {
+                    format!(
+                        "Found {} media files (X-WP-Total: {}):\n{}",
+                        media_list.len(),
+                        total_from_header,
+                        serde_json::to_string_pretty(&summarize_media(&media_list))
+                            .unwrap_or_else(|_| "Failed to serialize media".to_string())
+                    )
+                };
                 Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Found {} media files (X-WP-Total: {}):\n{}",
-                            media_list.len(),
-                            total_from_header,
-                            serde_json::to_string_pretty(&summary)
-                                .unwrap_or_else(|_| "Failed to serialize media".to_string())
-                        )
-                    }],
+                    "content": [{"type": "text", "text": text}],
                     "isError": false
                 }))
             }

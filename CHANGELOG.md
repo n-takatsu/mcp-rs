@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- SEOの見直しに使う道具を足した（#783）。
+  - ツール`check_post_structure`で、記事の見出し（`h1`〜`h6`）・リンク・
+    画像を、サイトに表示されるHTMLから取り出す。サイトの中へのリンクは、
+    サインインせずに`HEAD`で1回ずつ読み、切れたリンク（404・410）・転送
+    されるリンク・リンク先の投稿（WordPressが付ける`Link`ヘッダー）を示す。
+    サイトの外へのリンクは並べるだけで、要求を送らない（サイトの外への転送も
+    追わない）。確かめるのは50件まで、同時に4件。本文の`h1`・見出しの
+    段の飛び・空の見出し・文字の無いリンク・altの無い画像を警告する
+  - `get_media`の`missing_alt`で、altの空の画像だけを並べる
+  - `get_posts`の`modified_after`・`modified_before`で、更新日で絞り込む。
+    一覧の各項目に、更新日（`modified`）を添える。長く更新していない記事を
+    探すのに使う
+  - プロンプト`review_post_seo`で、`check_post_structure`も使わせる
 - 公開の前に確かめる道具を足した（#836）。
   - `get_post`・`create_post`・`update_post`の結果に、記事のURLを添える。
     公開していない記事（下書き・予約・レビュー待ち・非公開）には、
