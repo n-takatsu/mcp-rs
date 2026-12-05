@@ -1401,6 +1401,13 @@ pub struct WordPressConfig {
     /// `[]`と書くと、そのサイトでは読むだけのものだけにする
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abilities: Option<Vec<String>>,
+    /// 汎用のRESTツール（`get_rest_data`・`run_rest_request`）で使ってよい、
+    /// プラグインのREST APIの名前空間と、そのメソッド（#788。例:
+    /// `[{ namespace = "redirection/v1" }]`）。省略か空なら、どれも使わない。
+    /// `sites`では、サイトで省くと`[handlers.wordpress]`のものを使い、
+    /// `[]`と書くと、そのサイトでは使わない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_namespaces: Option<Vec<RestNamespaceConfig>>,
     /// ツールの`site`の引数を省いたときに使うサイトの名前（#640）。
     /// `[handlers.wordpress]`にだけ書く。使うサイトが1つなら省ける
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1410,6 +1417,18 @@ pub struct WordPressConfig {
     /// ツールは増やさず、`site`の引数で選ぶ
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sites: BTreeMap<String, WordPressConfig>,
+}
+
+/// 汎用のRESTツールで使ってよい、1つの名前空間（#788）
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestNamespaceConfig {
+    /// 名前空間（例: `redirection/v1`）。その下のすべての経路を使える
+    pub namespace: String,
+    /// 許すメソッド（`GET`・`POST`・`PUT`・`PATCH`・`DELETE`）。省くと
+    /// `GET`だけ（読むだけ）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<String>>,
 }
 
 /// `sites`を使わない（今までの形の）サイトの名前（#640）
@@ -1451,6 +1470,7 @@ impl fmt::Debug for WordPressConfig {
             .field("upload_allowed_dirs", &self.upload_allowed_dirs)
             .field("post_types", &self.post_types)
             .field("abilities", &self.abilities)
+            .field("rest_namespaces", &self.rest_namespaces)
             .field("default_site", &self.default_site)
             .field("sites", &self.sites)
             .finish()
@@ -1509,6 +1529,7 @@ impl WordPressConfig {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         })
@@ -1726,6 +1747,9 @@ impl WordPressConfig {
             }
             if site.abilities.is_none() {
                 site.abilities = self.abilities.clone();
+            }
+            if site.rest_namespaces.is_none() {
+                site.rest_namespaces = self.rest_namespaces.clone();
             }
             list.push((name.clone(), site));
         }
@@ -2050,6 +2074,7 @@ fn apply_wordpress_env_overrides(
                 upload_allowed_dirs: None,
                 post_types: None,
                 abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             });
@@ -2736,6 +2761,7 @@ impl McpConfig {
                     upload_allowed_dirs: None,
                     post_types: None,
                     abilities: None,
+                    rest_namespaces: None,
                     default_site: None,
                     sites: Default::default(),
                 }),
@@ -4423,6 +4449,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4471,6 +4498,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         });
@@ -4507,6 +4535,7 @@ mod additional_tests {
                 upload_allowed_dirs: None,
                 post_types: None,
                 abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -4526,6 +4555,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4546,6 +4576,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4579,6 +4610,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4622,6 +4654,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4650,6 +4683,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4674,6 +4708,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4699,6 +4734,7 @@ mod additional_tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4812,6 +4848,7 @@ default_site = \"blog\"
              upload_allowed_dirs = [\"/shared\"]
 post_types = [\"product\"]
 abilities = [\"yoast-seo/*\"]
+rest_namespaces = [{ namespace = \"redirection/v1\" }]
              [sites.blog]
 url = \"https://blog.example.com\"
              [sites.shop]
@@ -4819,6 +4856,7 @@ url = \"https://shop.example.com\"
              upload_allowed_dirs = []
 post_types = []
 abilities = []
+rest_namespaces = []
 ",
         );
         let list = config.site_list().unwrap();
@@ -4828,6 +4866,16 @@ abilities = []
         assert_eq!(shop.post_types.as_deref(), Some(&[][..]));
         // 実行してよいabilityも、同じく受け継ぐ（#885）
         assert_eq!(shop.abilities.as_deref(), Some(&[][..]));
+        assert_eq!(shop.rest_namespaces.as_deref(), Some(&[][..]));
+        assert_eq!(
+            blog.rest_namespaces.as_deref(),
+            Some(
+                &[RestNamespaceConfig {
+                    namespace: "redirection/v1".to_string(),
+                    methods: None,
+                }][..]
+            )
+        );
         assert_eq!(
             blog.abilities.as_deref(),
             Some(&["yoast-seo/*".to_string()][..])

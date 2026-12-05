@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- プラグインが足したREST APIを使う、汎用のツールを足した（#788）。
+  プラグインごとの道具を作らずに、Redirectionのリダイレクトや、Rank
+  MathのSEOの値（abilityでは書けない）等を読み書きできる。
+  - `get_rest_data`で`GET`を、`run_rest_request`で`POST`・`PUT`・
+    `PATCH`・`DELETE`を送る
+  - 設定の`rest_namespaces`（名前空間と、許すメソッド。メソッドを省くと
+    `GET`だけ）で許したものだけを使う。既定は何も使わない。`sites`では、
+    `abilities`と同じく受け継ぐ
+  - 本体の`wp/v2`（ほかのツールを使う）・`wp-abilities`・`batch`は
+    許せない。経路の`..`・`%`・`?`・`#`と、WordPressの振る舞いを変える
+    問い合わせ（`_method`・`_embed`等の`_`で始まる名前（`_fields`を除く）・
+    `rest_route`）は断る
+  - 値は確かめずに送る。応答は100,000文字で切る
 - WordPressのAbilities API（`wp-abilities/v1`。WordPress 6.9から）を使う
   ツールを足した（#885、#783）。本体とプラグインが登録したability
   （できること）を、プラグインごとのツールを作らずに使える。

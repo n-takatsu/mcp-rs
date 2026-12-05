@@ -42,6 +42,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
 - **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
 - **Abilities API**: List and run the abilities that WordPress and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as SEO plugin values (v0.33.0 and later). See [Abilities API](#abilities)
+- **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), only in the namespaces allowed in the config (v0.33.0 and later). See [Plugin REST APIs](#plugin-rest-api)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
 ## 🖼️ Media Management
@@ -146,8 +147,8 @@ keyring = "shop"
 ```
 
 - **Tools**: the tools stay the same (the number of tools does not grow). Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default
-- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types` and `abilities` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []` or `abilities = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
-- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types` and `abilities`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
+- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []`, `abilities = []` or `rest_namespaces = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
+- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
 - **Credentials**: each site has its own, preferably a dedicated user with an Application Password on that site. Store them with `mcp-rs wordpress-keyring set <name>` for each site
 - **Rate limit and audit log**: each site has its own rate limit. The audit log records the site's URL with each tool call
 - `mcp-rs check` checks each site, and `mcp_rs_status` lists them. `mcp-rs uninstall` offers to delete each site's entry in the OS credential store
@@ -641,6 +642,48 @@ abilities = ["yoast-seo/update-post-seo-data"]
   "arguments": { "name": "yoast-seo/get-post-seo-data", "input": { "post_id": 123 } }
 }
 ```
+
+### Plugin REST APIs {#plugin-rest-api}
+
+Plugins add their own REST API routes under a namespace, such as `redirection/v1` (Redirection) or `rankmath/v1` (Rank Math). From v0.33.0, two tools send requests to them, so the AI can use a plugin without a tool written for that plugin. They use only the namespaces and methods you allow in `rest_namespaces` in the config; without it, they send nothing.
+
+- **`get_rest_data`**: Sends a `GET` request and returns the response. Parameters: `path`, the route after `/wp-json/` (for example `redirection/v1/redirect`), and `query`, an object of query parameters (for example `{"per_page": 10}`). With the namespace alone as `path` (for example `redirection/v1`), WordPress lists the namespace's routes and their parameters
+- **`run_rest_request`**: Sends a `POST`, `PUT`, `PATCH` or `DELETE` request. Parameters: `method`, `path`, `query`, and `body`, the JSON body
+
+```toml
+[handlers.wordpress]
+rest_namespaces = [
+  # GET only (methods left out)
+  { namespace = "redirection/v1" },
+  # GET and POST
+  { namespace = "rankmath/v1", methods = ["GET", "POST"] },
+]
+```
+
+For example, to set a post's Rank Math SEO title and description (Rank Math has no ability for this):
+
+```json
+{
+  "tool": "run_rest_request",
+  "arguments": {
+    "method": "POST",
+    "path": "rankmath/v1/updateMeta",
+    "body": {
+      "objectType": "post",
+      "objectID": 123,
+      "meta": { "rank_math_title": "...", "rank_math_description": "..." }
+    }
+  }
+}
+```
+
+- **mcp-rs does not check the values**: unlike the other tools, it sends what the AI gives, and the plugin saves it. Allow only the namespaces you want the AI to use, and write methods other than `GET` only when the AI should change data there
+- A namespace allows every route under it (`redirection/v1` allows `redirection/v1/redirect/5`). Paths may contain letters, digits, `-`, `_`, `.` and `~` between `/`; `..`, `%`, `?` and `#` are refused, so a path cannot leave the namespace
+- WordPress's own namespace (`wp/v2`) cannot be allowed: use the other WordPress tools, which check the values. `wp-abilities` (use the [Abilities API](#abilities) tools and `abilities`) and `batch` (which sends requests to other routes) cannot be allowed either
+- Query parameters that change how WordPress handles the request are refused: names starting with `_` (such as `_method`, which can turn a `GET` into a `DELETE`, and `_embed`), except `_fields`, and `rest_route`
+- WordPress still checks the credentials: a route works only if the WordPress user may do what it does
+- The response is returned as it is, so it may contain personal data (for example customers' addresses in WooCommerce). Long responses are cut at 100,000 characters; use `per_page`, `page` or `_fields` to get less
+- `get_rest_data` is read-only, so an API key or access token limited to `@read_only` can use it. `run_rest_request` is not
 
 ## Media Management
 

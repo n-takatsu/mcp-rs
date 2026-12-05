@@ -42,6 +42,7 @@ mod post_structure;
 mod posts;
 mod replace;
 mod resources;
+mod rest;
 mod revisions;
 mod settings;
 mod slug;
@@ -66,6 +67,7 @@ pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
 use self::posts::*;
 use self::replace::*;
 use self::resources::*;
+use self::rest::*;
 use self::revisions::*;
 use self::slug::*;
 use self::terms::*;
@@ -112,7 +114,8 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
     let idempotent = !creates
         && name != "update_post_block"
         && name != "replace_in_posts"
-        && name != "run_ability";
+        && name != "run_ability"
+        && name != "run_rest_request";
     ToolAnnotations {
         read_only_hint: Some(false),
         destructive_hint: Some(!creates),
@@ -351,6 +354,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         "get_media_item" | "update_media" | "delete_media" => "media_id",
         // abilityの名前（#885）
         "get_ability_result" | "run_ability" => "name",
+        // 汎用のRESTツールの経路（#788）
+        "get_rest_data" | "run_rest_request" => "path",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
         "update_category" | "delete_category" => "category_id",
@@ -400,6 +405,8 @@ pub struct WordPressHandler {
     allowed_post_types: Arc<Vec<String>>,
     /// `run_ability`で実行してよい、読むだけでないability（#885）
     allowed_abilities: Arc<Vec<String>>,
+    /// 汎用のRESTツールで使ってよい名前空間とメソッド（#788）
+    rest_namespaces: Arc<Vec<AllowedRestNamespace>>,
     /// カスタム投稿タイプのREST APIの場所（`rest_base`）。サイトに1回だけ聞く
     type_endpoints: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
 }
@@ -543,6 +550,8 @@ impl WordPressHandler {
         for pattern in &allowed_abilities {
             check_ability_pattern(pattern)?;
         }
+        let rest_namespaces =
+            check_rest_namespaces(config.rest_namespaces.as_deref().unwrap_or_default())?;
 
         Ok(Self {
             client,
@@ -556,6 +565,7 @@ impl WordPressHandler {
             show_upload_dirs: false,
             allowed_post_types: Arc::new(allowed_post_types),
             allowed_abilities: Arc::new(allowed_abilities),
+            rest_namespaces: Arc::new(rest_namespaces),
             type_endpoints: Default::default(),
         })
     }
@@ -870,6 +880,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -904,6 +915,7 @@ mod tests {
                 upload_allowed_dirs: None,
                 post_types: None,
                 abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -935,6 +947,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -957,6 +970,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -986,6 +1000,7 @@ mod tests {
                 upload_allowed_dirs: None,
                 post_types: None,
                 abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -1216,6 +1231,8 @@ mod tests {
         assert_eq!(annotations("upload_media").destructive_hint, Some(false));
         // 繰り返すと結果が変わるabilityもある（PR #886のレビュー）
         assert_eq!(annotations("run_ability").idempotent_hint, Some(false));
+        assert_eq!(annotations("run_rest_request").idempotent_hint, Some(false));
+        assert_eq!(annotations("get_rest_data").read_only_hint, Some(true));
 
         for name in [
             "update_post",
@@ -1535,6 +1552,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };

@@ -207,6 +207,54 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "get_rest_data".to_string(),
+            title: Some("Read from a plugin's REST API".to_string()),
+            description: "Send a GET request to a REST API route that a plugin adds, such as 'redirection/v1/redirect' (Redirection) or 'rankmath/v1/...' (Rank Math), and return the response. Changes nothing. Only the namespaces listed in rest_namespaces in the mcp-rs config can be used; the error lists them. With the namespace alone as path (e.g. 'redirection/v1'), WordPress lists the namespace's routes and their parameters. WordPress's own routes (wp/v2) are not available here: use the other WordPress tools. Long responses are cut at 100,000 characters: use per_page, page or _fields in query to get less.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "The route after /wp-json/, e.g. 'redirection/v1/redirect' or 'redirection/v1/redirect/5'"
+                    },
+                    "query": {
+                        "type": "object",
+                        "description": "Query parameters (optional), e.g. {\"per_page\": 10, \"page\": 2}. Nested objects become name[key]. Names starting with '_' are refused, except _fields"
+                    }
+                },
+                "required": ["path"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "run_rest_request".to_string(),
+            title: Some("Change data through a plugin's REST API".to_string()),
+            description: "Send a POST, PUT, PATCH or DELETE request to a REST API route that a plugin adds, such as 'rankmath/v1/updateMeta' (Rank Math) or 'redirection/v1/redirect' (Redirection), and return the response. Only the namespaces and methods listed in rest_namespaces in the mcp-rs config can be used; the error lists them. mcp-rs does not check the values: WordPress and the plugin save what is sent, so read the route's parameters first (get_rest_data with the namespace as path), and confirm the change with the user. For GET, use get_rest_data.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "method": {
+                        "type": "string",
+                        "enum": ["POST", "PUT", "PATCH", "DELETE"],
+                        "description": "The HTTP method"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "The route after /wp-json/, e.g. 'rankmath/v1/updateMeta'"
+                    },
+                    "query": {
+                        "type": "object",
+                        "description": "Query parameters (optional). Names starting with '_' are refused, except _fields"
+                    },
+                    "body": {
+                        "description": "The JSON body (optional), as the route expects, e.g. {\"objectType\": \"post\", \"objectID\": 123, \"meta\": {\"rank_math_title\": \"...\"}}"
+                    }
+                },
+                "required": ["method", "path"]
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "check_post_structure".to_string(),
             title: Some("Check a post's headings, links and images".to_string()),
             description: "Check the structure of a post, page or custom post type item for SEO, as its content is shown on the site. Changes nothing. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested. At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
