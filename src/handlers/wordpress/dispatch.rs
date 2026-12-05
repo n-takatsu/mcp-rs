@@ -342,6 +342,55 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "get_abilities" => {
+                let args = params.arguments.unwrap_or_default();
+                let name = if args.contains_key("name") {
+                    Some(ability_name_arg(&args)?)
+                } else {
+                    None
+                };
+                let text_arg = |key: &str| -> Result<Option<String>, McpError> {
+                    match args.get(key) {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        Some(value) => value
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && s.chars().all(|c| {
+                                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
+                                    })
+                            })
+                            .map(|s| Some(s.to_string()))
+                            .ok_or_else(|| {
+                                McpError::InvalidParams(format!(
+                                    "{key} must be lowercase letters, digits and '-'"
+                                ))
+                            }),
+                    }
+                };
+                let category = text_arg("category")?;
+                let namespace = text_arg("namespace")?;
+                let text = self
+                    .get_abilities_text(name.as_deref(), category.as_deref(), namespace.as_deref())
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_ability_result" | "run_ability" => {
+                let args = params.arguments.unwrap_or_default();
+                let name = ability_name_arg(&args)?;
+                let input = args.get("input").filter(|v| !v.is_null());
+                let text = self
+                    .execute_ability(&name, input, params.name == "get_ability_result")
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "check_post_structure" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = args
@@ -426,6 +475,12 @@ impl WordPressHandler {
                     }
                 };
                 let excerpt_given = excerpt.is_some();
+                // 送るメタの名前。保存されたかを、応答で確かめる（#783）
+                let mut meta_keys: Vec<String> = meta
+                    .as_ref()
+                    .map(|meta| meta.keys().cloned().collect())
+                    .unwrap_or_default();
+                meta_keys.sort();
                 let terms = terms_arg(&args)?;
                 // 状態（日付の無い`future`）と投稿タイプは、`create_advanced_post`
                 // でも確かめるが、メディアを探す前に断るため、先に確かめる
@@ -466,6 +521,7 @@ impl WordPressHandler {
                 } else {
                     ""
                 };
+                let meta_note = unsaved_meta_note(&meta_keys, &post);
                 // 無いメディアのIDでも、WordPressは投稿を保存して201を返す
                 // （#750）。作り直させないよう、成功として投稿のIDを返し、
                 // 画像は付いていないことを伝える（以前の
@@ -504,12 +560,13 @@ impl WordPressHandler {
                     "content": [{
                         "type": "text",
                         "text": format!(
-                            "Created {} with ID: {} (Status: {}, Slug: {}){}{}{}{}",
+                            "Created {} with ID: {} (Status: {}, Slug: {}){}{}{}{}{}",
                             if post_type == "page" { "page" } else { "post" },
                             display_opt_id(post.id),
                             post.status,
                             post_slug_label(&post),
                             excerpt_note,
+                            meta_note,
                             featured_note,
                             skipped_note,
                             // 確かめるURL（#836）

@@ -23,6 +23,16 @@ pub(super) fn is_safe_to_resend(method: &reqwest::Method) -> bool {
     )
 }
 
+/// 送れなかった要求のエラーから、URLの問い合わせを除く。`get_ability_result`
+/// 等は、abilityの入力（秘密の値もありうる）を問い合わせで送るので、ログや
+/// エラー文に出さないように（PR #886のレビュー）
+pub(super) fn without_query(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+    }
+    error
+}
+
 /// WordPressの1つの応答の大きさの上限（#598）。乗っ取られたサイト等が、
 /// 大きな応答でメモリーを使い切らせないように。1ページ100件の投稿（本文
 /// 付き）でも、ふつうは数MB
@@ -319,6 +329,7 @@ impl WordPressHandler {
                             // 書き込みを繰り返すだけなので、POSTと同じく案内する
                             // （#774）
                             Err(McpError::Http(e)) if body_resend_safe => {
+                                let e = without_query(e);
                                 warn!(
                                     "Failed to receive the response body on attempt {} ({}): {}",
                                     attempt, method, e
@@ -330,6 +341,10 @@ impl WordPressHandler {
                             // POST・PUT・DELETEは、WordPressで処理済み（作成・
                             // 変更・削除された）なので、やり直さないよう案内する
                             Err(e) if !body_resend_safe => {
+                                let e = match e {
+                                    McpError::Http(e) => McpError::Http(without_query(e)),
+                                    e => e,
+                                };
                                 return Err(McpError::ExternalApi(format!(
                                     "WordPress accepted the request ({}), but receiving its response failed: {}{}",
                                     status, e, NOT_RESENT_NOTE
@@ -363,6 +378,7 @@ impl WordPressHandler {
                     }
                 }
                 Err(e) => {
+                    let e = without_query(e);
                     // 接続できなかった場合はリクエストが届いていない
                     let retry = e.is_connect() || resend_safe;
                     if e.is_timeout() {
@@ -741,6 +757,29 @@ mod tests {
         let formatted = format_wp_error(reqwest::StatusCode::NOT_FOUND, "<html>404</html>");
         assert!(formatted.contains("404"));
         assert!(formatted.contains("<html>404</html>"));
+    }
+
+    #[tokio::test]
+    async fn test_without_query() {
+        // 待ち受けていないポートへ送り、問い合わせ付きのURLのエラーを作る
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        // システムのプロキシを通すと、プロキシが応答して失敗にならない
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "http://127.0.0.1:{port}/run?input%5Btoken%5D=secret"
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("secret"));
+        let error = without_query(error);
+        assert!(!error.to_string().contains("secret"), "{error}");
+        assert!(error.to_string().contains("/run"), "{error}");
     }
 
     #[test]

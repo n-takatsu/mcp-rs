@@ -106,6 +106,7 @@ async fn test_nonexistent_host_http() {
         keyring: None,
         upload_allowed_dirs: None,
         post_types: None,
+        abilities: None,
         default_site: None,
         sites: Default::default(),
     };
@@ -159,6 +160,7 @@ async fn test_invalid_url_http() {
         keyring: None,
         upload_allowed_dirs: None,
         post_types: None,
+        abilities: None,
         default_site: None,
         sites: Default::default(),
     };
