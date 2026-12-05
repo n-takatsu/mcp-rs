@@ -30,6 +30,7 @@ mod abilities;
 mod blocks;
 mod client;
 mod comments;
+mod discovery;
 mod dispatch;
 mod embeds;
 mod format;
@@ -38,6 +39,7 @@ mod image_prep;
 mod listing;
 mod markdown;
 mod media;
+mod patterns;
 mod post_structure;
 mod posts;
 mod replace;
@@ -58,6 +60,7 @@ use self::abilities::*;
 use self::blocks::*;
 use self::client::*;
 use self::comments::*;
+use self::discovery::*;
 use self::format::*;
 use self::health::*;
 use self::image_prep::*;
@@ -357,6 +360,9 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         "get_ability_result" | "run_ability" => "name",
         // 汎用のRESTツールの経路（#788）
         "get_rest_data" | "run_rest_request" => "path",
+        // 再利用ブロック・登録されたパターン（#786）
+        "get_reusable_blocks" => "block_id",
+        "get_block_patterns" => "name",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
         "update_category" | "delete_category" => "category_id",
@@ -1253,6 +1259,25 @@ mod tests {
         assert_eq!(annotations("run_ability").idempotent_hint, Some(false));
         assert_eq!(annotations("run_rest_request").idempotent_hint, Some(false));
         assert_eq!(annotations("get_rest_data").read_only_hint, Some(true));
+        // サイト内検索・一覧は読むだけ。再利用ブロックの作成は、繰り返すと
+        // 2つできる（#786）
+        for name in [
+            "search_site",
+            "get_plugins",
+            "get_themes",
+            "get_reusable_blocks",
+            "get_block_patterns",
+        ] {
+            assert_eq!(annotations(name).read_only_hint, Some(true), "{name}");
+        }
+        assert_eq!(
+            annotations("create_reusable_block").destructive_hint,
+            Some(false)
+        );
+        assert_eq!(
+            annotations("create_reusable_block").idempotent_hint,
+            Some(false)
+        );
 
         for name in [
             "update_post",

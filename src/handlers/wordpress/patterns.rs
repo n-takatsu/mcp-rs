@@ -1,0 +1,507 @@
+//! 再利用ブロック（パターン）と、登録されたブロックパターン（#786）
+//!
+//! 再利用ブロックは、利用者がエディターで作り、使い回す部品（WordPress 6.3
+//! からは「パターン」と呼び、同期するものとしないものがある）。投稿の種類
+//! `wp_block`で、`/wp/v2/blocks`で読み書きする。登録されたブロックパターン
+//! （`/wp/v2/block-patterns/patterns`。WordPress 6.0から）は、本体・テーマ・
+//! プラグインが用意する、本文のひな形で、読むだけ
+
+use super::*;
+
+/// 1つの本文として返す文字数の上限
+const MAX_PATTERN_CONTENT_CHARS: usize = 100_000;
+
+/// 一覧で、説明を切り詰める文字数
+const PATTERN_DESCRIPTION_CHARS: usize = 200;
+
+/// 同期しないパターンの`wp_pattern_sync_status`の値（WordPress 6.3から）
+const UNSYNCED: &str = "unsynced";
+
+/// 再利用ブロックが同期するか。WordPress 6.3より前には同期しないものが無い
+fn is_synced(block: &serde_json::Value) -> bool {
+    block
+        .pointer("/meta/wp_pattern_sync_status")
+        .and_then(|v| v.as_str())
+        != Some(UNSYNCED)
+}
+
+/// 投稿の本文に置く、再利用ブロックの参照
+fn reference_markup(id: u64) -> String {
+    format!("<!-- wp:block {{\"ref\":{id}}} /-->")
+}
+
+/// 再利用ブロックの、どこに置くかの案内
+fn placement_note(id: u64, synced: bool) -> String {
+    if synced {
+        format!(
+            "To place it in a post, put {} in the content; a change to the block shows everywhere it is placed",
+            reference_markup(id)
+        )
+    } else {
+        "It is not synced: to use it, copy its content into a post (get_reusable_blocks with block_id)".to_string()
+    }
+}
+
+/// 本文を、上限で切る
+fn limited_content(content: &str) -> String {
+    if content.chars().count() > MAX_PATTERN_CONTENT_CHARS {
+        format!(
+            "{}\n[cut at {} characters]",
+            content
+                .chars()
+                .take(MAX_PATTERN_CONTENT_CHARS)
+                .collect::<String>(),
+            MAX_PATTERN_CONTENT_CHARS
+        )
+    } else {
+        content.to_string()
+    }
+}
+
+/// 再利用ブロックの`{raw, rendered}`の値の、原文
+fn raw_field(block: &serde_json::Value, key: &str) -> String {
+    block
+        .get(key)
+        .and_then(|v| v.get("raw").or_else(|| v.get("rendered")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 1つの登録されたパターンが、`category`・`search`に合うか
+fn pattern_matches(
+    pattern: &serde_json::Value,
+    category: Option<&str>,
+    search: Option<&str>,
+) -> bool {
+    let strings = |key: &str| -> Vec<String> {
+        pattern
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if let Some(category) = category {
+        if !strings("categories").iter().any(|c| c == category) {
+            return false;
+        }
+    }
+    match search {
+        None => true,
+        Some(search) => {
+            let search = search.to_lowercase();
+            let text = |key: &str| {
+                pattern
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+            };
+            ["name", "title", "description"]
+                .iter()
+                .any(|key| text(key).contains(&search))
+                || strings("keywords")
+                    .iter()
+                    .any(|k| k.to_lowercase().contains(&search))
+        }
+    }
+}
+
+/// 権限が無い・API が無いときに、わけを添える
+fn explain_pattern_error(error: McpError, what: &str) -> McpError {
+    match &error {
+        McpError::ExternalApi(message) if message.starts_with("WordPress API error 404") => {
+            McpError::ExternalApi(format!(
+                "{error}. The site's REST API has no {what}: it needs WordPress 6.0 or later"
+            ))
+        }
+        _ if is_edit_context_denied(&error) => McpError::ExternalApi(format!(
+            "{error}. Reading {what} needs the edit_posts capability, and the WordPress user in the mcp-rs config may not have it"
+        )),
+        _ => error,
+    }
+}
+
+impl WordPressHandler {
+    /// `get_reusable_blocks`（#786）。`block_id`があれば、その本文まで返す。
+    /// 無ければ、一覧の1ページ
+    pub(super) async fn get_reusable_blocks_text(
+        &self,
+        block_id: Option<u64>,
+        search: Option<&str>,
+        per_page: u32,
+        page: u32,
+    ) -> Result<String, McpError> {
+        if let Some(id) = block_id {
+            let url = format!("{}/wp-json/wp/v2/blocks/{id}", self.base_url);
+            let block: serde_json::Value = self
+                .execute_request_with_retry(
+                    self.authed(self.client.get(&url).query(&[("context", "edit")])),
+                )
+                .await
+                .map_err(|error| explain_pattern_error(error, "reusable blocks"))?;
+            let synced = is_synced(&block);
+            return Ok(format!(
+                "Reusable block ID {id} - Title: '{}', Status: {}, Synced: {}, Modified: {}\n{}\nContent:\n{}",
+                raw_field(&block, "title"),
+                block.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                if synced { "yes" } else { "no" },
+                block.get("modified").and_then(|v| v.as_str()).unwrap_or(""),
+                placement_note(id, synced),
+                limited_content(&raw_field(&block, "content"))
+            ));
+        }
+        let url = {
+            let mut params = url::form_urlencoded::Serializer::new(String::new());
+            params
+                .append_pair("context", "edit")
+                .append_pair("per_page", &per_page.to_string())
+                .append_pair("page", &page.to_string());
+            if let Some(search) = search {
+                params.append_pair("search", search);
+            }
+            format!("{}/wp-json/wp/v2/blocks?{}", self.base_url, params.finish())
+        };
+        let (blocks, total_pages, total): (Vec<serde_json::Value>, u32, u64) = match self
+            .execute_request_with_retry_capturing_total_pages(
+                self.authed(self.client.get(&url)),
+                None,
+            )
+            .await
+        {
+            Ok(read) => read,
+            Err(error) if is_invalid_page_number_error(&error) => {
+                return Err(McpError::InvalidParams(format!(
+                    "page {page} is past the last page of the reusable blocks"
+                )));
+            }
+            Err(error) => return Err(explain_pattern_error(error, "reusable blocks")),
+        };
+        let summary: Vec<serde_json::Value> = blocks
+            .iter()
+            .map(|block| {
+                serde_json::json!({
+                    "id": block.get("id"),
+                    "title": raw_field(block, "title"),
+                    "status": block.get("status"),
+                    "synced": is_synced(block),
+                    "modified": block.get("modified"),
+                })
+            })
+            .collect();
+        Ok(format!(
+            "Found {} reusable blocks (page {} of {}, {} per page; {} in total). Use get_reusable_blocks with block_id for one block's content. A synced block is placed in a post with <!-- wp:block {{\"ref\":ID}} /-->:\n{}",
+            summary.len(),
+            page,
+            total_pages.max(1),
+            per_page,
+            total.max(summary.len() as u64),
+            serde_json::to_string_pretty(&summary).unwrap_or_default()
+        ))
+    }
+
+    /// `create_reusable_block`（#786）。`content`はブロックのマークアップ
+    /// （確かめ済み）。公開の状態で作る（再利用ブロックは、サイトの
+    /// ページとしては見えない。下書きのものは、エディターで選べない）
+    pub(super) async fn create_reusable_block(
+        &self,
+        title: &str,
+        content: &str,
+        synced: bool,
+    ) -> Result<String, McpError> {
+        let mut body = serde_json::json!({
+            "title": title,
+            "content": content,
+            "status": "publish",
+        });
+        if !synced {
+            body["meta"] = serde_json::json!({ "wp_pattern_sync_status": UNSYNCED });
+        }
+        let url = format!("{}/wp-json/wp/v2/blocks", self.base_url);
+        info!("Creating a reusable block");
+        let block: serde_json::Value = self
+            .execute_request_with_retry(self.authed(self.client.post(&url).json(&body)))
+            .await?;
+        let id = block.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+            McpError::ExternalApi(
+                "WordPress created the reusable block but did not return its ID".to_string(),
+            )
+        })?;
+        let saved_synced = is_synced(&block);
+        // WordPress 6.3より前は、同期しないものを作れず、`meta`を黙って捨てる
+        let sync_note = if synced == saved_synced {
+            String::new()
+        } else {
+            "\nWordPress saved it as synced, not as unsynced: WordPress before 6.3 has only synced reusable blocks".to_string()
+        };
+        Ok(format!(
+            "Created reusable block ID {id} - Title: '{}', Synced: {}\n{}{}",
+            raw_field(&block, "title"),
+            if saved_synced { "yes" } else { "no" },
+            placement_note(id, saved_synced),
+            sync_note
+        ))
+    }
+
+    /// `get_block_patterns`（#786）。`name`があれば、その本文まで返す。
+    /// WordPressは絞り込みを受け付けないので、すべてを読んで、ここで絞る
+    pub(super) async fn get_block_patterns_text(
+        &self,
+        name: Option<&str>,
+        category: Option<&str>,
+        search: Option<&str>,
+    ) -> Result<String, McpError> {
+        let url = format!("{}/wp-json/wp/v2/block-patterns/patterns", self.base_url);
+        let patterns: Vec<serde_json::Value> = self
+            .execute_request_with_retry(self.authed(self.client.get(&url)))
+            .await
+            .map_err(|error| explain_pattern_error(error, "block patterns"))?;
+        let text = |pattern: &serde_json::Value, key: &str| {
+            pattern
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        if let Some(name) = name {
+            let pattern = patterns
+                .iter()
+                .find(|pattern| pattern.get("name").and_then(|v| v.as_str()) == Some(name))
+                .ok_or_else(|| {
+                    McpError::InvalidParams(format!(
+                        "No block pattern is named '{name}' (see get_block_patterns without name)"
+                    ))
+                })?;
+            return Ok(format!(
+                "Block pattern {name} - Title: '{}', Categories: {}\nDescription: {}\nTo use it, copy its content into a post:\n{}",
+                text(pattern, "title"),
+                pattern
+                    .get("categories")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "[]".to_string()),
+                text(pattern, "description"),
+                limited_content(&text(pattern, "content"))
+            ));
+        }
+        let summary: Vec<serde_json::Value> = patterns
+            .iter()
+            .filter(|pattern| pattern_matches(pattern, category, search))
+            .map(|pattern| {
+                serde_json::json!({
+                    "name": pattern.get("name"),
+                    "title": text(pattern, "title"),
+                    "categories": pattern.get("categories"),
+                    "description": truncate_chars_with_ellipsis(
+                        &text(pattern, "description"),
+                        PATTERN_DESCRIPTION_CHARS
+                    ),
+                    "source": pattern.get("source"),
+                })
+            })
+            .collect();
+        let listing = serde_json::to_string_pretty(&summary).unwrap_or_default();
+        Ok(format!(
+            "Found {} block patterns (of {}). Use get_block_patterns with name for one pattern's content:\n{}",
+            summary.len(),
+            patterns.len(),
+            limited_content(&listing)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pattern_matches() {
+        let pattern = serde_json::json!({
+            "name": "twentytwentyfive/cta",
+            "title": "Call to action",
+            "description": "A heading and a button",
+            "categories": ["call-to-action", "banner"],
+            "keywords": ["signup"]
+        });
+        assert!(pattern_matches(&pattern, None, None));
+        assert!(pattern_matches(&pattern, Some("banner"), None));
+        assert!(!pattern_matches(&pattern, Some("header"), None));
+        assert!(pattern_matches(&pattern, None, Some("BUTTON")));
+        assert!(pattern_matches(&pattern, None, Some("signup")));
+        assert!(!pattern_matches(&pattern, Some("banner"), Some("footer")));
+    }
+
+    #[tokio::test]
+    async fn test_reusable_block_tools() {
+        let block = serde_json::json!({
+            "id": 41,
+            "title": {"raw": "CTA"},
+            "content": {"raw": "<!-- wp:paragraph --><p>Buy</p><!-- /wp:paragraph -->"},
+            "status": "publish",
+            "modified": "2026-12-01T10:00:00",
+            "meta": {"wp_pattern_sync_status": ""}
+        });
+        let (base_url, requests) = spawn_routing_capturing_server(vec![
+            ("/wp-json/wp/v2/blocks/41", block.to_string()),
+            (
+                "/wp-json/wp/v2/blocks?",
+                serde_json::json!([block, {
+                    "id": 42, "title": {"raw": "Footer"}, "status": "publish",
+                    "meta": {"wp_pattern_sync_status": "unsynced"}
+                }])
+                .to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/blocks",
+                serde_json::json!({
+                    "id": 43, "title": {"raw": "New"}, "status": "publish",
+                    "meta": {"wp_pattern_sync_status": "unsynced"}
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let handler = handler_for_local_server(base_url);
+
+        let list = call_tool_with(
+            &handler,
+            "get_reusable_blocks",
+            serde_json::json!({"search": "c"}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&list);
+        assert!(text.starts_with("Found 2 reusable blocks"), "{text}");
+        assert!(text.contains("\"synced\": false"), "{text}");
+
+        let one = call_tool_with(
+            &handler,
+            "get_reusable_blocks",
+            serde_json::json!({"block_id": 41}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&one);
+        assert!(text.contains("Title: 'CTA'"), "{text}");
+        assert!(text.contains("<!-- wp:block {\"ref\":41} /-->"), "{text}");
+        assert!(text.ends_with("<p>Buy</p><!-- /wp:paragraph -->"), "{text}");
+
+        let created = call_tool_with(
+            &handler,
+            "create_reusable_block",
+            serde_json::json!({"title": "New", "content": "# Hi", "content_format": "markdown", "synced": false}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&created);
+        assert!(text.starts_with("Created reusable block ID 43"), "{text}");
+        assert!(text.contains("Synced: no"), "{text}");
+
+        let captured = requests.lock().await.clone();
+        assert!(
+            captured.iter().any(|(line, _)| line
+                == "GET /wp-json/wp/v2/blocks?context=edit&per_page=20&page=1&search=c"),
+            "{captured:?}"
+        );
+        let (_, body) = captured
+            .iter()
+            .find(|(line, _)| line == "POST /wp-json/wp/v2/blocks")
+            .expect("the block is created with POST");
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["status"], "publish");
+        assert_eq!(body["meta"]["wp_pattern_sync_status"], "unsynced");
+        assert!(
+            body["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("<!-- wp:heading"),
+            "{body}"
+        );
+
+        // 空の名前・ブロックでない本文は、送らずに断る
+        let before = requests.lock().await.len();
+        for (args, expected) in [
+            (
+                serde_json::json!({"content": "<!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->"}),
+                "title",
+            ),
+            (
+                serde_json::json!({"title": "<b></b>", "content": "<!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->"}),
+                "title",
+            ),
+            (
+                serde_json::json!({"title": "T", "content": "<p>x</p>"}),
+                "outside block comments",
+            ),
+            (serde_json::json!({"title": "T", "content": " "}), "content"),
+            (
+                serde_json::json!({"title": "T", "content": "<!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->", "synced": "no"}),
+                "synced",
+            ),
+        ] {
+            let error = call_tool_with(&handler, "create_reusable_block", args.clone())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{args}: {error}");
+        }
+        assert_eq!(requests.lock().await.len(), before);
+    }
+
+    #[tokio::test]
+    async fn test_get_block_patterns() {
+        let base_url = spawn_routing_server(vec![(
+            "/wp-json/wp/v2/block-patterns/patterns",
+            "200 OK",
+            serde_json::json!([
+                {
+                    "name": "theme/cta", "title": "Call to action", "description": "A button",
+                    "categories": ["call-to-action"], "keywords": [], "source": "theme",
+                    "content": "<!-- wp:buttons /-->"
+                },
+                {
+                    "name": "core/footer", "title": "Footer", "description": "",
+                    "categories": ["footer"], "keywords": [], "source": "core",
+                    "content": "<!-- wp:group /-->"
+                }
+            ])
+            .to_string(),
+        )])
+        .await;
+        let handler = handler_for_local_server(base_url);
+        let list = call_tool_with(
+            &handler,
+            "get_block_patterns",
+            serde_json::json!({"category": "call-to-action"}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&list);
+        assert!(text.starts_with("Found 1 block patterns (of 2)"), "{text}");
+        assert!(
+            text.contains("theme/cta") && !text.contains("core/footer"),
+            "{text}"
+        );
+
+        let one = call_tool_with(
+            &handler,
+            "get_block_patterns",
+            serde_json::json!({"name": "core/footer"}),
+        )
+        .await
+        .unwrap();
+        assert!(tool_text(&one).ends_with("<!-- wp:group /-->"));
+
+        let error = call_tool_with(
+            &handler,
+            "get_block_patterns",
+            serde_json::json!({"name": "none/x"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("No block pattern"), "{error}");
+    }
+}

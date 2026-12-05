@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WordPress本体のREST APIのうち、まだ使っていなかった機能を道具に足した
+  （#786の1つ目。メニューは別に出す）
+  - サイト内検索（`search_site`）: 公開した投稿・固定ページ等を、種類を
+    またいで探す（`/wp/v2/search`）。内部リンクの候補探し等に使う
+  - プラグインとテーマの一覧（`get_plugins`・`get_themes`。読むだけ）:
+    版と、有効かどうか、テーマの親とブロックテーマかどうかを返す。
+    プラグインの一覧は`activate_plugins`の権限が要り、無ければ、そう言う
+    エラーにする。テーマは、`switch_themes`の権限が無ければ、使っている
+    テーマだけを返す。有効化・停止・インストールはしない
+  - 再利用ブロック（`get_reusable_blocks`・`create_reusable_block`）:
+    一覧と本文を読み、ブロックのマークアップかMarkdownから作る。同期
+    しないパターン（WordPress 6.3から）も作れる。文字の無い名前と、
+    ブロックでない本文は、送らずに断る
+  - ブロックパターン（`get_block_patterns`）: テーマ・プラグインが用意した
+    パターンを、分類・言葉で絞って読む
 - プラグインが足したREST APIを使う、汎用のツールを足した（#788）。
   プラグインごとの道具を作らずに、Redirectionのリダイレクトや、Rank
   MathのSEOの値（abilityでは書けない）等を読み書きできる。

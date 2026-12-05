@@ -112,7 +112,7 @@ enum LinkStatus {
 }
 
 /// HTMLの文字参照を文字に戻す（`&amp;`・`&#038;`・`&#x2019;`等）
-fn decode_entities(text: &str) -> String {
+pub(super) fn decode_entities(text: &str) -> String {
     ENTITY_RE
         .replace_all(text, |caps: &regex::Captures| {
             let entity = &caps[1];
