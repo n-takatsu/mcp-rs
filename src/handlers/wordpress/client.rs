@@ -33,6 +33,9 @@ pub(super) fn without_query(mut error: reqwest::Error) -> reqwest::Error {
     error
 }
 
+/// 一時的な失敗のときに、1つの要求を試す回数の上限
+const MAX_SEND_ATTEMPTS: u32 = 3;
+
 /// WordPressの1つの応答の大きさの上限（#598）。乗っ取られたサイト等が、
 /// 大きな応答でメモリーを使い切らせないように。1ページ100件の投稿（本文
 /// 付き）でも、ふつうは数MB
@@ -265,14 +268,26 @@ impl WordPressHandler {
         build_request: impl Fn() -> Result<reqwest::RequestBuilder, McpError>,
         budget: Option<&mut ListReadBudget>,
     ) -> Result<ReceivedResponse, McpError> {
-        const MAX_RETRIES: u32 = 3;
-        self.send_attempts(build_request, budget, MAX_RETRIES).await
+        self.send_attempts(&self.client, build_request, budget, MAX_SEND_ATTEMPTS)
+            .await
+    }
+
+    /// `send_with_retry`と同じだが、`client`で送る。汎用のRESTツールが、
+    /// リダイレクトを追わないクライアントで送るのに使う（PR #887のレビュー）
+    pub(super) async fn send_with_retry_using(
+        &self,
+        client: &Client,
+        build_request: impl Fn() -> Result<reqwest::RequestBuilder, McpError>,
+    ) -> Result<ReceivedResponse, McpError> {
+        self.send_attempts(client, build_request, None, MAX_SEND_ATTEMPTS)
+            .await
     }
 
     /// `send_with_retry_within`の本体。`max_attempts`回まで試す（1なら再送
     /// しない）
     async fn send_attempts(
         &self,
+        client: &Client,
         build_request: impl Fn() -> Result<reqwest::RequestBuilder, McpError>,
         mut budget: Option<&mut ListReadBudget>,
         max_attempts: u32,
@@ -294,7 +309,7 @@ impl WordPressHandler {
             let body_resend_safe = resend_safe && method != reqwest::Method::PUT;
             let is_last = attempt == max_attempts;
 
-            match self.client.execute(request).await {
+            match client.execute(request).await {
                 Ok(response) => {
                     let status = response.status();
                     if status.is_success() {
@@ -445,6 +460,7 @@ impl WordPressHandler {
     {
         let response = self
             .send_attempts(
+                &self.client,
                 || {
                     request_builder
                         .try_clone()

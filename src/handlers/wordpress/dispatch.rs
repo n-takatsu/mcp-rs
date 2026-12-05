@@ -391,6 +391,49 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "get_rest_data" | "run_rest_request" => {
+                let args = params.arguments.unwrap_or_default();
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing path".to_string()))?;
+                let method = if params.name == "get_rest_data" {
+                    reqwest::Method::GET
+                } else {
+                    let method = args
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| McpError::InvalidParams("Missing method".to_string()))?
+                        .trim()
+                        .to_ascii_uppercase();
+                    match method.as_str() {
+                        "POST" | "PUT" | "PATCH" | "DELETE" => {
+                            reqwest::Method::from_bytes(method.as_bytes())
+                                .map_err(|e| McpError::InvalidParams(e.to_string()))?
+                        }
+                        "GET" => {
+                            return Err(McpError::InvalidParams(
+                                "run_rest_request changes data: use get_rest_data for GET"
+                                    .to_string(),
+                            ))
+                        }
+                        _ => {
+                            return Err(McpError::InvalidParams(format!(
+                                "method '{method}' must be POST, PUT, PATCH or DELETE"
+                            )))
+                        }
+                    }
+                };
+                let query = args.get("query");
+                let body = args
+                    .get("body")
+                    .filter(|v| !v.is_null() && params.name == "run_rest_request");
+                let text = self.rest_request(method, path, query, body).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "check_post_structure" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = args

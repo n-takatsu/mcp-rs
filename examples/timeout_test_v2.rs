@@ -102,6 +102,7 @@ async fn test_nonexistent_host() {
         upload_allowed_dirs: None,
         post_types: None,
         abilities: None,
+        rest_namespaces: None,
         default_site: None,
         sites: Default::default(),
     };
@@ -147,6 +148,7 @@ async fn test_invalid_url() {
         upload_allowed_dirs: None,
         post_types: None,
         abilities: None,
+        rest_namespaces: None,
         default_site: None,
         sites: Default::default(),
     };

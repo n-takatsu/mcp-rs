@@ -19,6 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         upload_allowed_dirs: None,
         post_types: None,
         abilities: None,
+        rest_namespaces: None,
         default_site: None,
         sites: Default::default(),
     };

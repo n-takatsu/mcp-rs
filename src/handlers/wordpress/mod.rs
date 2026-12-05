@@ -42,6 +42,7 @@ mod post_structure;
 mod posts;
 mod replace;
 mod resources;
+mod rest;
 mod revisions;
 mod settings;
 mod slug;
@@ -66,6 +67,8 @@ pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
 use self::posts::*;
 use self::replace::*;
 use self::resources::*;
+pub(crate) use self::rest::REST_NAMESPACES_NOTE;
+use self::rest::*;
 use self::revisions::*;
 use self::slug::*;
 use self::terms::*;
@@ -112,7 +115,8 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
     let idempotent = !creates
         && name != "update_post_block"
         && name != "replace_in_posts"
-        && name != "run_ability";
+        && name != "run_ability"
+        && name != "run_rest_request";
     ToolAnnotations {
         read_only_hint: Some(false),
         destructive_hint: Some(!creates),
@@ -351,6 +355,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         "get_media_item" | "update_media" | "delete_media" => "media_id",
         // abilityの名前（#885）
         "get_ability_result" | "run_ability" => "name",
+        // 汎用のRESTツールの経路（#788）
+        "get_rest_data" | "run_rest_request" => "path",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
         "update_category" | "delete_category" => "category_id",
@@ -372,7 +378,13 @@ fn extract_target_id(
     arguments: &Option<HashMap<String, serde_json::Value>>,
 ) -> Option<String> {
     let key = target_id_key(tool_name)?;
-    arguments.as_ref()?.get(key).map(|v| match v {
+    let value = arguments.as_ref()?.get(key)?;
+    // 汎用のRESTツールの経路は、確かめる前に記録するので、経路の形のもの
+    // だけを残す。URLの資格情報等を、監査ログに書かない（PR #887のレビュー）
+    if key == "path" {
+        return Some(loggable_rest_path(value));
+    }
+    Some(match value {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     })
@@ -381,6 +393,10 @@ fn extract_target_id(
 #[derive(Clone)]
 pub struct WordPressHandler {
     client: Client,
+    /// 汎用のRESTツールのクライアント（#788）。リダイレクトを追わない。
+    /// 許した名前空間の経路が、許していない経路やほかのサイトへ転送して、
+    /// 資格情報付きで送られないように（PR #887のレビュー）
+    rest_client: Client,
     base_url: String,
     /// セキュア認証情報（新しい暗号化対応）
     secure_credentials: Option<SecureCredentials>,
@@ -400,6 +416,8 @@ pub struct WordPressHandler {
     allowed_post_types: Arc<Vec<String>>,
     /// `run_ability`で実行してよい、読むだけでないability（#885）
     allowed_abilities: Arc<Vec<String>>,
+    /// 汎用のRESTツールで使ってよい名前空間とメソッド（#788）
+    rest_namespaces: Arc<Vec<AllowedRestNamespace>>,
     /// カスタム投稿タイプのREST APIの場所（`rest_base`）。サイトに1回だけ聞く
     type_endpoints: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
 }
@@ -502,12 +520,19 @@ impl WordPressHandler {
 
         // タイムアウト設定付きのHTTPクライアントを作成
         let timeout_secs = config.timeout_seconds.unwrap_or(30);
-        let client = Client::builder()
-            .timeout(Duration::from_secs(timeout_secs)) // 設定可能なタイムアウト
-            .connect_timeout(Duration::from_secs(10)) // 接続タイムアウト: 10秒
-            .user_agent("mcp-rs/1.0") // User-Agentを設定
-            .https_only(true) // HTTPS強制
-            .min_tls_version(reqwest::tls::Version::TLS_1_2) // TLS 1.2以上を要求
+        let builder = || {
+            Client::builder()
+                .timeout(Duration::from_secs(timeout_secs)) // 設定可能なタイムアウト
+                .connect_timeout(Duration::from_secs(10)) // 接続タイムアウト: 10秒
+                .user_agent("mcp-rs/1.0") // User-Agentを設定
+                .https_only(true) // HTTPS強制
+                .min_tls_version(reqwest::tls::Version::TLS_1_2) // TLS 1.2以上を要求
+        };
+        let client = builder()
+            .build()
+            .map_err(|e| format!("HTTP client build failed: {}", e))?;
+        let rest_client = builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("HTTP client build failed: {}", e))?;
 
@@ -543,9 +568,12 @@ impl WordPressHandler {
         for pattern in &allowed_abilities {
             check_ability_pattern(pattern)?;
         }
+        let rest_namespaces =
+            check_rest_namespaces(config.rest_namespaces.as_deref().unwrap_or_default())?;
 
         Ok(Self {
             client,
+            rest_client,
             base_url: config.url.clone(),
             secure_credentials,
             username: Some(config.username),
@@ -556,6 +584,7 @@ impl WordPressHandler {
             show_upload_dirs: false,
             allowed_post_types: Arc::new(allowed_post_types),
             allowed_abilities: Arc::new(allowed_abilities),
+            rest_namespaces: Arc::new(rest_namespaces),
             type_endpoints: Default::default(),
         })
     }
@@ -637,6 +666,7 @@ impl McpHandler for WordPressHandler {
                     ..tool
                 };
                 with_allowed_post_types(&mut tool, &self.allowed_post_types);
+                with_allowed_rest_namespaces(&mut tool, &self.rest_namespaces);
                 tool
             })
             .collect())
@@ -870,6 +900,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -904,6 +935,7 @@ mod tests {
                 upload_allowed_dirs: None,
                 post_types: None,
                 abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -935,6 +967,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -957,6 +990,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -986,6 +1020,7 @@ mod tests {
                 upload_allowed_dirs: None,
                 post_types: None,
                 abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -1216,6 +1251,8 @@ mod tests {
         assert_eq!(annotations("upload_media").destructive_hint, Some(false));
         // 繰り返すと結果が変わるabilityもある（PR #886のレビュー）
         assert_eq!(annotations("run_ability").idempotent_hint, Some(false));
+        assert_eq!(annotations("run_rest_request").idempotent_hint, Some(false));
+        assert_eq!(annotations("get_rest_data").read_only_hint, Some(true));
 
         for name in [
             "update_post",
@@ -1535,6 +1572,7 @@ mod tests {
             upload_allowed_dirs: None,
             post_types: None,
             abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
