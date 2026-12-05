@@ -113,6 +113,36 @@ fn allowed_list(allowed: &[AllowedRestNamespace]) -> String {
         .join(", ")
 }
 
+/// 監査ログに書く`path`。経路の形（`checked_rest_path`が受け付ける文字）の
+/// ものだけを、そのまま書く。ほかは、URLの資格情報等が入りうるので書かない
+/// （PR #887のレビュー）
+pub(super) fn loggable_rest_path(value: &serde_json::Value) -> String {
+    let path = value.as_str().unwrap_or_default().trim().trim_matches('/');
+    if !path.is_empty() && path.split('/').all(is_path_segment) {
+        path.to_string()
+    } else {
+        "(not a REST route)".to_string()
+    }
+}
+
+/// ツールの説明の、許した名前空間を並べる前の文。複数のサイトでは、
+/// サイトごとのものに置き換える
+pub(crate) const REST_NAMESPACES_NOTE: &str = "Allowed in rest_namespaces in the mcp-rs config";
+
+/// 汎用のRESTツールの説明に、設定で許した名前空間とメソッドを足す（PR #887
+/// のレビュー）。AIが、断られる要求を送る前に、使えるものを知るように
+pub(super) fn with_allowed_rest_namespaces(tool: &mut Tool, allowed: &[AllowedRestNamespace]) {
+    if tool.name != "get_rest_data" && tool.name != "run_rest_request" {
+        return;
+    }
+    let list = if allowed.is_empty() {
+        "none (ask the user to add rest_namespaces to use this tool)".to_string()
+    } else {
+        allowed_list(allowed)
+    };
+    tool.description = format!("{} {REST_NAMESPACES_NOTE}: {list}.", tool.description);
+}
+
 /// ツールの`path`を確かめ、許した名前空間とメソッドに合うかを見る。返すのは
 /// 先頭の`/`を除いた経路
 fn checked_rest_path(
@@ -124,9 +154,7 @@ fn checked_rest_path(
     // `/wp-json/redirection/v1/...`と書かれても受け付ける
     let path = path.strip_prefix("wp-json/").unwrap_or(path);
     if !path.split('/').all(is_path_segment) {
-        return Err(format!(
-            "path '{path}' is not a REST route such as 'redirection/v1/redirect': use letters, digits, '-', '_', '.' and '~' between '/', with no '..', '%', '?' or '#'. Put query parameters in query"
-        ));
+        return Err("path is not a REST route such as 'redirection/v1/redirect': use letters, digits, '-', '_', '.' and '~' between '/', with no '..', '%', '?' or '#'. Put query parameters in query".to_string());
     }
     if allowed.is_empty() {
         return Err("no REST namespace is allowed on this site: mcp-rs sends requests only to the namespaces listed in rest_namespaces in the [handlers.wordpress] config, e.g. rest_namespaces = [{ namespace = \"redirection/v1\" }]. Ask the user to add one".to_string());
@@ -247,7 +275,7 @@ impl WordPressHandler {
         let url = format!("{}/wp-json/{}", self.base_url, path);
         info!("WordPress REST request {} {}", method, path);
         let response = self
-            .send_with_retry(|| {
+            .send_with_retry_using(&self.rest_client, || {
                 let mut request = self.client.request(method.clone(), &url).query(&query);
                 if let Some(body) = body {
                     request = request.json(body);
@@ -379,6 +407,56 @@ mod tests {
         }
         let error = checked_rest_path(&[], "redirection/v1", &get).unwrap_err();
         assert!(error.contains("no REST namespace is allowed"), "{error}");
+    }
+
+    #[test]
+    fn test_loggable_rest_path() {
+        assert_eq!(
+            loggable_rest_path(&serde_json::json!("/redirection/v1/redirect/5")),
+            "redirection/v1/redirect/5"
+        );
+        for value in [
+            serde_json::json!("https://alice:secret@example.com/wp-json/redirection/v1"),
+            serde_json::json!("redirection/v1?token=secret"),
+            serde_json::json!(""),
+            serde_json::json!(5),
+        ] {
+            assert_eq!(loggable_rest_path(&value), "(not a REST route)", "{value}");
+        }
+        // 断るエラーにも、渡された値を出さない
+        let error = checked_rest_path(
+            &allowed(),
+            "https://alice:secret@example.com/wp-json/redirection/v1",
+            &reqwest::Method::GET,
+        )
+        .unwrap_err();
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn test_with_allowed_rest_namespaces() {
+        let tools = tool_definitions();
+        let tool = |name: &str| tools.iter().find(|t| t.name == name).unwrap().clone();
+        let mut get = tool("get_rest_data");
+        with_allowed_rest_namespaces(&mut get, &allowed());
+        assert!(
+            get.description.ends_with(
+                "Allowed in rest_namespaces in the mcp-rs config: redirection/v1 (GET), rankmath/v1 (GET, POST)."
+            ),
+            "{}",
+            get.description
+        );
+        let mut run = tool("run_rest_request");
+        with_allowed_rest_namespaces(&mut run, &[]);
+        assert!(
+            run.description.contains(": none (ask the user"),
+            "{}",
+            run.description
+        );
+        let mut other = tool("get_posts");
+        let before = other.description.clone();
+        with_allowed_rest_namespaces(&mut other, &allowed());
+        assert_eq!(other.description, before);
     }
 
     #[test]
@@ -514,5 +592,50 @@ mod tests {
             assert!(message.contains(why), "{tool}: {message}");
         }
         assert_eq!(requests.lock().await.len(), before);
+    }
+
+    /// 許した経路からのリダイレクトは追わない（PR #887のレビュー）
+    #[tokio::test]
+    async fn test_rest_request_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let server_seen = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let line = request.lines().next().unwrap_or_default().to_string();
+                server_seen.lock().await.push(line);
+                let response = "HTTP/1.1 307 Temporary Redirect
+Location: /wp-json/wp/v2/users
+Content-Length: 0
+Connection: close
+
+";
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let mut handler = handler_for_local_server(format!("http://{addr}"));
+        handler.rest_namespaces = Arc::new(allowed());
+        let result = call_tool_with(
+            &handler,
+            "get_rest_data",
+            serde_json::json!({"path": "redirection/v1/redirect"}),
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+        let seen = seen.lock().await.clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("GET /wp-json/redirection/v1/redirect"),
+            "{seen:?}"
+        );
     }
 }

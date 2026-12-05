@@ -246,6 +246,10 @@ pub(super) async fn spawn_routing_server(
 pub(super) fn handler_for_local_server(base_url: String) -> WordPressHandler {
     WordPressHandler {
         client: Client::new(),
+        rest_client: Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
         base_url,
         secure_credentials: None,
         username: None,

@@ -67,6 +67,7 @@ pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
 use self::posts::*;
 use self::replace::*;
 use self::resources::*;
+pub(crate) use self::rest::REST_NAMESPACES_NOTE;
 use self::rest::*;
 use self::revisions::*;
 use self::slug::*;
@@ -377,7 +378,13 @@ fn extract_target_id(
     arguments: &Option<HashMap<String, serde_json::Value>>,
 ) -> Option<String> {
     let key = target_id_key(tool_name)?;
-    arguments.as_ref()?.get(key).map(|v| match v {
+    let value = arguments.as_ref()?.get(key)?;
+    // 汎用のRESTツールの経路は、確かめる前に記録するので、経路の形のもの
+    // だけを残す。URLの資格情報等を、監査ログに書かない（PR #887のレビュー）
+    if key == "path" {
+        return Some(loggable_rest_path(value));
+    }
+    Some(match value {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     })
@@ -386,6 +393,10 @@ fn extract_target_id(
 #[derive(Clone)]
 pub struct WordPressHandler {
     client: Client,
+    /// 汎用のRESTツールのクライアント（#788）。リダイレクトを追わない。
+    /// 許した名前空間の経路が、許していない経路やほかのサイトへ転送して、
+    /// 資格情報付きで送られないように（PR #887のレビュー）
+    rest_client: Client,
     base_url: String,
     /// セキュア認証情報（新しい暗号化対応）
     secure_credentials: Option<SecureCredentials>,
@@ -509,12 +520,19 @@ impl WordPressHandler {
 
         // タイムアウト設定付きのHTTPクライアントを作成
         let timeout_secs = config.timeout_seconds.unwrap_or(30);
-        let client = Client::builder()
-            .timeout(Duration::from_secs(timeout_secs)) // 設定可能なタイムアウト
-            .connect_timeout(Duration::from_secs(10)) // 接続タイムアウト: 10秒
-            .user_agent("mcp-rs/1.0") // User-Agentを設定
-            .https_only(true) // HTTPS強制
-            .min_tls_version(reqwest::tls::Version::TLS_1_2) // TLS 1.2以上を要求
+        let builder = || {
+            Client::builder()
+                .timeout(Duration::from_secs(timeout_secs)) // 設定可能なタイムアウト
+                .connect_timeout(Duration::from_secs(10)) // 接続タイムアウト: 10秒
+                .user_agent("mcp-rs/1.0") // User-Agentを設定
+                .https_only(true) // HTTPS強制
+                .min_tls_version(reqwest::tls::Version::TLS_1_2) // TLS 1.2以上を要求
+        };
+        let client = builder()
+            .build()
+            .map_err(|e| format!("HTTP client build failed: {}", e))?;
+        let rest_client = builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("HTTP client build failed: {}", e))?;
 
@@ -555,6 +573,7 @@ impl WordPressHandler {
 
         Ok(Self {
             client,
+            rest_client,
             base_url: config.url.clone(),
             secure_credentials,
             username: Some(config.username),
@@ -647,6 +666,7 @@ impl McpHandler for WordPressHandler {
                     ..tool
                 };
                 with_allowed_post_types(&mut tool, &self.allowed_post_types);
+                with_allowed_rest_namespaces(&mut tool, &self.rest_namespaces);
                 tool
             })
             .collect())

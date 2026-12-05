@@ -21,7 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     許せない。経路の`..`・`%`・`?`・`#`と、WordPressの振る舞いを変える
     問い合わせ（`_method`・`_embed`等の`_`で始まる名前（`_fields`を除く）・
     `rest_route`）は断る
-  - 値は確かめずに送る。応答は100,000文字で切る
+  - 値は確かめずに送る。応答は100,000文字で切る（32 MiBを超える応答は
+    読まずにエラーにする）。リダイレクトは追わない
+  - ツールの説明に、サイトごとに許した名前空間とメソッドを並べる
+  - 名前空間が重なるとき（`redirection/v1`と`redirection/v1/redirect`）は、
+    長い方の設定でメソッドを決める
 - WordPressのAbilities API（`wp-abilities/v1`。WordPress 6.9から）を使う
   ツールを足した（#885、#783）。本体とプラグインが登録したability
   （できること）を、プラグインごとのツールを作らずに使える。

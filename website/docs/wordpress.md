@@ -678,11 +678,13 @@ For example, to set a post's Rank Math SEO title and description (Rank Math has 
 ```
 
 - **mcp-rs does not check the values**: unlike the other tools, it sends what the AI gives, and the plugin saves it. Allow only the namespaces you want the AI to use, and write methods other than `GET` only when the AI should change data there
-- A namespace allows every route under it (`redirection/v1` allows `redirection/v1/redirect/5`). Paths may contain letters, digits, `-`, `_`, `.` and `~` between `/`; `..`, `%`, `?` and `#` are refused, so a path cannot leave the namespace
+- A namespace allows every route under it (`redirection/v1` allows `redirection/v1/redirect/5`). When two entries match, as `redirection/v1` and `redirection/v1/redirect` do, the longer one decides the methods for the routes under it: with `redirection/v1` (GET) and `redirection/v1/redirect` (POST only), a `GET` of `redirection/v1/redirect/5` is refused, while other routes under `redirection/v1` can still be read. Paths may contain letters, digits, `-`, `_`, `.` and `~` between `/`; `..`, `%`, `?` and `#` are refused, so a path cannot leave the namespace
 - WordPress's own namespace (`wp/v2`) cannot be allowed: use the other WordPress tools, which check the values. `wp-abilities` (use the [Abilities API](#abilities) tools and `abilities`) and `batch` (which sends requests to other routes) cannot be allowed either
 - Query parameters that change how WordPress handles the request are refused: names starting with `_` (such as `_method`, which can turn a `GET` into a `DELETE`, and `_embed`), except `_fields`, and `rest_route`
 - WordPress still checks the credentials: a route works only if the WordPress user may do what it does
-- The response is returned as it is, so it may contain personal data (for example customers' addresses in WooCommerce). Long responses are cut at 100,000 characters; use `per_page`, `page` or `_fields` to get less
+- The response is returned as it is, so it may contain personal data (for example customers' addresses in WooCommerce). Long responses are cut at 100,000 characters; use `per_page`, `page` or `_fields` to get less. A response larger than 32 MiB is not read: the tool returns an error
+- Redirects are not followed: a route that answers with a redirect (3xx) returns an error, so a request cannot be sent on to a route or site that is not allowed
+- The tools' descriptions list the namespaces and methods allowed on each site, so the AI knows what it can use before sending a request
 - `get_rest_data` is read-only, so an API key or access token limited to `@read_only` can use it. `run_rest_request` is not
 
 ## Media Management
