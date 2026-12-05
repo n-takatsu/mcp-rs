@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use crate::handlers::wordpress::CUSTOM_POST_TYPES_NOTE;
+use crate::handlers::wordpress::{CUSTOM_POST_TYPES_NOTE, REST_NAMESPACES_NOTE};
 use crate::mcp::{
     InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolCallParams,
 };
@@ -160,6 +160,27 @@ fn merge_post_types(tool: &mut Tool, others: &[&Tool]) {
     }
 }
 
+/// 汎用のRESTツールの説明の、許した名前空間を、サイトごとに並べる（PR #887
+/// のレビュー）。名前空間はサイトごとに決めるので、既定のサイトのものだけを
+/// 見せない。`per_site`は、サイトの名前と、そのサイトの同じツール
+fn merge_rest_namespaces(tool: &mut Tool, per_site: &[(&str, &Tool)]) {
+    let marker = format!(" {REST_NAMESPACES_NOTE}: ");
+    let Some((base, _)) = tool.description.split_once(&marker) else {
+        return;
+    };
+    let lists: Vec<String> = per_site
+        .iter()
+        .filter_map(|(name, site_tool)| {
+            let (_, list) = site_tool.description.split_once(&marker)?;
+            Some(format!("site '{name}': {}", list.trim_end_matches('.')))
+        })
+        .collect();
+    tool.description = format!(
+        "{base} {REST_NAMESPACES_NOTE}, by site: {}.",
+        lists.join("; ")
+    );
+}
+
 #[async_trait]
 impl McpHandler for WordPressSites {
     async fn initialize(&self, params: InitializeParams) -> Result<serde_json::Value, McpError> {
@@ -173,12 +194,24 @@ impl McpHandler for WordPressSites {
         for (_, handler) in &self.sites[1..] {
             others.push(handler.list_tools().await?);
         }
+        let default_tools = tools.clone();
         for tool in &mut tools {
             let same: Vec<&Tool> = others
                 .iter()
                 .filter_map(|list| list.iter().find(|t| t.name == tool.name))
                 .collect();
             merge_post_types(tool, &same);
+            // 汎用のRESTツールで許した名前空間は、サイトごとに並べる
+            let per_site: Vec<(&str, &Tool)> = std::iter::once(&default_tools)
+                .chain(others.iter())
+                .zip(self.sites.iter())
+                .filter_map(|(list, (name, _))| {
+                    list.iter()
+                        .find(|t| t.name == tool.name)
+                        .map(|t| (name.as_str(), t))
+                })
+                .collect();
+            merge_rest_namespaces(tool, &per_site);
         }
         Ok(tools
             .into_iter()
@@ -413,6 +446,48 @@ mod tests {
                 .unwrap()
                 .contains("Defaults to 'blog'"));
         }
+    }
+
+    /// 汎用のRESTツールの説明に、サイトごとに許した名前空間を並べる
+    /// （PR #887のレビュー）
+    #[tokio::test]
+    async fn test_rest_namespaces_are_listed_by_site() {
+        use crate::handlers::wordpress::WordPressHandler;
+        let handler = |name: &str, extra: &str| -> Arc<dyn McpHandler> {
+            let config: crate::config::WordPressConfig = toml::from_str(&format!(
+                "url = \"https://{name}.example.com\"
+enabled = true
+username = \"u\"
+password = \"p\"
+{extra}"
+            ))
+            .unwrap();
+            Arc::new(WordPressHandler::try_new(config).unwrap())
+        };
+        let sites = WordPressSites::new(vec![
+            ("blog".to_string(), handler("blog", "")),
+            (
+                "shop".to_string(),
+                handler(
+                    "shop",
+                    "rest_namespaces = [{ namespace = \"wc/v3\", methods = [\"GET\", \"PUT\"] }]
+",
+                ),
+            ),
+        ]);
+        let tools = sites.list_tools().await.unwrap();
+        let description = &tools
+            .iter()
+            .find(|t| t.name == "run_rest_request")
+            .unwrap()
+            .description;
+        assert!(
+            description.ends_with(
+                "Allowed in rest_namespaces in the mcp-rs config, by site: site 'blog': none (ask the user to add rest_namespaces to use this tool); site 'shop': wc/v3 (GET, PUT)."
+            ),
+            "{description}"
+        );
+        assert_eq!(description.matches("Allowed in rest_namespaces").count(), 1);
     }
 
     /// 既定でないサイトだけで許したカスタム投稿タイプも、`post_type`で

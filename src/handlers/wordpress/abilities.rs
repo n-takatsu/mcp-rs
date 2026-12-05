@@ -135,46 +135,49 @@ impl AbilityKind {
     }
 }
 
+/// 値を、PHPの形の問い合わせ（`key[a][0]=...`）の組にする。`null`と空の
+/// 配列・オブジェクトは問い合わせで表せないので断る（PR #886のレビュー）
+pub(super) fn php_query_pairs(
+    key: String,
+    value: &serde_json::Value,
+    pairs: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    match value {
+        serde_json::Value::Null => return Err(format!("{key} is null")),
+        serde_json::Value::Bool(b) => pairs.push((key, b.to_string())),
+        serde_json::Value::Number(n) => pairs.push((key, n.to_string())),
+        serde_json::Value::String(s) => pairs.push((key, s.clone())),
+        serde_json::Value::Array(items) if items.is_empty() => {
+            return Err(format!("{key} is an empty array"))
+        }
+        serde_json::Value::Object(map) if map.is_empty() => {
+            return Err(format!("{key} is an empty object"))
+        }
+        serde_json::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                php_query_pairs(format!("{key}[{i}]"), item, pairs)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                php_query_pairs(format!("{key}[{k}]"), v, pairs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `GET`・`DELETE`の入力を、`input[...]`の問い合わせにする（WordPressは
 /// PHPの形で読む）。入れ子の`null`と空の配列・オブジェクトは問い合わせで
 /// 表せず、黙って落とすと、WordPressが入力を欠けたもの・既定値として読む
 /// ので、送らずに断る（PR #886のレビュー）。入力全体が`null`か`{}`なら、
 /// 入力なしで送る
 fn input_query(input: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
-    fn walk(
-        key: String,
-        value: &serde_json::Value,
-        pairs: &mut Vec<(String, String)>,
-    ) -> Result<(), String> {
-        match value {
-            serde_json::Value::Null => return Err(format!("{key} is null")),
-            serde_json::Value::Bool(b) => pairs.push((key, b.to_string())),
-            serde_json::Value::Number(n) => pairs.push((key, n.to_string())),
-            serde_json::Value::String(s) => pairs.push((key, s.clone())),
-            serde_json::Value::Array(items) if items.is_empty() => {
-                return Err(format!("{key} is an empty array"))
-            }
-            serde_json::Value::Object(map) if map.is_empty() => {
-                return Err(format!("{key} is an empty object"))
-            }
-            serde_json::Value::Array(items) => {
-                for (i, item) in items.iter().enumerate() {
-                    walk(format!("{key}[{i}]"), item, pairs)?;
-                }
-            }
-            serde_json::Value::Object(map) => {
-                for (k, v) in map {
-                    walk(format!("{key}[{k}]"), v, pairs)?;
-                }
-            }
-        }
-        Ok(())
-    }
     let mut pairs = Vec::new();
     match input {
         serde_json::Value::Null => {}
         serde_json::Value::Object(map) if map.is_empty() => {}
-        _ => walk("input".to_string(), input, &mut pairs).map_err(|reason| {
+        _ => php_query_pairs("input".to_string(), input, &mut pairs).map_err(|reason| {
             format!(
                 "{reason}: this ability is run with GET or DELETE, where the input is sent in the URL query, which cannot carry null or empty arrays and objects. Leave the field out instead"
             )
@@ -202,12 +205,12 @@ fn ability_summary(ability: &Ability, allowed: &[String]) -> serde_json::Value {
 }
 
 /// 実行の結果の文。長ければ切り詰める
-fn result_text(name: &str, value: &serde_json::Value) -> String {
+pub(super) fn result_text(name: &str, value: &serde_json::Value) -> String {
     let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
     let total = json.chars().count();
     if total > MAX_RESULT_CHARS {
         format!(
-            "Result of {name} (cut at {MAX_RESULT_CHARS} of {total} characters; narrow the input to get less):\n{}",
+            "Result of {name} (cut at {MAX_RESULT_CHARS} of {total} characters; narrow the request to get less):\n{}",
             truncate_chars_with_ellipsis(&json, MAX_RESULT_CHARS)
         )
     } else {
@@ -249,7 +252,7 @@ impl WordPressHandler {
         format!("{}/wp-json/wp-abilities/v1/{}", self.base_url, path)
     }
 
-    fn authed(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    pub(super) fn authed(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match (&self.username, &self.password) {
             (Some(username), Some(password)) => request.basic_auth(username, Some(password)),
             _ => request,

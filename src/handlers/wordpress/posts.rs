@@ -2339,7 +2339,7 @@ mod tests {
         // 33個目は`check_social_preview`（#836）、34個目は`check_post_structure`（#783）
         // 35〜37個目は、Abilities APIの`get_abilities`・`get_ability_result`・
         // `run_ability`（#885）
-        assert_eq!(tools.len(), 37);
+        assert_eq!(tools.len(), 39);
         for old in [
             "get_categories",
             "get_tags",
