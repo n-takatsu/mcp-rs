@@ -43,6 +43,8 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
 - **Abilities API**: List and run the abilities that WordPress and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as SEO plugin values (v0.33.0 and later). See [Abilities API](#abilities)
 - **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), only in the namespaces allowed in the config (v0.33.0 and later). See [Plugin REST APIs](#plugin-rest-api)
+- **Site search, plugins and themes**: Search the published content across post types (`search_site`), and list the plugins and themes (`get_plugins`, `get_themes`) (v0.33.0 and later). See [Site search, plugins and themes](#site-info)
+- **Reusable blocks and patterns**: List, read and create reusable blocks (`get_reusable_blocks`, `create_reusable_block`), and read the block patterns that the theme and plugins offer (`get_block_patterns`) (v0.33.0 and later). See [Reusable blocks and patterns](#patterns)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
 ## 🖼️ Media Management
@@ -686,6 +688,30 @@ For example, to set a post's Rank Math SEO title and description (Rank Math has 
 - Redirects are not followed: a route that answers with a redirect (3xx) returns an error, so a request cannot be sent on to a route or site that is not allowed
 - The tools' descriptions list the namespaces and methods allowed on each site, so the AI knows what it can use before sending a request
 - `get_rest_data` is read-only, so an API key or access token limited to `@read_only` can use it. `run_rest_request` is not
+
+### Site search, plugins and themes {#site-info}
+
+From v0.33.0, three read-only tools tell the AI more about the site:
+
+- **`search_site`**: Searches the published posts, pages and other public post types at once, as the site's own search does (`/wp/v2/search`), and returns each result's ID, title, URL, type and subtype (the post type). Use it to find posts to link to from another post. Parameters: `search`, `type` (`post`, the default; `term` for categories, tags and other taxonomies; or `post-format`), `subtype` (for example `page` or `post,page`), `per_page` (1 to 100, default 10) and `page`. Drafts and private posts are not found; use `get_posts` with `status` for those
+- **`get_plugins`**: Lists the installed plugins with their version and status (`active`, `inactive` or `network-active`), to know which features the site has, such as which SEO plugin is in use. `status` (`active` or `inactive`) lists only those. WordPress lists plugins only to users with the `activate_plugins` capability (administrators); with other credentials, the tool returns an error that says so. mcp-rs does not activate, deactivate or install plugins
+- **`get_themes`**: Lists the installed themes with their version, status, parent theme (for a child theme) and whether each is a block theme (WordPress 6.3 and later). Listing every theme needs the `switch_themes` capability; without it, the tool lists only the active theme and says so
+
+### Reusable blocks and patterns {#patterns}
+
+*Reusable blocks* are parts that users make in the editor and use in many posts, such as a call to action. Since WordPress 6.3 the editor calls them *patterns*: a *synced* one is placed in a post as a reference, so a change to it shows everywhere it is placed; an *unsynced* one is a starting point whose content is copied into a post. *Block patterns* are ready-made layouts that WordPress, the theme and plugins register.
+
+- **`get_reusable_blocks`**: Lists the reusable blocks (ID, title, status, whether synced, last modified), 20 per page by default (`search`, `per_page`, `page`). With `block_id`, returns one block's content
+- **`create_reusable_block`**: Creates a reusable block from `title` and `content` (block markup, or Markdown with `content_format: "markdown"`). `synced: false` makes an unsynced pattern (WordPress 6.3 and later; on an older WordPress the result says it was saved as synced). It is ready in the editor at once, and shown on the site only where a post places it. Like the other tools, it refuses before sending: a title with no text, and content that is not block markup
+- **`get_block_patterns`**: Lists the registered block patterns (name, title, categories, description, source), filtered by `category` or `search`. With `name`, returns one pattern's content to copy into a post. Needs WordPress 6.0 or later
+
+To place a synced reusable block in a post, put its reference in the content (`create_post`, `update_post` or `update_post_block`):
+
+```html
+<!-- wp:block {"ref":123} /-->
+```
+
+These tools need a WordPress user who may edit posts (`edit_posts`). Reusable blocks are used through these tools, not through `post_types`: `wp_block` does not need to be listed there.
 
 ## Media Management
 
