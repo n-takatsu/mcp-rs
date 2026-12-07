@@ -30,6 +30,7 @@ mod abilities;
 mod blocks;
 mod client;
 mod comments;
+mod discovery;
 mod dispatch;
 mod embeds;
 mod format;
@@ -38,6 +39,7 @@ mod image_prep;
 mod listing;
 mod markdown;
 mod media;
+mod patterns;
 mod post_structure;
 mod posts;
 mod replace;
@@ -58,6 +60,7 @@ use self::abilities::*;
 use self::blocks::*;
 use self::client::*;
 use self::comments::*;
+use self::discovery::*;
 use self::format::*;
 use self::health::*;
 use self::image_prep::*;
@@ -357,6 +360,9 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         "get_ability_result" | "run_ability" => "name",
         // 汎用のRESTツールの経路（#788）
         "get_rest_data" | "run_rest_request" => "path",
+        // 再利用ブロック・登録されたパターン（#786）
+        "get_reusable_blocks" => "block_id",
+        "get_block_patterns" => "name",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
         "update_category" | "delete_category" => "category_id",
@@ -384,11 +390,25 @@ fn extract_target_id(
     if key == "path" {
         return Some(loggable_rest_path(value));
     }
+    // 再利用ブロックのIDは、正の整数だけを残す（PR #889のレビュー）
+    if key == "block_id" {
+        return Some(
+            positive_integer_id(value)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| NOT_A_TARGET.to_string()),
+        );
+    }
     Some(match value {
         serde_json::Value::String(s) => s.clone(),
+        // オブジェクト・配列は、確かめる前の値なので、中身（資格情報等で
+        // ありうる）を監査ログに書かない（PR #889のレビュー）
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => NOT_A_TARGET.to_string(),
         other => other.to_string(),
     })
 }
+
+/// 対象の形をしていない値の、監査ログでの書き方
+const NOT_A_TARGET: &str = "(not a target)";
 
 #[derive(Clone)]
 pub struct WordPressHandler {
@@ -1253,6 +1273,25 @@ mod tests {
         assert_eq!(annotations("run_ability").idempotent_hint, Some(false));
         assert_eq!(annotations("run_rest_request").idempotent_hint, Some(false));
         assert_eq!(annotations("get_rest_data").read_only_hint, Some(true));
+        // サイト内検索・一覧は読むだけ。再利用ブロックの作成は、繰り返すと
+        // 2つできる（#786）
+        for name in [
+            "search_site",
+            "get_plugins",
+            "get_themes",
+            "get_reusable_blocks",
+            "get_block_patterns",
+        ] {
+            assert_eq!(annotations(name).read_only_hint, Some(true), "{name}");
+        }
+        assert_eq!(
+            annotations("create_reusable_block").destructive_hint,
+            Some(false)
+        );
+        assert_eq!(
+            annotations("create_reusable_block").idempotent_hint,
+            Some(false)
+        );
 
         for name in [
             "update_post",
@@ -1311,6 +1350,35 @@ mod tests {
         assert_eq!(
             extract_target_id("get_post", &args(serde_json::json!({"post_id": "abc"}))),
             Some("abc".to_string())
+        );
+        // 再利用ブロックのIDは正の整数だけ。オブジェクト・配列の中身は
+        // 書かない（PR #889のレビュー）
+        assert_eq!(
+            extract_target_id(
+                "get_reusable_blocks",
+                &args(serde_json::json!({"block_id": 41}))
+            ),
+            Some("41".to_string())
+        );
+        for value in [
+            serde_json::json!({"block_id": "secret"}),
+            serde_json::json!({"block_id": {"password": "secret"}}),
+        ] {
+            assert_eq!(
+                extract_target_id("get_reusable_blocks", &args(value)),
+                Some("(not a target)".to_string())
+            );
+        }
+        assert_eq!(
+            extract_target_id(
+                "get_block_patterns",
+                &args(serde_json::json!({"name": {"password": "secret"}}))
+            ),
+            Some("(not a target)".to_string())
+        );
+        assert_eq!(
+            extract_target_id("delete_post", &args(serde_json::json!({"post_id": [1, 2]}))),
+            Some("(not a target)".to_string())
         );
         // 対象のIDを持たないツール・知らないツールは記録しない
         assert_eq!(

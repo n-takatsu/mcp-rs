@@ -2338,8 +2338,10 @@ mod tests {
             .unwrap();
         // 33個目は`check_social_preview`（#836）、34個目は`check_post_structure`（#783）
         // 35〜37個目は、Abilities APIの`get_abilities`・`get_ability_result`・
-        // `run_ability`（#885）
-        assert_eq!(tools.len(), 39);
+        // `run_ability`（#885）。38・39個目は、汎用のRESTツール（#788）
+        // 40〜45個目は、サイト内検索・プラグインとテーマの一覧・再利用ブロック・
+        // ブロックパターン（#786）
+        assert_eq!(tools.len(), 45);
         for old in [
             "get_categories",
             "get_tags",

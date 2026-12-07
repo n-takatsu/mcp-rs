@@ -434,6 +434,107 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "search_site" => {
+                let args = params.arguments.unwrap_or_default();
+                let query = search_query_arg(&args)?;
+                let text = self.search_site(&query).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_plugins" => {
+                let args = params.arguments.unwrap_or_default();
+                let status = optional_text_arg(&args, "status")?;
+                if status
+                    .as_deref()
+                    .is_some_and(|s| s != "active" && s != "inactive")
+                {
+                    return Err(McpError::InvalidParams(
+                        "status must be 'active' or 'inactive'".to_string(),
+                    ));
+                }
+                let text = self.get_plugins_text(status.as_deref()).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_themes" => {
+                let text = self.get_themes_text().await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_reusable_blocks" => {
+                let args = params.arguments.unwrap_or_default();
+                let block_id = match args.get("block_id") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(positive_integer_id(value).ok_or_else(|| {
+                        McpError::InvalidParams("block_id must be a positive integer".to_string())
+                    })?),
+                };
+                let search = optional_text_arg(&args, "search")?;
+                let (per_page, page) = page_args(&args, 20)?;
+                let text = self
+                    .get_reusable_blocks_text(block_id, search.as_deref(), per_page, page)
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "create_reusable_block" => {
+                let args = params.arguments.unwrap_or_default();
+                // 名前の無い再利用ブロックは、エディターで見分けられない。
+                // タグだけの名前は、WordPressが取り除いて空にする（#779と同じ）
+                let title = optional_text_arg(&args, "title")?
+                    .filter(|title| !html_to_plain_text(title).trim().is_empty())
+                    .ok_or_else(|| {
+                        McpError::InvalidParams(
+                            "Missing title: give the reusable block a name with text".to_string(),
+                        )
+                    })?;
+                let synced = match args.get("synced") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::Bool(synced)) => *synced,
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "synced must be true or false".to_string(),
+                        ))
+                    }
+                };
+                let format = ContentFormat::parse(&args)?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| McpError::InvalidParams("Missing content".to_string()))?;
+                let content = self.convert_content(format, content).await?;
+                check_new_blocks(&content)?;
+                let text = self.create_reusable_block(&title, &content, synced).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_block_patterns" => {
+                let args = params.arguments.unwrap_or_default();
+                let name = optional_text_arg(&args, "name")?;
+                let category = optional_text_arg(&args, "category")?;
+                let search = optional_text_arg(&args, "search")?;
+                let text = self
+                    .get_block_patterns_text(
+                        name.as_deref(),
+                        category.as_deref(),
+                        search.as_deref(),
+                    )
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "check_post_structure" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = args

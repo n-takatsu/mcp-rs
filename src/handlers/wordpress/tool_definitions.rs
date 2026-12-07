@@ -255,6 +255,146 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "search_site".to_string(),
+            title: Some("Search the site".to_string()),
+            description: "Search the site's published posts, pages and other public post types at once (or its categories and tags with type 'term'), as the site's own search does. Returns each result's ID, title, URL, type and subtype (the post type or taxonomy). Use it to find posts to link to from another post, or the ID of a post when only its subject is known. Drafts and private posts are not found: use get_posts with status for those.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "search": {
+                        "type": "string",
+                        "description": "The words to search for"
+                    },
+                    "type": {
+                        "type": "string",
+                        "enum": ["post", "term", "post-format"],
+                        "description": "What to search (optional): 'post' (posts, pages and other post types; the default), 'term' (categories, tags and other taxonomies) or 'post-format'"
+                    },
+                    "subtype": {
+                        "type": "string",
+                        "description": "Only these post types or taxonomies (optional), comma-separated, e.g. 'page' or 'post,page' (with type 'term': 'category' or 'post_tag')"
+                    },
+                    "per_page": {
+                        "type": "number",
+                        "description": "Results per page, 1-100 (optional, default 10)"
+                    },
+                    "page": {
+                        "type": "number",
+                        "description": "Page number, from 1 (optional)"
+                    }
+                },
+                "required": ["search"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_plugins".to_string(),
+            title: Some("List plugins".to_string()),
+            description: "List the plugins installed on the site, with their version and whether each is active, to know which features the site has (for example, which SEO plugin is in use). Changes nothing: mcp-rs does not activate, deactivate or install plugins. WordPress lists plugins only to users who may manage them (administrators); otherwise the error says so.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "inactive"],
+                        "description": "Only active or only inactive plugins (optional)"
+                    }
+                },
+                "required": []
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_themes".to_string(),
+            title: Some("List themes".to_string()),
+            description: "List the themes installed on the site, with their version, whether each is the active theme, its parent theme (for a child theme), and whether it is a block theme. Changes nothing. If the credentials may not switch themes, only the active theme is listed, and the result says so.".to_string(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_reusable_blocks".to_string(),
+            title: Some("List reusable blocks".to_string()),
+            description: "List the site's reusable blocks (called patterns in the editor since WordPress 6.3; created by users, such as a call to action used in many posts), or read one with its content. A synced block is placed in a post with <!-- wp:block {\"ref\":ID} /-->, and a change to it shows everywhere it is placed; an unsynced one is a starting point whose content is copied into a post. Theme and plugin patterns are listed by get_block_patterns.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "block_id": {
+                        "type": "number",
+                        "description": "One reusable block's ID, to read its content (optional)"
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "Only blocks whose title or content has these words (optional)"
+                    },
+                    "per_page": {
+                        "type": "number",
+                        "description": "Blocks per page, 1-100 (optional, default 20)"
+                    },
+                    "page": {
+                        "type": "number",
+                        "description": "Page number, from 1 (optional)"
+                    }
+                },
+                "required": []
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "create_reusable_block".to_string(),
+            title: Some("Create a reusable block".to_string()),
+            description: "Create a reusable block (a pattern in the editor) from block markup or Markdown, such as a call to action to place in many posts. It is ready to use in the editor at once; it is not shown on the site until it is placed in a post. A synced block (the default) is placed with <!-- wp:block {\"ref\":ID} /-->, and editing it later changes every post where it is placed. Confirm the content with the user first.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "The name shown in the editor"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "The content: block markup (each block in <!-- wp:name --> ... <!-- /wp:name -->), or Markdown with content_format 'markdown'"
+                    },
+                    "content_format": {
+                        "type": "string",
+                        "enum": ["html", "markdown"],
+                        "description": "'html' (the default): content is block markup. 'markdown': content is Markdown, converted to editor blocks",
+                        "default": "html"
+                    },
+                    "synced": {
+                        "type": "boolean",
+                        "description": "true (the default): posts show the block's current content. false: an unsynced pattern, copied into posts (WordPress 6.3 and later)",
+                        "default": true
+                    }
+                },
+                "required": ["title", "content"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_block_patterns".to_string(),
+            title: Some("List block patterns".to_string()),
+            description: "List the block patterns that WordPress, the theme and plugins offer (ready-made layouts such as a header, a call to action or a pricing table), or read one with its content to copy into a post. Changes nothing. The reusable blocks that users made are listed by get_reusable_blocks. Needs WordPress 6.0 or later.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "One pattern's name, e.g. 'twentytwentyfive/cta-newsletter', to read its content (optional)"
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Only patterns in this category (optional), e.g. 'call-to-action', 'header', 'footer'"
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "Only patterns whose name, title, description or keywords have this text (optional)"
+                    }
+                },
+                "required": []
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "check_post_structure".to_string(),
             title: Some("Check a post's headings, links and images".to_string()),
             description: "Check the structure of a post, page or custom post type item for SEO, as its content is shown on the site. Changes nothing. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested. At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
