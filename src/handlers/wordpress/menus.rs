@@ -617,6 +617,21 @@ impl WordPressHandler {
                     .to_string(),
             ));
         }
+        // 設定の`post_types`にない投稿タイプへのリンクは作らない（ほかの
+        // ツールと同じ。PR #890のレビュー）
+        if let MenuTarget::Post(post_type, _) = target {
+            if !matches!(post_type.as_str(), "post" | "page")
+                && !self.allowed_post_types.iter().any(|t| t == post_type)
+            {
+                return Err(McpError::InvalidParams(format!(
+                    "post_type '{post_type}' is not allowed: mcp-rs uses only post, page{}. To use it, add it to post_types in [handlers.wordpress] (see get_post_types)",
+                    self.allowed_post_types
+                        .iter()
+                        .map(|t| format!(", {t}"))
+                        .collect::<String>()
+                )));
+            }
+        }
         let _lock = self.menu_lock.lock().await;
         let menu = self.get_menu(menu_id).await?;
         let items = self.menu_items(menu_id).await?;
@@ -636,6 +651,12 @@ impl WordPressHandler {
         body["parent"] = serde_json::json!(parent.unwrap_or(0));
         if let Some(title) = title {
             body["title"] = serde_json::json!(title);
+        }
+        // `menu_order`を送らないと、WordPressのRESTは1にし、先頭に入る。
+        // 末尾に足す（PR #890のレビュー）。`position`があれば後で動かす
+        if position.is_none() {
+            let last = items.iter().map(|item| item.menu_order).max().unwrap_or(0);
+            body["menu_order"] = serde_json::json!(last + 1);
         }
         info!("Creating a menu item in menu {}", menu_id);
         let created: serde_json::Value = self
@@ -660,7 +681,7 @@ impl WordPressHandler {
             };
             if let Err(error) = moved {
                 return Err(McpError::ExternalApi(format!(
-                    "Added menu item ID {} to menu {menu_id}, but could not move it to position {}: {error}. Do not add it again: move it with update_menu_item (item_id {})",
+                    "Added menu item ID {} to menu {menu_id}, but could not move it to position {}: {error}. Do not add it again: check the whole menu's order with get_menu_items, then move it with update_menu_item (item_id {})",
                     created.id,
                     position.unwrap_or(0),
                     created.id
@@ -1171,9 +1192,36 @@ mod tests {
             sent(&captured[before_delete..], 11),
             vec![serde_json::json!({"menu_order": 2, "parent": 0})]
         );
-        assert!(captured[before_delete..]
+        // 繰り上げは、消すより先（PR #890のレビュー）
+        let index_of = |wanted: &str| {
+            captured[before_delete..]
+                .iter()
+                .position(|(line, _)| line == wanted)
+                .unwrap_or_else(|| panic!("{wanted} is sent"))
+        };
+        assert!(
+            index_of("POST /wp-json/wp/v2/menu-items/11")
+                < index_of("DELETE /wp-json/wp/v2/menu-items/10?force=true")
+        );
+
+        // `position`がなければ、末尾の番号で足す（PR #890のレビュー）
+        let before_append = captured.len();
+        call_tool_with(
+            &handler,
+            "create_menu_item",
+            serde_json::json!({"menu_id": 2, "url": "/b", "title": "B"}),
+        )
+        .await
+        .unwrap();
+        let captured = requests.lock().await.clone();
+        let (_, body) = captured[before_append..]
             .iter()
-            .any(|(line, _)| line == "DELETE /wp-json/wp/v2/menu-items/10?force=true"));
+            .find(|(line, _)| line == "POST /wp-json/wp/v2/menu-items")
+            .expect("the item is created with POST");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["menu_order"],
+            4
+        );
     }
 
     #[tokio::test]
@@ -1215,6 +1263,11 @@ mod tests {
                 "create_menu_item",
                 serde_json::json!({"menu_id": 2, "post_id": 3, "parent": 99}),
                 "not an item",
+            ),
+            (
+                "create_menu_item",
+                serde_json::json!({"menu_id": 2, "post_id": 3, "post_type": "event"}),
+                "post_type 'event' is not allowed",
             ),
             // いちばん上は1つ（10）なので、足す項目の位置は1か2。足す前に断る
             // （PR #890のレビュー）

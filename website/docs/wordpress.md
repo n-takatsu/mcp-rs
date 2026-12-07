@@ -733,9 +733,11 @@ From v0.33.0, five tools change a classic theme's navigation menus (WordPress 5.
 
 - Changes show on the site at once, wherever the menu is assigned
 - Like the other tools, they refuse before sending: a link to a url without a title, a title with no text (in `update_menu_item`, `""` is allowed for a link to a post or term and goes back to its name), a `position` past the end, a url other than `https://`, `http://`, a path starting with `/` or `#...` (WordPress drops `javascript:` and others, leaving an empty link), and a parent that is not an item of the same menu or would put an item under itself
-- The order of a menu is one number per item across the whole menu. Moving an item renumbers the items after it, one request each; if one fails, the error says how many were changed, so check the order with `get_menu_items`. Removing an item moves its sub-items up without renumbering, the last one first, so trying again after a failure keeps their order
+- The order of a menu is one number per item across the whole menu. Moving an item renumbers the items after it, one request each; if one fails, the error says how many were changed, so check the order with `get_menu_items`. Removing an item moves its sub-items up; when the numbers follow the menu's order (as they usually do), it changes only their parent, the last one first, so trying again after a failure keeps their order. Otherwise it renumbers the items like a move, so after a failure check the order with `get_menu_items` before trying again
+- A new item without a `position` goes to the end of its parent's sub-items (or of the menu)
 - A menu whose items' parents form a loop (which WordPress does not show) is refused for moving and removing items: fix it in the WordPress admin first
-- One change to a menu runs at a time, so two requests at once (over HTTP) do not overwrite each other's order
+- Within one mcp-rs server, one change to a menu runs at a time, so two requests at once (over HTTP) do not overwrite each other's order. Changes from another mcp-rs process, the WordPress admin or other tools are not held back, and can overwrite the order
+- A link to a post type other than post and page needs that type in `post_types` in the config, like the other tools
 - They do not create or delete menus, or assign a menu to a location: do that in the WordPress admin (Appearance → Menus)
 - Menus need a WordPress user with the `edit_theme_options` capability (administrators); otherwise the tools return an error that says so
 
