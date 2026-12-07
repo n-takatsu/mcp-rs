@@ -383,6 +383,18 @@ fn explain_menu_error(error: McpError) -> McpError {
     }
 }
 
+/// 削除が、WordPressに届かなかったか、WordPressが断ったか（項目は残って
+/// いる）。4xxの応答と、接続できなかったときだけ。送った後で応答が失われた
+/// ときと、5xx（処理した後のこともある）は、消えたかどうかが分からない
+/// （PR #890のレビュー）
+fn delete_was_refused(error: &McpError) -> bool {
+    match error {
+        McpError::ExternalApi(message) => message.starts_with("WordPress API error 4"),
+        McpError::Http(error) => error.is_connect(),
+        _ => false,
+    }
+}
+
 /// 名前の引数（`title`）。タグだけの名前は、WordPressが取り除いて空にする
 fn has_text(title: &str) -> bool {
     !html_to_plain_text(title).trim().is_empty()
@@ -774,8 +786,20 @@ impl WordPressHandler {
             .execute_request_with_retry(self.authed(self.client.delete(&url)))
             .await;
         if let Err(error) = deleted {
+            let refused = delete_was_refused(&error);
             let error = explain_menu_error(error);
-            return Err(if changes.is_empty() {
+            return Err(if !refused {
+                // 送った後で応答が失われたら、消えたかどうかは分からない
+                // （PR #890のレビュー）
+                McpError::ExternalApi(format!(
+                    "{error}. Whether menu item ID {item_id} was deleted is not known: check with get_menu_items before calling delete_menu_item again{}",
+                    if changes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(". Its {moved_up} sub-items were already moved up to its place")
+                    }
+                ))
+            } else if changes.is_empty() {
                 error
             } else {
                 McpError::ExternalApi(format!(
@@ -928,6 +952,21 @@ mod tests {
             check_new_position(&items, 0, 1).unwrap_err(),
         ] {
             assert!(error.to_string().contains("IDs 10, 11"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_delete_was_refused() {
+        let api = |message: &str| McpError::ExternalApi(message.to_string());
+        assert!(delete_was_refused(&api(
+            "WordPress API error 403 Forbidden: No. (rest_cannot_delete)"
+        )));
+        for message in [
+            "WordPress API error 500 Internal Server Error: x",
+            "WordPress accepted the request (200 OK), but receiving its response failed: x",
+            "Request failed: timed out",
+        ] {
+            assert!(!delete_was_refused(&api(message)), "{message}");
         }
     }
 
