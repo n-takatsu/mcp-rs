@@ -277,6 +277,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   NetworkPolicyを適用するクラスターが要ること、プラグインを止めるときに
   送り途中の要求が監査ログに残らないことがあることを書いた。v0.32.0の
   リリースノートで、サイトのURLは応答に出ることを書いた
+- 依存クレートを、セキュリティ勧告の修正版に上げた。`Cargo.toml`の下限も
+  `serde_json = "1.0.157"`に上げたので、mcp-rsをライブラリとして使う側も、
+  勧告の対象の版を選ばない
+  - `serde_json` 1.0.145 → 1.0.157（RUSTSEC-2026-0650: 信頼できない入力から
+    `Value`を読むと、スタックが溢れうる。RUSTSEC-2026-0649: `Map`から
+    `RawValue`を読むとき、JSONとして正しいかを確かめない）。新しい依存の
+    `zmij`が加わる
 
 ## [0.32.0] - 2026-12-01
 
