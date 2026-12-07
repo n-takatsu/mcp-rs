@@ -443,6 +443,10 @@ pub struct WordPressHandler {
     allowed_abilities: Arc<Vec<String>>,
     /// 汎用のRESTツールで使ってよい名前空間とメソッド（#788）
     rest_namespaces: Arc<Vec<AllowedRestNamespace>>,
+    /// メニューを変える操作を、1つずつにする（#786。PR #890のレビュー）。
+    /// 一覧を読んでから順を書き換えるまでに、ほかの要求が同じメニューを
+    /// 変えると、古い一覧で計算した順で上書きする
+    menu_lock: Arc<tokio::sync::Mutex<()>>,
     /// カスタム投稿タイプのREST APIの場所（`rest_base`）。サイトに1回だけ聞く
     type_endpoints: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
 }
@@ -610,6 +614,7 @@ impl WordPressHandler {
             allowed_post_types: Arc::new(allowed_post_types),
             allowed_abilities: Arc::new(allowed_abilities),
             rest_namespaces: Arc::new(rest_namespaces),
+            menu_lock: Default::default(),
             type_endpoints: Default::default(),
         })
     }

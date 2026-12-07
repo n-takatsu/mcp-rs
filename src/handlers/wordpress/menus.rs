@@ -111,14 +111,63 @@ fn flatten(children: &HashMap<u64, Vec<u64>>) -> Vec<(u64, u64, usize)> {
     out
 }
 
-/// `id`の子孫か（`id`自身を含む）
+/// `id`の子孫か（`id`自身を含む）。輪になった親子でも止まる（PR #890の
+/// レビュー）
 fn is_in_subtree(children: &HashMap<u64, Vec<u64>>, id: u64, target: u64) -> bool {
-    if id == target {
-        return true;
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![id];
+    while let Some(current) = stack.pop() {
+        if current == target {
+            return true;
+        }
+        if seen.insert(current) {
+            stack.extend(children.get(&current).into_iter().flatten().copied());
+        }
     }
-    children
-        .get(&id)
-        .is_some_and(|kids| kids.iter().any(|&kid| is_in_subtree(children, kid, target)))
+    false
+}
+
+/// いちばん上からたどれない項目（親子が輪になったもの）があれば断る。
+/// WordPressはそれを表示せず、動かす先・繰り上げる先が決められない
+/// （PR #890のレビュー）
+fn check_tree(items: &[MenuItem], children: &HashMap<u64, Vec<u64>>) -> Result<(), McpError> {
+    let reachable: std::collections::HashSet<u64> =
+        flatten(children).into_iter().map(|(id, _, _)| id).collect();
+    let mut loops: Vec<u64> = items
+        .iter()
+        .map(|item| item.id)
+        .filter(|id| !reachable.contains(id))
+        .collect();
+    if loops.is_empty() {
+        return Ok(());
+    }
+    loops.sort_unstable();
+    Err(McpError::InvalidParams(format!(
+        "the menu has items whose parents form a loop, which WordPress does not show (IDs {}). Fix them in the WordPress admin (Appearance → Menus) before moving or removing items",
+        loops
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+}
+
+/// 親`parent`（0はいちばん上）の下に足す項目の`position`を、送る前に
+/// 確かめる（PR #890のレビュー。足してから断ると、やり直しで2つできる）
+pub(super) fn check_new_position(
+    items: &[MenuItem],
+    parent: u64,
+    position: u64,
+) -> Result<(), McpError> {
+    let children = children_map(items);
+    check_tree(items, &children)?;
+    let max = children.get(&parent).map_or(0, Vec::len) as u64 + 1;
+    if position == 0 || position > max {
+        return Err(McpError::InvalidParams(format!(
+            "position must be 1 to {max} (the number of items under that parent, plus 1)"
+        )));
+    }
+    Ok(())
 }
 
 /// 番号を振り直し、親か順が変わった項目を返す
@@ -148,6 +197,7 @@ pub(super) fn move_menu_item(
     position: Option<u64>,
 ) -> Result<Vec<MenuOrderChange>, McpError> {
     let mut children = children_map(items);
+    check_tree(items, &children)?;
     let current_parent = children
         .iter()
         .find(|(_, kids)| kids.contains(&id))
@@ -188,9 +238,18 @@ pub(super) fn move_menu_item(
 }
 
 /// 項目`id`を消すときの、残る項目の書き換え。子は、消す項目の位置に
-/// 繰り上げる（WordPressの管理画面と同じ）
-pub(super) fn remove_menu_item(items: &[MenuItem], id: u64) -> Vec<MenuOrderChange> {
+/// 繰り上げる（WordPressの管理画面と同じ）。
+///
+/// 番号が木の順と合っていれば（ふつうはそう）、子の親だけを変え、番号は
+/// 変えない。最後の子から繰り上げるので、途中で失敗しても、どの時点でも
+/// 木の順と番号が合い、やり直すと同じ順になる（PR #890のレビュー）。
+/// 合っていなければ、番号を振り直す
+pub(super) fn remove_menu_item(
+    items: &[MenuItem],
+    id: u64,
+) -> Result<Vec<MenuOrderChange>, McpError> {
     let mut children = children_map(items);
+    check_tree(items, &children)?;
     let kids = children.remove(&id).unwrap_or_default();
     for siblings in children.values_mut() {
         if let Some(index) = siblings.iter().position(|&kid| kid == id) {
@@ -199,7 +258,29 @@ pub(super) fn remove_menu_item(items: &[MenuItem], id: u64) -> Vec<MenuOrderChan
         }
     }
     let remaining: Vec<MenuItem> = items.iter().filter(|item| item.id != id).cloned().collect();
-    changes_after(&remaining, &children)
+    let order = |id: u64| {
+        remaining
+            .iter()
+            .find(|item| item.id == id)
+            .map_or(0, |item| item.menu_order)
+    };
+    let flat = flatten(&children);
+    let order_kept = flat
+        .windows(2)
+        .all(|pair| order(pair[0].0) < order(pair[1].0));
+    if !order_kept {
+        return Ok(changes_after(&remaining, &children));
+    }
+    Ok(flat
+        .into_iter()
+        .filter(|(kid, _, _)| kids.contains(kid))
+        .rev()
+        .map(|(kid, parent, _)| MenuOrderChange {
+            id: kid,
+            parent,
+            menu_order: order(kid),
+        })
+        .collect())
 }
 
 /// 項目のリンク先
@@ -489,12 +570,17 @@ impl WordPressHandler {
                 }))
             })
             .collect();
+        let loop_note = match check_tree(&items, &children) {
+            Ok(()) => String::new(),
+            Err(error) => format!("\nNot listed: {error}"),
+        };
         Ok(format!(
-            "Menu {} ('{}') has {} items, in the order shown (depth 0 is the top level; position is the place among the items with the same parent):\n{}",
+            "Menu {} ('{}') has {} items, in the order shown (depth 0 is the top level; position is the place among the items with the same parent):\n{}{}",
             menu_id,
             menu.get("name").and_then(|v| v.as_str()).unwrap_or(""),
             lines.len(),
-            serde_json::to_string_pretty(&lines).unwrap_or_default()
+            serde_json::to_string_pretty(&lines).unwrap_or_default(),
+            loop_note
         ))
     }
 
@@ -519,6 +605,7 @@ impl WordPressHandler {
                     .to_string(),
             ));
         }
+        let _lock = self.menu_lock.lock().await;
         let menu = self.get_menu(menu_id).await?;
         let items = self.menu_items(menu_id).await?;
         if let Some(parent) = parent.filter(|parent| *parent != 0) {
@@ -527,6 +614,9 @@ impl WordPressHandler {
                     "parent {parent} is not an item of menu {menu_id} (see get_menu_items)"
                 )));
             }
+        }
+        if let Some(position) = position {
+            check_new_position(&items, parent.unwrap_or(0), position)?;
         }
         let mut body = target.body();
         body["menus"] = serde_json::json!(menu_id);
@@ -547,22 +637,30 @@ impl WordPressHandler {
                 "WordPress created the menu item but did not return its ID".to_string(),
             )
         })?;
-        let mut note = String::new();
+        // 足した後で動かせなければ、エラーにする。足した項目は残るので、
+        // 作り直さずに動かすよう言う（PR #890のレビュー）
         if position.is_some() {
             let mut all = items;
             all.push(created.clone());
-            let changes = move_menu_item(&all, created.id, parent, position)?;
-            if let Err(error) = self.apply_menu_order(&changes).await {
-                note = format!("\nIt was added at the end, but could not be moved: {error}");
+            let moved = match move_menu_item(&all, created.id, parent, position) {
+                Ok(changes) => self.apply_menu_order(&changes).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = moved {
+                return Err(McpError::ExternalApi(format!(
+                    "Added menu item ID {} to menu {menu_id}, but could not move it to position {}: {error}. Do not add it again: move it with update_menu_item (item_id {})",
+                    created.id,
+                    position.unwrap_or(0),
+                    created.id
+                )));
             }
         }
         Ok(format!(
-            "Added menu item ID {} ('{}') to menu {} ('{}'){}. It shows on the site where the menu is assigned (see get_menus)",
+            "Added menu item ID {} ('{}') to menu {} ('{}'). It shows on the site where the menu is assigned (see get_menus)",
             created.id,
             created.title(),
             menu_id,
-            menu.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-            note
+            menu.get("name").and_then(|v| v.as_str()).unwrap_or("")
         ))
     }
 
@@ -581,6 +679,7 @@ impl WordPressHandler {
                 "Nothing to change: give title, url, parent or position".to_string(),
             ));
         }
+        let _lock = self.menu_lock.lock().await;
         let (item, menu_id) = self.menu_item(item_id).await?;
         if url.is_some() && !item.is_custom() {
             return Err(McpError::InvalidParams(
@@ -631,34 +730,59 @@ impl WordPressHandler {
             });
         }
         if let Some(changes) = changes {
-            self.apply_menu_order(&changes).await?;
+            // 名前・URLを保存した後で動かせなければ、保存したことも言う
+            // （PR #890のレビュー）
+            if let Err(error) = self.apply_menu_order(&changes).await {
+                return Err(if done.is_empty() {
+                    error
+                } else {
+                    McpError::ExternalApi(format!(
+                        "Menu item ID {item_id}: {} (saved), but moving it failed: {error}",
+                        done.join(", ")
+                    ))
+                });
+            }
             done.push(if changes.is_empty() {
                 "already in that place"
             } else {
                 "moved"
             });
         }
-        let (item, _) = self.menu_item(item_id).await?;
+        // 変えた後の名前は、読めなければ前の名前で言う（変更は済んでいる）
+        let title = match self.menu_item(item_id).await {
+            Ok((item, _)) => item.title(),
+            Err(_) => item.title(),
+        };
         Ok(format!(
-            "Updated menu item ID {item_id} ('{}') in menu {menu_id}: {}. Check the order with get_menu_items",
-            item.title(),
+            "Updated menu item ID {item_id} ('{title}') in menu {menu_id}: {}. Check the order with get_menu_items",
             done.join(", ")
         ))
     }
 
     /// `delete_menu_item`（#786）。子は、消す項目の場所に繰り上げてから消す
     pub(super) async fn delete_menu_item(&self, item_id: u64) -> Result<String, McpError> {
+        let _lock = self.menu_lock.lock().await;
         let (item, menu_id) = self.menu_item(item_id).await?;
         let items = self.menu_items(menu_id).await?;
         let moved_up = items.iter().filter(|other| other.parent == item_id).count();
-        let changes = remove_menu_item(&items, item_id);
+        let changes = remove_menu_item(&items, item_id)?;
         self.apply_menu_order(&changes).await?;
-        // メニューの項目は、ゴミ箱に入らない
+        // メニューの項目は、ゴミ箱に入らない。消せなければ、子を繰り上げた
+        // ことも言う（PR #890のレビュー）
         let url = self.menu_url(&format!("menu-items/{item_id}?force=true"));
-        let _: serde_json::Value = self
+        let deleted: Result<serde_json::Value, McpError> = self
             .execute_request_with_retry(self.authed(self.client.delete(&url)))
-            .await
-            .map_err(explain_menu_error)?;
+            .await;
+        if let Err(error) = deleted {
+            let error = explain_menu_error(error);
+            return Err(if changes.is_empty() {
+                error
+            } else {
+                McpError::ExternalApi(format!(
+                    "{error}. Menu item ID {item_id} is still in menu {menu_id}, but its {moved_up} sub-items were already moved up to its place: check with get_menu_items, and call delete_menu_item again to remove it"
+                ))
+            });
+        }
         Ok(format!(
             "Deleted menu item ID {item_id} ('{}') from menu {menu_id}{}. The linked post or page is not changed",
             item.title(),
@@ -767,20 +891,58 @@ mod tests {
     #[test]
     fn test_remove_menu_item_moves_sub_items_up() {
         let items = sample();
+        // 番号が木の順と合っていれば、子の親だけを、最後の子から変える
         assert_eq!(
-            remove_menu_item(&items, 1),
-            vec![
-                change(2, 0, 1),
-                change(3, 0, 2),
-                change(4, 0, 3),
-                change(5, 0, 4)
-            ]
+            remove_menu_item(&items, 1).unwrap(),
+            vec![change(3, 0, 3), change(2, 0, 2)]
         );
+        assert_eq!(remove_menu_item(&items, 2).unwrap(), vec![]);
+        assert_eq!(remove_menu_item(&items, 5).unwrap(), vec![]);
+
+        // 途中で失敗した（12だけ繰り上げた）後のやり直しでも、順は11、12
+        // （PR #890のレビュー）
+        let partly = vec![item(10, 0, 1), item(11, 10, 2), item(12, 0, 3)];
         assert_eq!(
-            remove_menu_item(&items, 2),
-            vec![change(3, 1, 2), change(4, 0, 3), change(5, 0, 4)]
+            remove_menu_item(&partly, 10).unwrap(),
+            vec![change(11, 0, 2)]
         );
-        assert_eq!(remove_menu_item(&items, 5), vec![]);
+
+        // 番号が木の順と合っていなければ、振り直す
+        let unordered = vec![item(1, 0, 1), item(2, 0, 3), item(3, 1, 4)];
+        assert_eq!(
+            remove_menu_item(&unordered, 1).unwrap(),
+            vec![change(3, 0, 1), change(2, 0, 2)]
+        );
+    }
+
+    /// 親子が輪になったメニューは、止まらずに断る（PR #890のレビュー）
+    #[test]
+    fn test_menu_with_a_parent_loop_is_refused() {
+        let items = vec![item(10, 11, 1), item(11, 10, 2), item(12, 0, 3)];
+        let children = children_map(&items);
+        assert!(!is_in_subtree(&children, 10, 12));
+        for error in [
+            move_menu_item(&items, 10, Some(12), None).unwrap_err(),
+            move_menu_item(&items, 12, Some(10), None).unwrap_err(),
+            remove_menu_item(&items, 12).unwrap_err(),
+            check_new_position(&items, 0, 1).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("IDs 10, 11"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_check_new_position() {
+        let items = sample();
+        assert!(check_new_position(&items, 0, 4).is_ok());
+        assert!(check_new_position(&items, 1, 3).is_ok());
+        assert!(check_new_position(&items, 4, 1).is_ok());
+        for (parent, position) in [(0, 5), (1, 4), (4, 2), (0, 0)] {
+            assert!(
+                check_new_position(&items, parent, position).is_err(),
+                "{parent} {position}"
+            );
+        }
     }
 
     #[test]
@@ -918,6 +1080,25 @@ mod tests {
             "{}",
             tool_text(&created)
         );
+        // 足した項目（13）を1番目に動かし、ほかを1つずつ下げる。削除の前に
+        // 確かめる（PR #890のレビュー）
+        let order = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
+        let sent = |captured: &[(String, String)], id: u64| -> Vec<serde_json::Value> {
+            captured
+                .iter()
+                .filter(|(line, _)| *line == format!("POST /wp-json/wp/v2/menu-items/{id}"))
+                .map(|(_, body)| order(body))
+                .collect()
+        };
+        let captured = requests.lock().await.clone();
+        assert_eq!(
+            sent(&captured, 13),
+            vec![serde_json::json!({"menu_order": 1, "parent": 0})]
+        );
+        assert_eq!(
+            sent(&captured, 12),
+            vec![serde_json::json!({"menu_order": 4, "parent": 0})]
+        );
 
         let deleted = call_tool_with(
             &handler,
@@ -932,6 +1113,7 @@ mod tests {
             tool_text(&deleted)
         );
 
+        let before_delete = captured.len();
         let captured = requests.lock().await.clone();
         let (_, body) = captured
             .iter()
@@ -944,25 +1126,13 @@ mod tests {
                 "menus": 2, "status": "publish", "parent": 0
             })
         );
-        // 足した項目を1番目に動かし、ほかを1つずつ下げる
-        let moves: Vec<&String> = captured
-            .iter()
-            .filter(|(line, _)| line.starts_with("POST /wp-json/wp/v2/menu-items/"))
-            .map(|(_, body)| body)
-            .collect();
-        let order = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
-        assert!(
-            moves
-                .iter()
-                .any(|body| order(body) == serde_json::json!({"menu_order": 1, "parent": 0})),
-            "{moves:?}"
+        // 消す前に、子（11）を親の場所に繰り上げ（番号は変えない）、消す
+        // ときはforce
+        assert_eq!(
+            sent(&captured[before_delete..], 11),
+            vec![serde_json::json!({"menu_order": 2, "parent": 0})]
         );
-        // 消す前に、子（11）を親の場所に繰り上げ、消すときはforce
-        assert!(captured
-            .iter()
-            .any(|(line, body)| line == "POST /wp-json/wp/v2/menu-items/11"
-                && order(body) == serde_json::json!({"menu_order": 1, "parent": 0})));
-        assert!(captured
+        assert!(captured[before_delete..]
             .iter()
             .any(|(line, _)| line == "DELETE /wp-json/wp/v2/menu-items/10?force=true"));
     }
@@ -1006,6 +1176,13 @@ mod tests {
                 "create_menu_item",
                 serde_json::json!({"menu_id": 2, "post_id": 3, "parent": 99}),
                 "not an item",
+            ),
+            // いちばん上は1つ（10）なので、足す項目の位置は1か2。足す前に断る
+            // （PR #890のレビュー）
+            (
+                "create_menu_item",
+                serde_json::json!({"menu_id": 2, "post_id": 3, "position": 3}),
+                "1 to 2",
             ),
             (
                 "create_menu_item",

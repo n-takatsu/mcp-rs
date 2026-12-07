@@ -732,8 +732,10 @@ From v0.33.0, five tools change a classic theme's navigation menus (WordPress 5.
 ```
 
 - Changes show on the site at once, wherever the menu is assigned
-- Like the other tools, they refuse before sending: a link to a url without a title, a title with no text, a url other than `https://`, `http://`, a path starting with `/` or `#...` (WordPress drops `javascript:` and others, leaving an empty link), and a parent that is not an item of the same menu or would put an item under itself
-- The order of a menu is one number per item across the whole menu. Moving an item renumbers the items after it, one request each; if one fails, the error says how many were changed, so check the order with `get_menu_items`
+- Like the other tools, they refuse before sending: a link to a url without a title, a title with no text (in `update_menu_item`, `""` is allowed for a link to a post or term and goes back to its name), a `position` past the end, a url other than `https://`, `http://`, a path starting with `/` or `#...` (WordPress drops `javascript:` and others, leaving an empty link), and a parent that is not an item of the same menu or would put an item under itself
+- The order of a menu is one number per item across the whole menu. Moving an item renumbers the items after it, one request each; if one fails, the error says how many were changed, so check the order with `get_menu_items`. Removing an item moves its sub-items up without renumbering, the last one first, so trying again after a failure keeps their order
+- A menu whose items' parents form a loop (which WordPress does not show) is refused for moving and removing items: fix it in the WordPress admin first
+- One change to a menu runs at a time, so two requests at once (over HTTP) do not overwrite each other's order
 - They do not create or delete menus, or assign a menu to a location: do that in the WordPress admin (Appearance → Menus)
 - Menus need a WordPress user with the `edit_theme_options` capability (administrators); otherwise the tools return an error that says so
 
