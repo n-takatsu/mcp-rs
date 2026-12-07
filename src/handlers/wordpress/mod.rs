@@ -390,11 +390,25 @@ fn extract_target_id(
     if key == "path" {
         return Some(loggable_rest_path(value));
     }
+    // 再利用ブロックのIDは、正の整数だけを残す（PR #889のレビュー）
+    if key == "block_id" {
+        return Some(
+            positive_integer_id(value)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| NOT_A_TARGET.to_string()),
+        );
+    }
     Some(match value {
         serde_json::Value::String(s) => s.clone(),
+        // オブジェクト・配列は、確かめる前の値なので、中身（資格情報等で
+        // ありうる）を監査ログに書かない（PR #889のレビュー）
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => NOT_A_TARGET.to_string(),
         other => other.to_string(),
     })
 }
+
+/// 対象の形をしていない値の、監査ログでの書き方
+const NOT_A_TARGET: &str = "(not a target)";
 
 #[derive(Clone)]
 pub struct WordPressHandler {
@@ -1336,6 +1350,35 @@ mod tests {
         assert_eq!(
             extract_target_id("get_post", &args(serde_json::json!({"post_id": "abc"}))),
             Some("abc".to_string())
+        );
+        // 再利用ブロックのIDは正の整数だけ。オブジェクト・配列の中身は
+        // 書かない（PR #889のレビュー）
+        assert_eq!(
+            extract_target_id(
+                "get_reusable_blocks",
+                &args(serde_json::json!({"block_id": 41}))
+            ),
+            Some("41".to_string())
+        );
+        for value in [
+            serde_json::json!({"block_id": "secret"}),
+            serde_json::json!({"block_id": {"password": "secret"}}),
+        ] {
+            assert_eq!(
+                extract_target_id("get_reusable_blocks", &args(value)),
+                Some("(not a target)".to_string())
+            );
+        }
+        assert_eq!(
+            extract_target_id(
+                "get_block_patterns",
+                &args(serde_json::json!({"name": {"password": "secret"}}))
+            ),
+            Some("(not a target)".to_string())
+        );
+        assert_eq!(
+            extract_target_id("delete_post", &args(serde_json::json!({"post_id": [1, 2]}))),
+            Some("(not a target)".to_string())
         );
         // 対象のIDを持たないツール・知らないツールは記録しない
         assert_eq!(

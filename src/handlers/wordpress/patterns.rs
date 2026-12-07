@@ -17,10 +17,14 @@ const PATTERN_DESCRIPTION_CHARS: usize = 200;
 /// 同期しないパターンの`wp_pattern_sync_status`の値（WordPress 6.3から）
 const UNSYNCED: &str = "unsynced";
 
-/// 再利用ブロックが同期するか。WordPress 6.3より前には同期しないものが無い
+/// 再利用ブロックが同期するか。WordPress 6.3からは、応答の最上位に
+/// `wp_pattern_sync_status`があり、`meta`からは除かれる（PR #889の
+/// レビュー）。最上位に無ければ`meta`を見る。どちらにも無い（6.3より前）
+/// ものは、同期する
 fn is_synced(block: &serde_json::Value) -> bool {
     block
-        .pointer("/meta/wp_pattern_sync_status")
+        .get("wp_pattern_sync_status")
+        .or_else(|| block.pointer("/meta/wp_pattern_sync_status"))
         .and_then(|v| v.as_str())
         != Some(UNSYNCED)
 }
@@ -112,10 +116,17 @@ fn pattern_matches(
     }
 }
 
-/// 権限が無い・API が無いときに、わけを添える
+/// 権限が無い・API が無いときに、わけを添える。版が古いと言うのは、
+/// ブロックパターンの経路が無い（`rest_no_route`）ときだけ。再利用
+/// ブロックの404は、無いIDのこと（`rest_post_invalid_id`）なので、
+/// そのまま返す（PR #889のレビュー）
 fn explain_pattern_error(error: McpError, what: &str) -> McpError {
     match &error {
-        McpError::ExternalApi(message) if message.starts_with("WordPress API error 404") => {
+        McpError::ExternalApi(message)
+            if what == "block patterns"
+                && message.starts_with("WordPress API error 404")
+                && message.contains("(rest_no_route)") =>
+        {
             McpError::ExternalApi(format!(
                 "{error}. The site's REST API has no {what}: it needs WordPress 6.0 or later"
             ))
@@ -141,7 +152,7 @@ impl WordPressHandler {
             let url = format!("{}/wp-json/wp/v2/blocks/{id}", self.base_url);
             let block: serde_json::Value = self
                 .execute_request_with_retry(
-                    self.authed(self.client.get(&url).query(&[("context", "edit")])),
+                    self.authed(self.client.get(&url).query(&[("context", "view")])),
                 )
                 .await
                 .map_err(|error| explain_pattern_error(error, "reusable blocks"))?;
@@ -159,7 +170,7 @@ impl WordPressHandler {
         let url = {
             let mut params = url::form_urlencoded::Serializer::new(String::new());
             params
-                .append_pair("context", "edit")
+                .append_pair("context", "view")
                 .append_pair("per_page", &per_page.to_string())
                 .append_pair("page", &page.to_string());
             if let Some(search) = search {
@@ -335,6 +346,46 @@ mod tests {
         assert!(!pattern_matches(&pattern, Some("banner"), Some("footer")));
     }
 
+    /// 同期の状態は、最上位（WordPress 6.3から）を見て、無ければ`meta`を
+    /// 見る。どちらにも無ければ同期する（PR #889のレビュー）
+    #[test]
+    fn test_is_synced() {
+        assert!(!is_synced(
+            &serde_json::json!({"wp_pattern_sync_status": "unsynced", "meta": {}})
+        ));
+        assert!(is_synced(
+            &serde_json::json!({"wp_pattern_sync_status": "", "meta": {}})
+        ));
+        assert!(!is_synced(
+            &serde_json::json!({"meta": {"wp_pattern_sync_status": "unsynced"}})
+        ));
+        assert!(is_synced(&serde_json::json!({"id": 1})));
+    }
+
+    /// 版が古いと言うのは、パターンの経路が無いときだけ。無いIDの404は、
+    /// そのまま返す（PR #889のレビュー）
+    #[test]
+    fn test_explain_pattern_error() {
+        let not_found = |code: &str| {
+            McpError::ExternalApi(format!(
+                "WordPress API error 404 Not Found: Not found. ({code})"
+            ))
+        };
+        let error = explain_pattern_error(not_found("rest_post_invalid_id"), "reusable blocks");
+        assert!(!error.to_string().contains("WordPress 6.0"), "{error}");
+        let error = explain_pattern_error(not_found("rest_no_route"), "reusable blocks");
+        assert!(!error.to_string().contains("WordPress 6.0"), "{error}");
+        let error = explain_pattern_error(not_found("rest_no_route"), "block patterns");
+        assert!(error.to_string().contains("WordPress 6.0"), "{error}");
+        let error = explain_pattern_error(
+            McpError::ExternalApi(
+                "WordPress API error 403 Forbidden: No. (rest_forbidden)".to_string(),
+            ),
+            "reusable blocks",
+        );
+        assert!(error.to_string().contains("edit_posts"), "{error}");
+    }
+
     #[tokio::test]
     async fn test_reusable_block_tools() {
         let block = serde_json::json!({
@@ -343,7 +394,8 @@ mod tests {
             "content": {"raw": "<!-- wp:paragraph --><p>Buy</p><!-- /wp:paragraph -->"},
             "status": "publish",
             "modified": "2026-12-01T10:00:00",
-            "meta": {"wp_pattern_sync_status": ""}
+            "wp_pattern_sync_status": "",
+            "meta": {}
         });
         let (base_url, requests) = spawn_routing_capturing_server(vec![
             ("/wp-json/wp/v2/blocks/41", block.to_string()),
@@ -351,7 +403,7 @@ mod tests {
                 "/wp-json/wp/v2/blocks?",
                 serde_json::json!([block, {
                     "id": 42, "title": {"raw": "Footer"}, "status": "publish",
-                    "meta": {"wp_pattern_sync_status": "unsynced"}
+                    "wp_pattern_sync_status": "unsynced", "meta": {}
                 }])
                 .to_string(),
             ),
@@ -359,7 +411,7 @@ mod tests {
                 "/wp-json/wp/v2/blocks",
                 serde_json::json!({
                     "id": 43, "title": {"raw": "New"}, "status": "publish",
-                    "meta": {"wp_pattern_sync_status": "unsynced"}
+                    "wp_pattern_sync_status": "unsynced", "meta": {}
                 })
                 .to_string(),
             ),
@@ -404,7 +456,7 @@ mod tests {
         let captured = requests.lock().await.clone();
         assert!(
             captured.iter().any(|(line, _)| line
-                == "GET /wp-json/wp/v2/blocks?context=edit&per_page=20&page=1&search=c"),
+                == "GET /wp-json/wp/v2/blocks?context=view&per_page=20&page=1&search=c"),
             "{captured:?}"
         );
         let (_, body) = captured
