@@ -395,6 +395,125 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "get_menus".to_string(),
+            title: Some("List navigation menus".to_string()),
+            description: "List the site's navigation menus (ID, name, the locations where each is shown) and the theme's menu locations (such as the header or footer). On a block theme, also lists the navigation posts that the Navigation block uses instead, and how to change them. Changes nothing. Menus need a WordPress user who may change the theme's options (administrators).".to_string(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_menu_items".to_string(),
+            title: Some("List a menu's items".to_string()),
+            description: "List the items of one navigation menu in the order they are shown, with each item's ID, title, URL, what it links to (a post, page, category or a url), its parent, its position among the items with the same parent, and its depth (0 is the top level). Use the IDs with update_menu_item and delete_menu_item.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "menu_id": {
+                        "type": "number",
+                        "description": "The menu's ID (see get_menus)"
+                    }
+                },
+                "required": ["menu_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "create_menu_item".to_string(),
+            title: Some("Add an item to a menu".to_string()),
+            description: "Add a link to a navigation menu: to a post or page (post_id), to a category, tag or other term (term_id), or to any url. It shows on the site at once wherever the menu is assigned, so confirm it with the user first. Without parent and position, it is added at the end of the top level.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "menu_id": {
+                        "type": "number",
+                        "description": "The menu's ID (see get_menus)"
+                    },
+                    "post_id": {
+                        "type": "number",
+                        "description": "Link to this post, page or other post type item (give one of post_id, term_id and url)"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "description": "The post type of post_id (optional, default 'post'; 'page' for pages)"
+                    },
+                    "term_id": {
+                        "type": "number",
+                        "description": "Link to this category, tag or other term's archive"
+                    },
+                    "taxonomy": {
+                        "type": "string",
+                        "description": "The taxonomy of term_id (optional, default 'category'; 'post_tag' for tags)"
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Link to this url: https:// or http://, a path of this site starting with '/', or '#...'. Needs title"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "The text shown in the menu (optional for post_id and term_id: the default is the post's or term's name)"
+                    },
+                    "parent": {
+                        "type": "number",
+                        "description": "Put it under this item of the same menu (optional; 0 or left out: the top level)"
+                    },
+                    "position": {
+                        "type": "number",
+                        "description": "Place among the items with the same parent, from 1 (optional; the default is the end)"
+                    }
+                },
+                "required": ["menu_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "update_menu_item".to_string(),
+            title: Some("Change or move a menu item".to_string()),
+            description: "Change a navigation menu item's title or url, or move it (with its sub-items) to another place: another parent, or another position among the items with the same parent. Other items' order is updated to match. The change shows on the site at once. To link the item to another post or term, delete it and add a new one.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "item_id": {
+                        "type": "number",
+                        "description": "The menu item's ID (see get_menu_items)"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "The new text shown in the menu (optional). For an item that links to a post or term, \"\" goes back to the post's or term's name"
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "The new url (optional; only for an item that links to a url)"
+                    },
+                    "parent": {
+                        "type": "number",
+                        "description": "Move it under this item of the same menu (optional; 0: the top level)"
+                    },
+                    "position": {
+                        "type": "number",
+                        "description": "Move it to this place among the items with the same parent, from 1 (optional). Without parent, it stays under the same parent"
+                    }
+                },
+                "required": ["item_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "delete_menu_item".to_string(),
+            title: Some("Remove an item from a menu".to_string()),
+            description: "Remove an item from a navigation menu, permanently (menu items have no trash). Its sub-items move up to its place. The linked post or page is not changed. Confirm with the user first.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "item_id": {
+                        "type": "number",
+                        "description": "The menu item's ID (see get_menu_items)"
+                    }
+                },
+                "required": ["item_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "check_post_structure".to_string(),
             title: Some("Check a post's headings, links and images".to_string()),
             description: "Check the structure of a post, page or custom post type item for SEO, as its content is shown on the site. Changes nothing. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested. At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),

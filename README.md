@@ -15,7 +15,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 `mcp-rs` is an MCP server written in Rust. MCP clients such as Claude Desktop and Claude Code connect to it over STDIO, and other clients over HTTP. It offers:
 
-- 45 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
+- 50 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
 - Read-only tools for one PostgreSQL, MySQL, MariaDB, SQLite, Redis, or MongoDB database (writes only when allowed)
 - The tools of external MCP servers, started as plugins (child process, Docker container, or Kubernetes Job)
 - For HTTP mode: API key or OAuth 2.1 authentication, per-caller tool limits, TLS/mTLS, rate limiting, and an audit log
@@ -30,7 +30,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **Configuration**: One TOML file, with `${VAR}` for values from environment variables
 - **Status Tool**: `mcp_rs_status` shows the version, config file, log files, and what failed to start
 
-## **WordPress Integration (45 Tools)**
+## **WordPress Integration (50 Tools)**
 
 - **Posts & Pages Management**: Create, read (full editable source), update, and delete posts and pages, with SEO metadata and scheduling; list revisions and restore one
 - **Blocks and Markdown**: Read a post as editor blocks and change one block without sending the whole body; write posts in Markdown, converted to editor blocks
@@ -40,6 +40,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), such as Redirection's redirects or Rank Math's SEO values. Only the namespaces and methods allowed in `rest_namespaces` in the config are used; by default none ([docs](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#plugin-rest-api))
 - **Site Search, Plugins and Themes**: Search the published posts, pages and other post types at once (`search_site`), for example to find posts to link to; list the plugins and themes, to know which features the site has (`get_plugins`, `get_themes`; read-only)
 - **Reusable Blocks and Patterns**: List and read the reusable blocks (synced and unsynced patterns), create one from block markup or Markdown (`get_reusable_blocks`, `create_reusable_block`), and read the block patterns that the theme and plugins offer (`get_block_patterns`)
+- **Navigation Menus**: List the menus and their items, and add, rename, move and remove items, for example to put a new page in the header menu (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`)
 - **SEO Checks**: Check a post's headings, internal links (broken and redirected ones, and the post each goes to) and images without alt text (`check_post_structure`); list the images without alt text (`get_media` with `missing_alt`) and the posts not updated for a long time (`get_posts` with `modified_before`)
 - **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images. Shrink images and convert them to WebP before upload (`max_width`, `convert_to`)
 - **Categories & Tags Management**: Create, update, and delete, with hierarchical categories

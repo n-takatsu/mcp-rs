@@ -45,6 +45,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), only in the namespaces allowed in the config (v0.33.0 and later). See [Plugin REST APIs](#plugin-rest-api)
 - **Site search, plugins and themes**: Search the published content across post types (`search_site`), and list the plugins and themes (`get_plugins`, `get_themes`) (v0.33.0 and later). See [Site search, plugins and themes](#site-info)
 - **Reusable blocks and patterns**: List, read and create reusable blocks (`get_reusable_blocks`, `create_reusable_block`), and read the block patterns that the theme and plugins offer (`get_block_patterns`) (v0.33.0 and later). See [Reusable blocks and patterns](#patterns)
+- **Navigation menus**: List the menus and their items, and add, change, move and remove items (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`) (v0.33.0 and later). See [Navigation menus](#menus)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
 ## 🖼️ Media Management
@@ -712,6 +713,31 @@ To place a synced reusable block in a post, put its reference in the content (`c
 ```
 
 These tools need a WordPress user who may edit posts (`edit_posts`). Reusable blocks are used through these tools, not through `post_types`: `wp_block` does not need to be listed there.
+
+### Navigation menus {#menus}
+
+From v0.33.0, five tools change a classic theme's navigation menus (WordPress 5.9 and later), for example to put a new page in the header menu after publishing it:
+
+- **`get_menus`**: Lists the menus (ID, name, the locations where each is shown) and the theme's menu locations (such as the header and footer, with the ID of the menu shown there)
+- **`get_menu_items`**: Lists one menu's items in the order they are shown: ID, title, URL, what each links to, its parent, its position among the items with the same parent, and its depth (0 is the top level)
+- **`create_menu_item`**: Adds a link to a post or page (`post_id`, with `post_type`, default `post`), to a category, tag or other term's archive (`term_id`, with `taxonomy`, default `category`), or to a `url` (with `title`). `parent` puts it under another item, and `position` (from 1) sets its place among the items with the same parent; by default it is added at the end of the top level
+- **`update_menu_item`**: Changes an item's `title` (for a link to a post or term, `""` goes back to its name), its `url` (links to a url only), or moves it with its sub-items (`parent`, `position`). The other items' order is updated to match
+- **`delete_menu_item`**: Removes an item, permanently (menu items have no trash). Its sub-items move up to its place. The linked post or page is not changed
+
+```json
+{
+  "tool": "create_menu_item",
+  "arguments": { "menu_id": 2, "post_id": 123, "post_type": "page", "position": 3 }
+}
+```
+
+- Changes show on the site at once, wherever the menu is assigned
+- Like the other tools, they refuse before sending: a link to a url without a title, a title with no text, a url other than `https://`, `http://`, a path starting with `/` or `#...` (WordPress drops `javascript:` and others, leaving an empty link), and a parent that is not an item of the same menu or would put an item under itself
+- The order of a menu is one number per item across the whole menu. Moving an item renumbers the items after it, one request each; if one fails, the error says how many were changed, so check the order with `get_menu_items`
+- They do not create or delete menus, or assign a menu to a location: do that in the WordPress admin (Appearance → Menus)
+- Menus need a WordPress user with the `edit_theme_options` capability (administrators); otherwise the tools return an error that says so
+
+**Block themes.** On a block theme (such as Twenty Twenty-Five), the header usually shows a Navigation block, whose links are blocks stored in a navigation post (post type `wp_navigation`), not in these menus. `get_menus` lists the navigation posts on a block theme. To change one, add `wp_navigation` to `post_types` in the config, then read it with `get_post_blocks` and change a link with `update_post_block` (`post_type: "wp_navigation"`).
 
 ## Media Management
 

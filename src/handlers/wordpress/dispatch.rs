@@ -535,6 +535,79 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "get_menus" => {
+                let text = self.get_menus_text().await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_menu_items" | "create_menu_item" | "update_menu_item" | "delete_menu_item" => {
+                let args = params.arguments.unwrap_or_default();
+                let id = |key: &str| -> Result<u64, McpError> {
+                    args.get(key).and_then(positive_integer_id).ok_or_else(|| {
+                        McpError::InvalidParams(format!("{key} must be a positive integer"))
+                    })
+                };
+                let optional_id = |key: &str| -> Result<Option<u64>, McpError> {
+                    match args.get(key) {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        // 0は、いちばん上（親なし）
+                        Some(value) if key == "parent" && value.as_u64() == Some(0) => Ok(Some(0)),
+                        Some(value) => positive_integer_id(value).map(Some).ok_or_else(|| {
+                            McpError::InvalidParams(format!("{key} must be a positive integer"))
+                        }),
+                    }
+                };
+                let title = match args.get("title") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(title)) => Some(title.as_str()),
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "title must be a string".to_string(),
+                        ))
+                    }
+                };
+                let text = match params.name.as_str() {
+                    "get_menu_items" => self.get_menu_items_text(id("menu_id")?).await?,
+                    "create_menu_item" => {
+                        let menu_id = id("menu_id")?;
+                        let target = MenuTarget::parse(&args)?;
+                        self.create_menu_item(
+                            menu_id,
+                            &target,
+                            title,
+                            optional_id("parent")?,
+                            optional_id("position")?,
+                        )
+                        .await?
+                    }
+                    "update_menu_item" => {
+                        let url = match args.get("url") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(serde_json::Value::String(url)) => Some(url.as_str()),
+                            Some(_) => {
+                                return Err(McpError::InvalidParams(
+                                    "url must be a string".to_string(),
+                                ))
+                            }
+                        };
+                        self.update_menu_item(
+                            id("item_id")?,
+                            title,
+                            url,
+                            optional_id("parent")?,
+                            optional_id("position")?,
+                        )
+                        .await?
+                    }
+                    _ => self.delete_menu_item(id("item_id")?).await?,
+                };
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "check_post_structure" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = args
