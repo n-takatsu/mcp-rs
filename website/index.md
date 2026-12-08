@@ -43,7 +43,7 @@ MCP-RS is a Model Context Protocol (MCP) server written in Rust. MCP clients suc
 
 See [Security](docs/security/) for the settings.
 
-## 🎯 WordPress MCP Tools (45 tools available)
+## 🎯 WordPress MCP Tools (50 tools available)
 
 **📝 Content Management:**
 
@@ -55,6 +55,7 @@ See [Security](docs/security/) for the settings.
 - Plugin REST APIs: read and change data through the routes plugins add (Redirection, Rank Math and others), only in the namespaces allowed in the config
 - Site search across post types, and the lists of plugins and themes
 - Reusable blocks and block patterns: list, read, and create reusable blocks
+- Navigation menus: list menus and add, rename, reorder and remove their items
 - SEO checks: headings, broken internal links and images without alt text in a post, and posts not updated for a long time
 - YouTube and social media embeds
 - Category and tag management

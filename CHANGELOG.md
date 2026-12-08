@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - WordPress本体のREST APIのうち、まだ使っていなかった機能を道具に足した
-  （#786の1つ目。メニューは別に出す）
+  （#786）
   - サイト内検索（`search_site`）: 公開した投稿・固定ページ等を、種類を
     またいで探す（`/wp/v2/search`）。内部リンクの候補探し等に使う
   - プラグインとテーマの一覧（`get_plugins`・`get_themes`。読むだけ）:
@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ブロックでない本文は、送らずに断る
   - ブロックパターン（`get_block_patterns`）: テーマ・プラグインが用意した
     パターンを、分類・言葉で絞って読む
+  - ナビゲーションメニュー（`get_menus`・`get_menu_items`・
+    `create_menu_item`・`update_menu_item`・`delete_menu_item`）:
+    クラシックテーマのメニューの項目を、足す・名前とURLを変える・
+    並べ替える（子と一緒に動かし、ほかの項目の順を振り直す）・消す（子は
+    繰り上げる）。URLの無い名前・文字の無い名前・`javascript:`等のURL・
+    ほかのメニューの親は、送らずに断る。メニューの作成・削除と、場所の
+    割り当てはしない。ブロックテーマでは、ナビゲーションの投稿
+    （`wp_navigation`）を一覧にし、ブロックのツールで直す方法を示す
 - プラグインが足したREST APIを使う、汎用のツールを足した（#788）。
   プラグインごとの道具を作らずに、Redirectionのリダイレクトや、Rank
   MathのSEOの値（abilityでは書けない）等を読み書きできる。

@@ -39,6 +39,7 @@ mod image_prep;
 mod listing;
 mod markdown;
 mod media;
+mod menus;
 mod patterns;
 mod post_structure;
 mod posts;
@@ -66,6 +67,7 @@ use self::health::*;
 use self::image_prep::*;
 use self::listing::*;
 use self::markdown::*;
+use self::menus::*;
 pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
 use self::posts::*;
 use self::replace::*;
@@ -363,6 +365,9 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         // 再利用ブロック・登録されたパターン（#786）
         "get_reusable_blocks" => "block_id",
         "get_block_patterns" => "name",
+        // メニュー（#786）
+        "get_menu_items" | "create_menu_item" => "menu_id",
+        "update_menu_item" | "delete_menu_item" => "item_id",
         "update_term" | "delete_term" => "term_id",
         // 前の版の名前（#876）。監査ログは、呼ばれた名前と引数で記録する
         "update_category" | "delete_category" => "category_id",
@@ -390,8 +395,8 @@ fn extract_target_id(
     if key == "path" {
         return Some(loggable_rest_path(value));
     }
-    // 再利用ブロックのIDは、正の整数だけを残す（PR #889のレビュー）
-    if key == "block_id" {
+    // 再利用ブロック・メニューのIDは、正の整数だけを残す（PR #889のレビュー）
+    if matches!(key, "block_id" | "menu_id" | "item_id") {
         return Some(
             positive_integer_id(value)
                 .map(|id| id.to_string())
@@ -438,6 +443,10 @@ pub struct WordPressHandler {
     allowed_abilities: Arc<Vec<String>>,
     /// 汎用のRESTツールで使ってよい名前空間とメソッド（#788）
     rest_namespaces: Arc<Vec<AllowedRestNamespace>>,
+    /// メニューを変える操作を、1つずつにする（#786。PR #890のレビュー）。
+    /// 一覧を読んでから順を書き換えるまでに、ほかの要求が同じメニューを
+    /// 変えると、古い一覧で計算した順で上書きする
+    menu_lock: Arc<tokio::sync::Mutex<()>>,
     /// カスタム投稿タイプのREST APIの場所（`rest_base`）。サイトに1回だけ聞く
     type_endpoints: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
 }
@@ -605,6 +614,7 @@ impl WordPressHandler {
             allowed_post_types: Arc::new(allowed_post_types),
             allowed_abilities: Arc::new(allowed_abilities),
             rest_namespaces: Arc::new(rest_namespaces),
+            menu_lock: Default::default(),
             type_endpoints: Default::default(),
         })
     }
@@ -1292,6 +1302,12 @@ mod tests {
             annotations("create_reusable_block").idempotent_hint,
             Some(false)
         );
+        // メニュー（#786）。項目の作成は繰り返すと2つでき、削除は戻せない
+        assert_eq!(annotations("get_menus").read_only_hint, Some(true));
+        assert_eq!(annotations("get_menu_items").read_only_hint, Some(true));
+        assert_eq!(annotations("create_menu_item").idempotent_hint, Some(false));
+        assert_eq!(annotations("update_menu_item").destructive_hint, Some(true));
+        assert_eq!(annotations("delete_menu_item").destructive_hint, Some(true));
 
         for name in [
             "update_post",
@@ -1408,6 +1424,8 @@ mod tests {
             "comment_id",
             "page_id",
             "posts_page_id",
+            "menu_id",
+            "item_id",
         ];
         let handler = rate_limited_handler(RateLimitConfig::default());
         for tool in handler.list_tools().await.unwrap() {

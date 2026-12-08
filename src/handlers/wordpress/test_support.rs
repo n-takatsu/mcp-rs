@@ -261,6 +261,7 @@ pub(super) fn handler_for_local_server(base_url: String) -> WordPressHandler {
         allowed_post_types: Arc::new(vec!["product".to_string()]),
         allowed_abilities: Arc::new(vec!["demo/allowed-*".to_string(), "other/*".to_string()]),
         rest_namespaces: Arc::new(Vec::new()),
+        menu_lock: Default::default(),
         type_endpoints: Default::default(),
     }
 }
