@@ -134,6 +134,13 @@ pub(super) struct ReceivedResponse {
 /// 呼び出しを繰り返さないように。
 pub(super) const NOT_RESENT_NOTE: &str = ". Not retried automatically: WordPress may have already processed this request. Check whether it took effect before trying again";
 
+/// WordPressがリクエストを処理したかどうか、分からないエラーか（応答の
+/// 受信・解析の失敗、再送しなかった失敗）
+pub(super) fn outcome_unknown(error: &McpError) -> bool {
+    let message = error.to_string();
+    message.contains("may have already processed") || message.contains("processed the request")
+}
+
 /// 成功（2xx）応答の本文を解析する。失敗しても再送しない：WordPressは
 /// 既にリクエストを処理済みであり、再送すると作成の重複や、削除済みの
 /// 対象への2回目の削除（404）を招くため。

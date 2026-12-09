@@ -402,7 +402,8 @@ fn extract_target_id(
         return Some(loggable_rest_path(value));
     }
     // 再利用ブロック・メニューのIDは、正の整数だけを残す（PR #889のレビュー）
-    if matches!(key, "block_id" | "menu_id" | "item_id") {
+    // `get_post_markdown`の記事のIDも（PR #896のレビュー）
+    if matches!(key, "block_id" | "menu_id" | "item_id") || tool_name == "get_post_markdown" {
         return Some(
             positive_integer_id(value)
                 .map(|id| id.to_string())
@@ -1391,6 +1392,21 @@ mod tests {
                 Some("(not a target)".to_string())
             );
         }
+        // `get_post_markdown`の記事のIDも、正の整数だけ（PR #896のレビュー）
+        assert_eq!(
+            extract_target_id(
+                "get_post_markdown",
+                &args(serde_json::json!({"post_id": 12}))
+            ),
+            Some("12".to_string())
+        );
+        assert_eq!(
+            extract_target_id(
+                "get_post_markdown",
+                &args(serde_json::json!({"post_id": "secret"}))
+            ),
+            Some("(not a target)".to_string())
+        );
         assert_eq!(
             extract_target_id(
                 "get_block_patterns",

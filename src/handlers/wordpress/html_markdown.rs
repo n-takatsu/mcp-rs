@@ -81,7 +81,13 @@ struct Prefix {
 struct List {
     ordered: bool,
     next: u64,
+    /// 開いている項目の、行頭のもの（`prefixes`）の位置。HTMLでは`</li>`を
+    /// 省けるので、次の`<li>`・リストの終わりで閉じる（PR #896のレビュー）
+    item: Option<usize>,
 }
+
+/// 順序付きリストの番号の上限（CommonMarkは9桁まで）
+const MAX_LIST_NUMBER: u64 = 999_999_999;
 
 /// 開いている表
 #[derive(Default)]
@@ -103,8 +109,12 @@ struct Writer {
     last_space: bool,
     prefixes: Vec<Prefix>,
     lists: Vec<List>,
-    /// `<pre>`の中
+    /// `<pre>`の深さ
     pre: usize,
+    /// `<pre>`の中身。閉じたときに、中身に合う長さの囲みで書く
+    pre_text: String,
+    /// コードの行の、`out`での始まりの位置（`finish`で空白・空行を変えない）
+    verbatim: std::collections::HashSet<usize>,
     /// `<code>`（`<pre>`の外）の中身。閉じたときに、中身に合う数の`` ` ``で囲む
     code: Option<String>,
     /// リンクの先。閉じたときに`](...)`を書く
@@ -160,6 +170,15 @@ impl Writer {
             }
             return;
         }
+        // コードの中の書式は書かない（Markdownのコードの中では、印にならない）
+        if self.pre > 0 {
+            match name {
+                "pre" => self.pre += 1,
+                "br" => self.pre_text.push('\n'),
+                _ => {}
+            }
+            return;
+        }
         let attr = |key: &str| {
             tag.attrs
                 .iter()
@@ -174,9 +193,7 @@ impl Writer {
                 self.heading = true;
             }
             "br" => {
-                if self.pre > 0 {
-                    self.raw("\n");
-                } else if !self.tables.is_empty() || self.heading {
+                if !self.tables.is_empty() || self.heading {
                     self.space();
                 } else {
                     // 行末の`\`は、改行（CommonMarkのhard line break）
@@ -190,10 +207,8 @@ impl Writer {
                 self.block();
             }
             "pre" if self.tables.is_empty() => {
-                self.block();
-                self.raw("```");
-                self.newline(1);
-                self.pre += 1;
+                self.pre = 1;
+                self.pre_text.clear();
             }
             "blockquote" if self.tables.is_empty() => {
                 self.block();
@@ -211,21 +226,32 @@ impl Writer {
                 }
                 let start = attr("start")
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(1);
+                    .unwrap_or(1)
+                    .min(MAX_LIST_NUMBER);
                 self.lists.push(List {
                     ordered: name == "ol",
                     next: start,
+                    item: None,
                 });
             }
             "li" if self.tables.is_empty() => {
+                self.close_item();
                 self.newline(1);
+                let depth = self.prefixes.len();
                 let marker = match self.lists.last_mut() {
-                    Some(list) if list.ordered => {
-                        let marker = format!("{}. ", list.next);
-                        list.next += 1;
-                        marker
+                    Some(list) => {
+                        list.item = Some(depth);
+                        if list.ordered {
+                            // 9桁を超える番号は、リストの項目にならない。2つ目
+                            // からの番号は表示に使われないので、上限で止める
+                            let marker = format!("{}. ", list.next);
+                            list.next = (list.next + 1).min(MAX_LIST_NUMBER);
+                            marker
+                        } else {
+                            "- ".to_string()
+                        }
                     }
-                    _ => "- ".to_string(),
+                    None => "- ".to_string(),
                 };
                 let rest = " ".repeat(marker.len());
                 self.prefixes.push(Prefix {
@@ -289,6 +315,9 @@ impl Writer {
             }
             return;
         }
+        if self.pre > 0 && name != "pre" {
+            return;
+        }
         match name {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if self.tables.is_empty() => {
                 self.heading = false;
@@ -296,25 +325,23 @@ impl Writer {
             }
             "pre" if self.pre > 0 => {
                 self.pre -= 1;
-                if !self.out.ends_with('\n') {
-                    self.newline(1);
+                if self.pre == 0 {
+                    let text = std::mem::take(&mut self.pre_text);
+                    self.write_code_block(&text);
                 }
-                self.raw("```");
-                self.block();
             }
             "blockquote" if self.tables.is_empty() => {
                 self.prefixes.pop();
                 self.block();
             }
             "ul" | "ol" if self.tables.is_empty() => {
+                self.close_item();
                 self.lists.pop();
                 if self.lists.is_empty() {
                     self.block();
                 }
             }
-            "li" if self.tables.is_empty() => {
-                self.prefixes.pop();
-            }
+            "li" if self.tables.is_empty() => self.close_item(),
             "table" => {
                 self.tables.pop();
                 self.block();
@@ -378,14 +405,7 @@ impl Writer {
             return;
         }
         if self.pre > 0 {
-            for (index, line) in text.split('\n').enumerate() {
-                if index > 0 {
-                    self.raw("\n");
-                }
-                if !line.is_empty() {
-                    self.raw(line);
-                }
-            }
+            self.pre_text.push_str(text);
             return;
         }
         for word in text.split_inclusive(char::is_whitespace) {
@@ -407,6 +427,48 @@ impl Writer {
                 self.space();
             }
         }
+    }
+
+    /// 開いているリストの項目を閉じる
+    fn close_item(&mut self) {
+        if let Some(depth) = self.lists.last_mut().and_then(|list| list.item.take()) {
+            self.prefixes.truncate(depth);
+        }
+    }
+
+    /// コードのブロックを書く。中身に3つ以上の`` ` ``が続くなら、それより
+    /// 長い囲みにする（PR #896のレビュー）
+    fn write_code_block(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n");
+        // `<pre>`の直後の改行は、HTMLでも中身に入らない
+        let text = text.strip_prefix('\n').unwrap_or(&text);
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let fence = "`".repeat(longest_run(text, '`').max(2) + 1);
+        self.block();
+        self.raw(&fence);
+        // 囲みの行で、行頭のものはすべて書いた。続きの行には`rest`を付ける
+        let prefix: String = self.prefixes.iter().map(|p| p.rest.as_str()).collect();
+        let lines: Vec<&str> = if text.is_empty() {
+            Vec::new()
+        } else {
+            text.split('\n').collect()
+        };
+        for line in lines {
+            self.out.push('\n');
+            self.verbatim.insert(self.out.len());
+            if line.is_empty() {
+                self.out.push_str(prefix.trim_end());
+            } else {
+                self.out.push_str(&prefix);
+                self.out.push_str(line);
+            }
+        }
+        self.out.push('\n');
+        self.out.push_str(&prefix);
+        self.out.push_str(&fence);
+        self.at_line_start = false;
+        self.last_space = false;
+        self.block();
     }
 
     /// 空白を1つ書く（続く空白・行頭の空白は書かない）
@@ -495,7 +557,17 @@ impl Writer {
     fn finish(self) -> String {
         let mut text = String::new();
         let mut blank = 0;
-        for line in self.out.lines() {
+        let mut start = 0;
+        for line in self.out.split('\n') {
+            let line_start = start;
+            start += line.len() + 1;
+            // コードの行は、空白・空行も中身（PR #896のレビュー）
+            if self.verbatim.contains(&line_start) {
+                blank = 0;
+                text.push_str(line);
+                text.push('\n');
+                continue;
+            }
             let line = line.trim_end();
             if line.is_empty() || line == ">" {
                 blank += 1;
@@ -521,7 +593,8 @@ impl Writer {
 fn escape_text(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
-        if matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '|') {
+        // `~`は、取り消し線・コードの囲み（`~~~`）になる（PR #896のレビュー）
+        if matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '|' | '~') {
             escaped.push('\\');
         }
         escaped.push(c);
@@ -601,6 +674,17 @@ https://www.youtube.com/watch?v=abc
         assert_eq!(
             html_to_markdown(html),
             "![A \\[cat\\]](<https://example.com/a b.jpg>)\n\nCaption\n\n| Name | Value |\n| --- | --- |\n| a\\|b | 1 |\n\nhttps://www.youtube.com/watch?v=abc\n\n[iframe](https://player.example/v/1)\n"
+        );
+    }
+
+    /// コードの中身（空白・空行・`` ``` ``）を変えない。`</li>`を省いた
+    /// リスト・9桁を超える番号・行頭の`~~~`（PR #896のレビュー）
+    #[test]
+    fn test_code_blocks_lists_and_fences() {
+        let html = "<pre>a  \n\n\n```\nb</pre><p>~~~</p><ul><li>A<li>B</ul><ol start=\"999999999\"><li>C</li><li>D</li></ol><blockquote><pre>\nx\n\ny\n</pre></blockquote><p>End</p>";
+        assert_eq!(
+            html_to_markdown(html),
+            "````\na  \n\n\n```\nb\n````\n\n\\~\\~\\~\n\n- A\n- B\n\n999999999. C\n999999999. D\n\n> ```\n> x\n>\n> y\n> ```\n\nEnd\n"
         );
     }
 

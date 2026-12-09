@@ -314,7 +314,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_site_health".to_string(),
             title: Some("Check Site Health".to_string()),
-            description: "Run the WordPress Site Health checks that WordPress offers over the REST API (automatic updates, loopback requests, HTTPS, connection to WordPress.org, the Authorization header, page cache) and return each one's result ('critical', 'recommended' or 'good') and what to do, the ones to fix first. Changes nothing. Some checks take several seconds. The Site Health screen in the WordPress admin has more checks (such as the PHP version). Needs a WordPress user who may view Site Health (administrators). wordpress_health_check, by contrast, checks only whether mcp-rs can use the site.".to_string(),
+            description: "Run the WordPress Site Health checks that WordPress offers over the REST API (automatic updates, loopback requests, HTTPS, connection to WordPress.org, page cache) and return each one's result ('critical', 'recommended' or 'good') and what to do, the ones to fix first. The Authorization header check is not run: only the Site Health screen can run it. Changes nothing. Some checks take several seconds. The Site Health screen in the WordPress admin has more checks (such as the PHP version). Needs a WordPress user who may view Site Health (administrators). wordpress_health_check, by contrast, checks only whether mcp-rs can use the site.".to_string(),
             input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
             ..Default::default()
         },
@@ -1133,7 +1133,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "update_comments".to_string(),
             title: Some("Moderate many comments".to_string()),
-            description: format!("Change the status of up to {MAX_BULK_COMMENTS} comments at once, for example to sort the comments awaiting moderation (get_comments with status 'hold') into approved, spam and trash. Approving publishes a comment; spam and trash take it off the site. The list is checked before anything is sent; then the comments are changed one by one, and a failure does not stop the rest. Returns each comment's new status; if any failed, the result is an error that lists which were changed and which were not."),
+            description: format!("Change the status of up to {MAX_BULK_COMMENTS} comments at once, for example to sort the comments awaiting moderation (get_comments with status 'hold') into approved, spam and trash. Approving publishes a comment; spam and trash take it off the site. The list is checked before anything is sent; then the comments are changed one by one, and a failure does not stop the rest. Returns each comment's new status; if any failed, the result is an error that lists which were changed, which were not, and which may or may not have changed (check those with get_comments before trying again)."),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {

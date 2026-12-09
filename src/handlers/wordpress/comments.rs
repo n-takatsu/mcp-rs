@@ -228,7 +228,7 @@ impl WordPressHandler {
     /// どれかが失敗したら、結果を`isError`にする（成功したものも書く）
     pub(super) async fn update_comments_text(&self, changes: &[(u64, String)]) -> (String, bool) {
         let mut lines = Vec::new();
-        let mut failed = 0;
+        let (mut failed, mut unknown) = (0, 0);
         for (id, status) in changes {
             match self.update_comment(*id, Some(status), None).await {
                 Ok(comment) => lines.push(format!(
@@ -236,22 +236,37 @@ impl WordPressHandler {
                     comment.post,
                     comment.status.as_deref().unwrap_or("unknown")
                 )),
+                // WordPressが変えたかもしれない（応答を受け取れなかった等）
+                Err(error) if outcome_unknown(&error) => {
+                    unknown += 1;
+                    lines.push(format!(
+                        "- ID {id}: may or may not have changed to {status}: {error}"
+                    ));
+                }
                 Err(error) => {
                     failed += 1;
                     lines.push(format!("- ID {id}: not changed ({status}): {error}"));
                 }
             }
         }
-        let head = if failed == 0 {
+        let changed = changes.len() - failed - unknown;
+        let head = if failed == 0 && unknown == 0 {
             format!("Changed {} comments:", changes.len())
         } else {
+            let unknown_note = if unknown > 0 {
+                format!("; {unknown} unknown (WordPress may have changed them)")
+            } else {
+                String::new()
+            };
             format!(
-                "Changed {} of {} comments; {failed} failed (check them with get_comments before trying again):",
-                changes.len() - failed,
+                "Changed {changed} of {} comments; {failed} failed{unknown_note} (check them with get_comments before trying again):",
                 changes.len()
             )
         };
-        (format!("{head}\n{}", lines.join("\n")), failed > 0)
+        (
+            format!("{head}\n{}", lines.join("\n")),
+            failed > 0 || unknown > 0,
+        )
     }
 
     /// コメントを消す（#639）。`force`が偽ならゴミ箱へ
@@ -395,6 +410,42 @@ X-WP-TotalPages: 1",
                 r#"POST /wp-json/wp/v2/comments/3 {"status":"spam"}"#,
             ]
         );
+    }
+
+    /// WordPressが変えたか分からないもの（応答を読めない等）は、「変えて
+    /// いない」と言わない（PR #896のレビュー）
+    #[tokio::test]
+    async fn test_update_comments_reports_unknown_outcomes() {
+        let (base, _requests) = spawn_routing_capturing_server(vec![
+            (
+                "/wp-json/wp/v2/comments/1",
+                comment_json(1, "approved", 0).to_string(),
+            ),
+            ("/wp-json/wp/v2/comments/2", "not json".to_string()),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "update_comments",
+            serde_json::json!({"comments": [
+                {"comment_id": 1, "status": "approve"},
+                {"comment_id": 2, "status": "spam"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert_eq!(result["isError"], true, "{text}");
+        assert!(
+            text.starts_with("Changed 1 of 2 comments; 0 failed; 1 unknown"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- ID 2: may or may not have changed to spam"),
+            "{text}"
+        );
+        assert!(!text.contains("not changed"), "{text}");
     }
 
     /// 読めない項目が1つでもあれば、1件も送らずに断る（#814）

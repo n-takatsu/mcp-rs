@@ -8,15 +8,20 @@
 use super::*;
 
 /// WordPressがRESTで行うサイトヘルスの検査（`/wp-site-health/v1/tests/...`）。
-/// 管理画面のサイトヘルスのほかの検査（PHPの版等）は、RESTで行えない
+/// 管理画面のサイトヘルスのほかの検査（PHPの版等）は、RESTで行えない。
+/// `authorization-header`は、管理画面が送る決まった値で確かめる検査で、
+/// mcp-rsの資格情報では、ヘッダーが届いていても「直すべき」になる
+/// （PR #896のレビュー）ので、行わない
 const SITE_HEALTH_TESTS: &[&str] = &[
     "background-updates",
     "loopback-requests",
     "https-status",
     "dotorg-communication",
-    "authorization-header",
     "page-cache",
 ];
+
+/// 行わない`authorization-header`について、結果に書くこと
+const AUTHORIZATION_HEADER_NOTE: &str = "The authorization-header check is not run: it needs a test value that only the Site Health screen sends, so run it there. mcp-rs signs in through that header, so the header reaches WordPress whenever these checks run.";
 
 /// 検査の説明を切り詰める文字数
 const HEALTH_DESCRIPTION_CHARS: usize = 400;
@@ -25,24 +30,10 @@ const HEALTH_DESCRIPTION_CHARS: usize = 400;
 pub(super) const MAX_UNUSED_MEDIA_LISTED: usize = 200;
 
 /// 使われていないメディアを探すときに、あわせて見ないもの（結果に書く）
-const UNUSED_MEDIA_NOTE: &str = "These are candidates only. mcp-rs looked at the content and featured image of every post and page (and allowed custom post type) in any status except the trash, and at the site logo and icon. It did not look at widgets, the theme's header and background images, menus, custom fields, or data that plugins keep (such as product galleries), and it cannot see other sites that link to a file. Check each one before deleting it: delete_media deletes a file permanently (the media library has no trash).";
+const UNUSED_MEDIA_NOTE: &str = "These are candidates only. mcp-rs did not look at widgets, the theme's header and background images, menus, custom fields, or data that plugins keep (such as product galleries), and it cannot see other sites that link to a file. Check each one before deleting it: delete_media deletes a file permanently (the media library has no trash).";
 
-/// アップロードのURLから、ファイルを表す部分（`/wp-content/uploads/`の後、
-/// 拡張子と`-scaled`を除く）。大きさ違いの画像（`-300x200`）も、これで始まる
-fn upload_stem(url: &str) -> Option<String> {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let path = match path.find("/wp-content/uploads/") {
-        Some(index) => &path[index + "/wp-content/uploads/".len()..],
-        None => path.rsplit_once('/').map_or(path, |(_, file)| file),
-    };
-    let stem = match path.rsplit_once('.') {
-        Some((stem, _)) if !stem.ends_with('/') => stem,
-        _ => path,
-    };
-    let stem = stem.strip_suffix("-scaled").unwrap_or(stem);
-    // 短すぎるものは、ほかの文字列に紛れる
-    (stem.chars().count() >= 3).then(|| stem.to_string())
-}
+/// 同期パターンの中の同期パターンを、何段まで展開するか
+const MAX_PATTERN_DEPTH: usize = 3;
 
 /// 本文の中で、メディアのIDを指すもの（ブロックの属性・画像のクラス等）
 fn media_ids_in(content: &str) -> std::collections::HashSet<u64> {
@@ -78,6 +69,28 @@ fn media_ids_in(content: &str) -> std::collections::HashSet<u64> {
     ids
 }
 
+/// アップロードのパス・ファイル名を、比べる形にする。%を戻し、拡張子と、
+/// WordPressが付ける`-scaled`・`-rotated`・大きさ（`-300x200`）を除く。
+/// 大きさ違いの画像も、元の画像と同じ形になる
+fn upload_key(path: &str) -> String {
+    static SIZE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"-\d+x\d+$").expect("static regex is valid"));
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    // 日本語等のファイル名は、本文とメディアのURLとで、%で書くかが違うことがある
+    let decoded = urlencoding::decode(path)
+        .map(|d| d.into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    let stem = match decoded.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !stem.ends_with('/') && !ext.contains('/') => stem,
+        _ => decoded.as_str(),
+    };
+    let stem = SIZE.replace(stem, "");
+    stem.strip_suffix("-scaled")
+        .or_else(|| stem.strip_suffix("-rotated"))
+        .unwrap_or(&stem)
+        .to_string()
+}
+
 /// メディアのファイル（元・大きさ違い）のURL
 fn media_urls(media: &WordPressMedia) -> Vec<String> {
     let mut urls: Vec<String> = media.source_url.iter().cloned().collect();
@@ -97,30 +110,75 @@ fn media_urls(media: &WordPressMedia) -> Vec<String> {
     urls
 }
 
-/// メディアが、本文等（`haystack`）・IDの集まり（`used_ids`）で使われているか
-fn media_is_used(
-    media: &WordPressMedia,
-    haystack: &str,
-    used_ids: &std::collections::HashSet<u64>,
-) -> bool {
-    if media.id.is_some_and(|id| used_ids.contains(&id)) {
-        return true;
+/// 記事が使っているメディア。本文を1度だけ読んで作り、メディアごとに
+/// 引く（本文を、メディアの数だけ探さない。PR #896のレビュー）
+#[derive(Default)]
+struct UsedMedia {
+    ids: std::collections::HashSet<u64>,
+    /// 本文のURLの、`/wp-content/uploads/`の後（`upload_key`の形）
+    uploads: std::collections::HashSet<String>,
+    /// 本文のURL・パスの、ファイル名（`upload_key`の形）
+    files: std::collections::HashSet<String>,
+}
+
+impl UsedMedia {
+    fn add_content(&mut self, content: &str) {
+        static UPLOAD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r#"wp-content/uploads/([^\s"'<>()\[\]\\,]+)"#)
+                .expect("static regex is valid")
+        });
+        static FILE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(
+                r#"([^\s"'<>()\[\]\\,=/?#&;]+\.[A-Za-z0-9]{2,5})(?:[\s"'<>()\[\]\\,?#&;]|$)"#,
+            )
+            .expect("static regex is valid")
+        });
+        // ブロックの属性の中では、`/`が`\/`になっていることがある
+        let content = content.replace("\\/", "/");
+        self.ids.extend(media_ids_in(&content));
+        for found in UPLOAD.captures_iter(&content) {
+            self.uploads.insert(upload_key(&found[1]));
+        }
+        for found in FILE.captures_iter(&content) {
+            self.files.insert(upload_key(&found[1]));
+        }
     }
-    // 日本語等のファイル名は、本文とメディアのURLとで、%で書くかが違うことがある
-    media_urls(media)
-        .iter()
-        .filter_map(|url| upload_stem(url))
-        .any(|stem| {
-            let encoded = stem
-                .split('/')
-                .map(|segment| urlencoding::encode(segment).into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            haystack.contains(&stem)
-                || haystack.contains(&encoded)
-                || urlencoding::decode(&stem)
-                    .is_ok_and(|decoded| haystack.contains(decoded.as_ref()))
+
+    /// メディアが使われているか。アップロードのものは、年月のフォルダーを
+    /// 含めて比べる（ほかの月の同じ名前のファイルと間違えない）
+    fn uses(&self, media: &WordPressMedia) -> bool {
+        if media.id.is_some_and(|id| self.ids.contains(&id)) {
+            return true;
+        }
+        media_urls(media).iter().any(|url| {
+            let path = url.split(['?', '#']).next().unwrap_or(url);
+            match path.split_once("/wp-content/uploads/") {
+                Some((_, upload)) => self.uploads.contains(&upload_key(upload)),
+                None => self
+                    .files
+                    .contains(&upload_key(path.rsplit('/').next().unwrap_or(path))),
+            }
         })
+    }
+}
+
+/// サイトヘルスの検査の、対処の案内（`actions`）。文と、リンクの先
+fn health_actions(actions: &str) -> Option<serde_json::Value> {
+    static HREF: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"href=["']([^"']+)["']"#).expect("static regex is valid")
+    });
+    let text = plain(actions);
+    let links: Vec<String> = HREF
+        .captures_iter(actions)
+        .map(|found| super::post_structure::decode_entities(&found[1]))
+        .collect();
+    if text.is_empty() && links.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "text": truncate_chars_with_ellipsis(&text, HEALTH_DESCRIPTION_CHARS),
+        "links": links,
+    }))
 }
 
 /// front matterの値（YAMLの、二重引用符で囲む文字列。JSONの文字列と同じ形）
@@ -149,30 +207,45 @@ impl WordPressHandler {
         let mut checks: Vec<serde_json::Value> = Vec::new();
         let mut unavailable: Vec<&str> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
-        let mut denied: Option<McpError> = None;
+        // 権限が無くて行えなかった検査（WordPressは、検査ごとに要る権限を
+        // 変えられる。PR #896のレビュー）
+        let mut denied: Vec<&str> = Vec::new();
+        let mut denied_error: Option<McpError> = None;
         for (test, result) in results {
             match result {
-                Ok(check) => checks.push(serde_json::json!({
-                    "test": test,
-                    "status": check.get("status"),
-                    "category": check.pointer("/badge/label"),
-                    "label": plain(check.get("label").and_then(|v| v.as_str()).unwrap_or("")),
-                    "description": truncate_chars_with_ellipsis(
-                        &plain(check.get("description").and_then(|v| v.as_str()).unwrap_or("")),
-                        HEALTH_DESCRIPTION_CHARS
-                    ),
-                })),
+                Ok(check) => {
+                    let mut entry = serde_json::json!({
+                        "test": test,
+                        "status": check.get("status"),
+                        "category": check.pointer("/badge/label"),
+                        "label": plain(check.get("label").and_then(|v| v.as_str()).unwrap_or("")),
+                        "description": truncate_chars_with_ellipsis(
+                            &plain(check.get("description").and_then(|v| v.as_str()).unwrap_or("")),
+                            HEALTH_DESCRIPTION_CHARS
+                        ),
+                    });
+                    // 対処の案内（`page-cache`のガイドへのリンク等。PR #896のレビュー）
+                    if let Some(actions) = check
+                        .get("actions")
+                        .and_then(|v| v.as_str())
+                        .and_then(health_actions)
+                    {
+                        entry["actions"] = actions;
+                    }
+                    checks.push(entry);
+                }
                 Err(error) if error.to_string().contains("(rest_no_route)") => {
                     unavailable.push(test)
                 }
                 Err(error) if is_edit_context_denied(&error) => {
-                    denied.get_or_insert(error);
+                    denied.push(test);
+                    denied_error.get_or_insert(error);
                 }
                 Err(error) => failed.push(format!("{test}: {error}")),
             }
         }
         if checks.is_empty() {
-            if let Some(error) = denied {
+            if let Some(error) = denied_error {
                 return Err(McpError::ExternalApi(format!(
                     "{error}. Site Health needs the view_site_health_checks capability (administrators have it), and the WordPress user in the mcp-rs config may not have it"
                 )));
@@ -209,9 +282,17 @@ impl WordPressHandler {
                 unavailable.join(", ")
             ));
         }
+        if !denied.is_empty() {
+            text.push_str(&format!(
+                "\nNot allowed for the WordPress user in the mcp-rs config, so not run: {}",
+                denied.join(", ")
+            ));
+        }
         if !failed.is_empty() {
             text.push_str(&format!("\nCould not run: {}", failed.join("; ")));
         }
+        text.push('\n');
+        text.push_str(AUTHORIZATION_HEADER_NOTE);
         text.push_str("\nThese are the checks WordPress runs over the REST API. The Site Health screen in the WordPress admin (Tools → Site Health) has more, such as the PHP version and inactive plugins.");
         Ok(text)
     }
@@ -247,35 +328,44 @@ impl WordPressHandler {
     /// `get_unused_media`（#814）。消さない
     pub(super) async fn get_unused_media_text(&self) -> Result<String, McpError> {
         let (media, _total) = self.get_media().await?;
-        let mut haystack = String::new();
-        let mut used_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut endpoints = vec!["posts".to_string(), "pages".to_string()];
+        let mut used = UsedMedia::default();
         // 読めなかったカスタム投稿タイプ。そこで使うメディアは、候補に入りうる
         let mut not_checked: Vec<String> = Vec::new();
+        let mut endpoints = vec!["posts".to_string(), "pages".to_string()];
         for post_type in self.allowed_post_types.iter() {
             match self.post_type_endpoint(post_type).await {
                 Ok(endpoint) => endpoints.push(endpoint),
                 Err(error) => not_checked.push(format!("{post_type} ({error})")),
             }
         }
+        // `status=any`は、検索から外す状態（プラグインが足すもの等）を含まない
+        // ので、ゴミ箱のほかの状態を並べて読む（PR #896のレビュー）
+        let statuses = self.post_statuses_except_trash().await;
         for endpoint in &endpoints {
             let read = self
                 .fetch_all_pages::<serde_json::Value>(|page| {
                     format!(
-                        "{}/wp-json/wp/v2/{}?context=edit&status=any&per_page=100&page={}&_fields=id,content,featured_media",
-                        self.base_url, endpoint, page
+                        "{}/wp-json/wp/v2/{}?context=edit&status={}&per_page=100&page={}&_fields=id,content,featured_media",
+                        self.base_url,
+                        endpoint,
+                        statuses.as_deref().unwrap_or("any"),
+                        page
                     )
                 })
                 .await;
             let items = match read {
                 Ok((items, _total)) => items,
-                Err(error) if is_edit_context_denied(&error) => {
-                    return Err(McpError::ExternalApi(format!(
-                        "{error}. get_unused_media reads every post, including drafts, so it needs credentials that may edit others' posts (Editor or Administrator)"
-                    )))
-                }
                 // 投稿・固定ページを読めなければ、候補を出さない
-                Err(error) if endpoint == "posts" || endpoint == "pages" => return Err(error),
+                Err(error) if endpoint == "posts" || endpoint == "pages" => {
+                    if is_edit_context_denied(&error) {
+                        return Err(McpError::ExternalApi(format!(
+                            "{error}. get_unused_media reads every post, including drafts, so it needs credentials that may edit others' posts (Editor or Administrator)"
+                        )));
+                    }
+                    return Err(error);
+                }
+                // カスタム投稿タイプは、読めなくても続け、読めなかったと書く
+                // （PR #896のレビュー）
                 Err(error) => {
                     not_checked.push(format!("{endpoint} ({error})"));
                     continue;
@@ -283,42 +373,21 @@ impl WordPressHandler {
             };
             for item in &items {
                 if let Some(id) = item.get("featured_media").and_then(|v| v.as_u64()) {
-                    used_ids.insert(id);
+                    used.ids.insert(id);
                 }
                 for key in ["raw", "rendered"] {
                     if let Some(text) = item
                         .pointer(&format!("/content/{key}"))
                         .and_then(|v| v.as_str())
                     {
-                        haystack.push_str(text);
-                        haystack.push('\n');
+                        used.add_content(text);
                     }
                 }
             }
         }
-        // サイトのロゴ・アイコン。読めなければ、見ないまま続ける
-        let settings: Result<serde_json::Value, McpError> = self
-            .execute_request_with_retry(
-                self.authed(
-                    self.client
-                        .get(format!("{}/wp-json/wp/v2/settings", self.base_url)),
-                ),
-            )
-            .await;
-        if let Ok(settings) = settings {
-            for key in ["site_logo", "site_icon"] {
-                if let Some(id) = settings.get(key).and_then(|v| v.as_u64()) {
-                    used_ids.insert(id);
-                }
-            }
-        }
-        // ブロックの属性の中では、`/`が`\/`になっていることがある
-        let haystack = haystack.replace("\\/", "/");
-        used_ids.extend(media_ids_in(&haystack));
-        let mut unused: Vec<&WordPressMedia> = media
-            .iter()
-            .filter(|item| !media_is_used(item, &haystack, &used_ids))
-            .collect();
+        let logo_checked = self.add_site_logo_and_icon(&mut used.ids).await;
+        let mut unused: Vec<&WordPressMedia> =
+            media.iter().filter(|item| !used.uses(item)).collect();
         unused.sort_by(|a, b| a.date.cmp(&b.date));
         let listed: Vec<serde_json::Value> = unused
             .iter()
@@ -339,14 +408,33 @@ impl WordPressHandler {
         } else {
             String::new()
         };
+        let looked_at = format!(
+            "mcp-rs looked at the content and featured image of every post and page (and allowed custom post type) in {}{}.",
+            match &statuses {
+                Some(statuses) => format!("these statuses: {statuses}"),
+                None => "any status except the trash".to_string(),
+            },
+            if logo_checked {
+                ", and at the site logo and icon"
+            } else {
+                ""
+            }
+        );
         let mut text = format!(
-            "Found {} media files that no post seems to use, of {} in the media library{}:\n{}\n{}",
+            "Found {} media files that no post seems to use, of {} in the media library{}:\n{}\n{}\n{}",
             unused.len(),
             media.len(),
             more,
             serde_json::to_string_pretty(&listed).unwrap_or_default(),
+            looked_at,
             UNUSED_MEDIA_NOTE
         );
+        if statuses.is_none() {
+            text.push_str("\nWordPress did not list its post statuses, so posts in statuses that status=any leaves out (some added by plugins) were not checked.");
+        }
+        if !logo_checked {
+            text.push_str("\nThe site logo and icon could not be read, so they may be listed too.");
+        }
         if !not_checked.is_empty() {
             text.push_str(&format!(
                 "\nThese post types could not be read, so media used only there is listed too: {}",
@@ -354,6 +442,63 @@ impl WordPressHandler {
             ));
         }
         Ok(text)
+    }
+
+    /// ゴミ箱のほかの、記事の状態（`publish,draft,...`）。読めなければ`None`
+    async fn post_statuses_except_trash(&self) -> Option<String> {
+        let url = format!("{}/wp-json/wp/v2/statuses", self.base_url);
+        let statuses: serde_json::Value = self
+            .execute_request_with_retry(self.authed(self.client.get(&url)))
+            .await
+            .ok()?;
+        let mut names: Vec<&str> = statuses
+            .as_object()?
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !matches!(*name, "trash" | "auto-draft" | "inherit"))
+            .filter(|name| {
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+            .collect();
+        names.sort_unstable();
+        (!names.is_empty()).then(|| names.join(","))
+    }
+
+    /// サイトのロゴ・アイコンのIDを足す。読めたら真。RESTの入口
+    /// （`/wp-json/`）は編集者でも読め、設定（`/wp/v2/settings`）は管理者
+    /// だけが読める（PR #896のレビュー）
+    async fn add_site_logo_and_icon(&self, ids: &mut std::collections::HashSet<u64>) -> bool {
+        let mut add = |found: &serde_json::Value| {
+            let mut any = false;
+            for key in ["site_logo", "site_icon"] {
+                if let Some(value) = found.get(key) {
+                    any = true;
+                    if let Some(id) = value.as_u64() {
+                        ids.insert(id);
+                    }
+                }
+            }
+            any
+        };
+        let index: Result<serde_json::Value, McpError> = self
+            .execute_request_with_retry(self.authed(self.client.get(format!(
+                "{}/wp-json/?_fields=site_logo,site_icon",
+                self.base_url
+            ))))
+            .await;
+        if index.is_ok_and(|index| add(&index)) {
+            return true;
+        }
+        let settings: Result<serde_json::Value, McpError> = self
+            .execute_request_with_retry(
+                self.authed(
+                    self.client
+                        .get(format!("{}/wp-json/wp/v2/settings", self.base_url)),
+                ),
+            )
+            .await;
+        settings.is_ok_and(|settings| add(&settings))
     }
 
     /// `get_post_markdown`（#814）。ブロックエディターの記事は原文から、
@@ -375,13 +520,12 @@ impl WordPressHandler {
             ));
         }
         let body = match post.content.as_ref() {
-            Some(content) => {
-                let html = match content.raw.as_deref() {
-                    Some(raw) if raw.contains("<!-- wp:") => raw,
-                    _ => content.rendered.as_str(),
-                };
-                html_to_markdown(html)
-            }
+            Some(content) => match content.raw.as_deref() {
+                Some(raw) if raw.contains("<!-- wp:") => {
+                    html_to_markdown(&self.expand_synced_patterns(raw).await)
+                }
+                _ => html_to_markdown(&content.rendered),
+            },
             None => String::new(),
         };
         let title = post
@@ -450,16 +594,93 @@ impl WordPressHandler {
             front.push(format!("excerpt: {}", yaml_string(&plain(excerpt))));
         }
         if let Some(media_id) = post.featured_media.filter(|id| *id != 0) {
-            match self.get_media_item(media_id).await {
-                Ok(media) => {
-                    if let Some(url) = media.source_url.filter(|u| !u.is_empty()) {
-                        front.push(format!("featured_image: {}", yaml_string(&url)));
-                    }
-                }
-                Err(_) => front.push(format!("featured_media: {media_id}")),
+            // URLが分からなければ、IDを書く（PR #896のレビュー）
+            match self
+                .get_media_item(media_id)
+                .await
+                .ok()
+                .and_then(|media| media.source_url)
+                .filter(|url| !url.is_empty())
+            {
+                Some(url) => front.push(format!("featured_image: {}", yaml_string(&url))),
+                None => front.push(format!("featured_media: {media_id}")),
             }
         }
         Ok(format!("---\n{}\n---\n\n{}", front.join("\n"), body))
+    }
+
+    /// 同期パターン（`<!-- wp:block {"ref":N} /-->`）を、その中身にする。
+    /// 本文の原文には参照しか無い（PR #896のレビュー）。読めなかったものは、
+    /// 本文が欠けていると書く
+    async fn expand_synced_patterns(&self, raw: &str) -> String {
+        static REF: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"<!-- wp:block (\{[^>]*?\}) /-->").expect("static regex is valid")
+        });
+        let missing = |id: u64| {
+            format!(
+                "<p>(Synced pattern {id} could not be read, so its content is missing here)</p>"
+            )
+        };
+        let mut contents: std::collections::HashMap<u64, Option<String>> =
+            std::collections::HashMap::new();
+        let mut text = raw.to_string();
+        // パターンの中のパターンも展開する。互いを含むものは、深さで止める
+        for _ in 0..MAX_PATTERN_DEPTH {
+            let refs: Vec<(String, Option<u64>)> = REF
+                .captures_iter(&text)
+                .map(|found| {
+                    let id = serde_json::from_str::<serde_json::Value>(&found[1])
+                        .ok()
+                        .and_then(|attrs| attrs.get("ref").and_then(|v| v.as_u64()));
+                    (found[0].to_string(), id)
+                })
+                .collect();
+            if refs.is_empty() {
+                return text;
+            }
+            for (comment, id) in refs {
+                let replacement = match id {
+                    Some(id) => {
+                        let content = match contents.get(&id) {
+                            Some(content) => content.clone(),
+                            None => {
+                                let content = self.synced_pattern_content(id).await;
+                                contents.insert(id, content.clone());
+                                content
+                            }
+                        };
+                        content.unwrap_or_else(|| missing(id))
+                    }
+                    None => String::new(),
+                };
+                text = text.replacen(&comment, &replacement, 1);
+            }
+        }
+        // 深さを超えたもの
+        REF.replace_all(&text, |found: &regex::Captures| {
+            serde_json::from_str::<serde_json::Value>(&found[1])
+                .ok()
+                .and_then(|attrs| attrs.get("ref").and_then(|v| v.as_u64()))
+                .map(missing)
+                .unwrap_or_default()
+        })
+        .into_owned()
+    }
+
+    /// 同期パターン（再利用ブロック）の原文
+    async fn synced_pattern_content(&self, id: u64) -> Option<String> {
+        let url = format!("{}/wp-json/wp/v2/blocks/{id}", self.base_url);
+        let block: serde_json::Value = self
+            .execute_request_with_retry(
+                self.authed(self.client.get(&url).query(&[("context", "view")])),
+            )
+            .await
+            .ok()?;
+        block
+            .pointer("/content/raw")
+            .or_else(|| block.pointer("/content/rendered"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
     }
 
     /// IDの順の、名前（ユーザー・カテゴリー・タグ）。読めなかったものは
@@ -494,20 +715,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_upload_stem() {
+    fn test_upload_key() {
         assert_eq!(
-            upload_stem("https://example.com/wp-content/uploads/2024/05/photo-scaled.jpg"),
-            Some("2024/05/photo".to_string())
+            upload_key("2024/05/photo-scaled.jpg"),
+            "2024/05/photo".to_string()
         );
         assert_eq!(
-            upload_stem("https://example.com/wp-content/uploads/2024/05/photo-300x200.jpg?x=1"),
-            Some("2024/05/photo-300x200".to_string())
+            upload_key("2024/05/photo-300x200.jpg?x=1"),
+            "2024/05/photo".to_string()
         );
         assert_eq!(
-            upload_stem("https://cdn.example.com/files/report.pdf"),
-            Some("report".to_string())
+            upload_key("2024/05/%E5%86%99%E7%9C%9F.jpg"),
+            "2024/05/写真".to_string()
         );
-        assert_eq!(upload_stem("https://example.com/a.png"), None);
+        assert_eq!(upload_key("a.png"), "a".to_string());
     }
 
     #[test]
@@ -527,29 +748,28 @@ mod tests {
     }
 
     #[test]
-    fn test_media_is_used() {
-        let used = std::collections::HashSet::from([1]);
-        let haystack = "<img src=\"https://example.com/wp-content/uploads/2024/05/b-150x150.jpg\"> 2024/05/%E5%86%99%E7%9C%9F.jpg";
-        assert!(media_is_used(
-            &media(1, "https://example.com/wp-content/uploads/x/a.jpg"),
-            haystack,
-            &used
-        ));
-        assert!(media_is_used(
-            &media(2, "https://example.com/wp-content/uploads/2024/05/b.jpg"),
-            haystack,
-            &used
-        ));
-        assert!(media_is_used(
-            &media(3, "https://example.com/wp-content/uploads/2024/05/写真.jpg"),
-            haystack,
-            &used
-        ));
-        assert!(!media_is_used(
-            &media(4, "https://example.com/wp-content/uploads/2024/05/c.jpg"),
-            haystack,
-            &used
-        ));
+    fn test_used_media() {
+        let mut used = UsedMedia::default();
+        used.ids.insert(1);
+        used.add_content("<img src=\"https://example.com/wp-content/uploads/2024/05/b-150x150.jpg\"> <a href=\"/wp-content/uploads/2024/05/%E5%86%99%E7%9C%9F.jpg\">x</a>");
+        used.add_content(r#"<img src="https://example.com/wp-content/uploads/a.png"><img src="https://cdn.example.net/files/report.pdf?v=2">"#);
+        for (id, url) in [
+            (1, "https://example.com/wp-content/uploads/x/a.jpg"),
+            (2, "https://example.com/wp-content/uploads/2024/05/b.jpg"),
+            (3, "https://example.com/wp-content/uploads/2024/05/写真.jpg"),
+            // 短いファイル名も、URLが同じなら使われている（PR #896のレビュー）
+            (5, "https://example.com/wp-content/uploads/a.png"),
+            (6, "https://cdn.example.net/files/report.pdf"),
+        ] {
+            assert!(used.uses(&media(id, url)), "{url}");
+        }
+        for (id, url) in [
+            (4, "https://example.com/wp-content/uploads/2024/05/c.jpg"),
+            // 別の月の、同じ名前のファイル
+            (7, "https://example.com/wp-content/uploads/2023/01/b.jpg"),
+        ] {
+            assert!(!used.uses(&media(id, url)), "{url}");
+        }
     }
 
     const LIST: &str = "200 OK\r\nX-WP-Total: 1\r\nX-WP-TotalPages: 1";
@@ -576,19 +796,25 @@ mod tests {
             ),
             (
                 "/wp-json/wp-site-health/v1/tests/loopback-requests",
-                "200 OK",
-                check("recommended", "Loopback"),
-            ),
-            (
-                "/wp-json/wp-site-health/v1/tests/authorization-header",
-                "200 OK",
-                check("good", "Auth header"),
-            ),
-            (
-                "/wp-json/wp-site-health/v1/tests/page-cache",
                 "404 Not Found",
                 r#"{"code":"rest_no_route","message":"No route was found","data":{"status":404}}"#
                     .to_string(),
+            ),
+            // 検査ごとに権限が違うことがある（PR #896のレビュー）
+            (
+                "/wp-json/wp-site-health/v1/tests/dotorg-communication",
+                "403 Forbidden",
+                r#"{"code":"rest_forbidden","message":"Sorry, you are not allowed to do that.","data":{"status":403}}"#.to_string(),
+            ),
+            (
+                "/wp-json/wp-site-health/v1/tests/page-cache",
+                "200 OK",
+                serde_json::json!({
+                    "label": "Page cache", "status": "recommended", "badge": {"label": "Performance"},
+                    "description": "<p>Slow</p>", "test": "page_cache",
+                    "actions": "<p><a href=\"https://example.org/cache?a=1&amp;b=2\" target=\"_blank\">Learn more about page cache</a></p>"
+                })
+                .to_string(),
             ),
         ])
         .await;
@@ -598,7 +824,7 @@ mod tests {
             .unwrap();
         let text = tool_text(&result);
         assert!(
-            text.starts_with("Site Health: 1 critical, 1 recommended, 2 good"),
+            text.starts_with("Site Health: 1 critical, 1 recommended, 1 good"),
             "{text}"
         );
         assert!(
@@ -606,14 +832,26 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Fine & dandy"), "{text}");
+        // 対処の案内とリンク（PR #896のレビュー）
         assert!(
-            text.contains("Not available on this WordPress version: page-cache"),
+            text.contains("\"text\": \"Learn more about page cache\""),
             "{text}"
         );
         assert!(
-            text.contains("Could not run: dotorg-communication"),
+            text.contains("\"https://example.org/cache?a=1&b=2\""),
             "{text}"
         );
+        assert!(
+            text.contains("Not available on this WordPress version: loopback-requests"),
+            "{text}"
+        );
+        assert!(text.contains("so not run: dotorg-communication"), "{text}");
+        // `authorization-header`は、mcp-rsの資格情報では正しく確かめられない
+        assert!(
+            text.contains("The authorization-header check is not run"),
+            "{text}"
+        );
+        assert!(!text.contains("Could not run"), "{text}");
 
         // 権限が無ければ、何が要るかを言う
         let base = spawn_routing_server(vec![(
@@ -671,23 +909,30 @@ mod tests {
         .to_string();
         let base = spawn_routing_server(vec![
             ("/wp-json/wp/v2/media?", "200 OK\r\nX-WP-Total: 5\r\nX-WP-TotalPages: 1", media),
+            // `status=any`が含まない状態も読む（PR #896のレビュー）
             (
-                "/wp-json/wp/v2/posts?context=edit&status=any",
+                "/wp-json/wp/v2/statuses",
+                "200 OK",
+                r#"{"publish":{},"draft":{},"trash":{},"members-only":{}}"#.to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/posts?context=edit&status=draft,members-only,publish&",
                 LIST,
                 r#"[{"id":10,"content":{"raw":"<img src=\"https:\/\/example.com\/wp-content\/uploads\/2024\/05\/in-content-300x200.jpg\">","rendered":""},"featured_media":0}]"#.to_string(),
             ),
             (
-                "/wp-json/wp/v2/pages?context=edit&status=any",
+                "/wp-json/wp/v2/pages?context=edit&status=draft,members-only,publish&",
                 LIST,
                 r#"[{"id":11,"content":{"raw":"","rendered":"<img class=\"wp-image-5\">"},"featured_media":0}]"#.to_string(),
             ),
             ("/wp-json/wp/v2/types/product", "200 OK", product_type_json()),
             (
-                "/wp-json/wp/v2/products?context=edit&status=any",
+                "/wp-json/wp/v2/products?context=edit&status=draft,members-only,publish&",
                 LIST,
                 r#"[{"id":21,"content":{"raw":"","rendered":""},"featured_media":2}]"#.to_string(),
             ),
-            ("/wp-json/wp/v2/settings", "200 OK", r#"{"site_logo":4,"site_icon":0}"#.to_string()),
+            // ロゴ・アイコンは、編集者でも読めるRESTの入口から（PR #896のレビュー）
+            ("/wp-json/?", "200 OK", r#"{"site_logo":4,"site_icon":0}"#.to_string()),
         ])
         .await;
         let handler = handler_for_local_server(base);
@@ -705,6 +950,12 @@ mod tests {
         }
         assert!(
             text.contains("delete_media deletes a file permanently"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "in these statuses: draft,members-only,publish, and at the site logo and icon."
+            ),
             "{text}"
         );
 
@@ -730,6 +981,43 @@ mod tests {
             text.contains("These post types could not be read, so media used only there is listed too: product ("),
             "{text}"
         );
+        // 状態・ロゴを読めなければ、見なかったと書く
+        assert!(
+            text.contains("WordPress did not list its post statuses"),
+            "{text}"
+        );
+        assert!(
+            text.contains("The site logo and icon could not be read"),
+            "{text}"
+        );
+
+        // カスタム投稿タイプの一覧だけが断られても、続ける（PR #896のレビュー）
+        let base = spawn_routing_server(vec![
+            (
+                "/wp-json/wp/v2/media?",
+                LIST,
+                serde_json::json!([upload(2, "featured.jpg")]).to_string(),
+            ),
+            ("/wp-json/wp/v2/posts?", LIST, "[]".to_string()),
+            ("/wp-json/wp/v2/pages?", LIST, "[]".to_string()),
+            ("/wp-json/wp/v2/types/product", "200 OK", product_type_json()),
+            (
+                "/wp-json/wp/v2/products?",
+                "403 Forbidden",
+                r#"{"code":"rest_forbidden_context","message":"Sorry, you are not allowed to edit posts in this post type.","data":{"status":403}}"#.to_string(),
+            ),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(&handler, "get_unused_media", serde_json::json!({}))
+            .await
+            .unwrap();
+        let text = tool_text(&result);
+        assert!(text.starts_with("Found 1 media files"), "{text}");
+        assert!(
+            text.contains("These post types could not be read, so media used only there is listed too: products ("),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -740,7 +1028,7 @@ mod tests {
             "slug": "%e6%97%a5%e6%9c%ac",
             "title": {"raw": "Hello & \"world\"", "rendered": "Hello &amp; &#8220;world&#8221;"},
             "content": {
-                "raw": "<!-- wp:paragraph --><p>Body <strong>text</strong></p><!-- /wp:paragraph -->",
+                "raw": "<!-- wp:paragraph --><p>Body <strong>text</strong></p><!-- /wp:paragraph --><!-- wp:block {\"ref\":30} /--><!-- wp:block {\"ref\":31} /-->",
                 "rendered": "<p>Body</p>", "protected": false
             },
             "excerpt": {"raw": "Short", "rendered": "<p>Short</p>"},
@@ -755,10 +1043,33 @@ mod tests {
                 "200 OK",
                 r#"[{"id":4,"name":"News &amp; notes"}]"#.to_string(),
             ),
+            // 同期パターンは、その中身にする。読めなければ、欠けていると書く
+            // （PR #896のレビュー）
+            (
+                "/wp-json/wp/v2/blocks/30",
+                "200 OK",
+                r#"{"id":30,"content":{"raw":"<!-- wp:paragraph --><p>From pattern</p><!-- /wp:paragraph -->"}}"#.to_string(),
+            ),
             (
                 "/wp-json/wp/v2/media/9",
                 "200 OK",
                 r#"{"id":9,"status":"inherit","source_url":"https://example.com/wp-content/uploads/f.jpg"}"#.to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/posts/8",
+                "200 OK",
+                serde_json::json!({
+                    "id": 8, "status": "draft", "type": "post",
+                    "title": {"raw": "No URL", "rendered": "No URL"},
+                    "content": {"raw": "", "rendered": "", "protected": false},
+                    "featured_media": 10
+                })
+                .to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/media/10",
+                "200 OK",
+                r#"{"id":10,"status":"inherit"}"#.to_string(),
             ),
         ])
         .await;
@@ -772,7 +1083,21 @@ mod tests {
         .unwrap();
         assert_eq!(
             tool_text(&result),
-            "---\ntitle: \"Hello & \\\"world\\\"\"\nid: 7\ntype: \"post\"\nstatus: \"publish\"\ndate: \"2026-01-02T03:04:05\"\nlink: \"https://example.com/p/\"\nslug: \"日本\"\nauthor: \"Ann\"\ncategories: [\"News & notes\"]\nexcerpt: \"Short\"\nfeatured_image: \"https://example.com/wp-content/uploads/f.jpg\"\n---\n\nBody **text**\n"
+            "---\ntitle: \"Hello & \\\"world\\\"\"\nid: 7\ntype: \"post\"\nstatus: \"publish\"\ndate: \"2026-01-02T03:04:05\"\nlink: \"https://example.com/p/\"\nslug: \"日本\"\nauthor: \"Ann\"\ncategories: [\"News & notes\"]\nexcerpt: \"Short\"\nfeatured_image: \"https://example.com/wp-content/uploads/f.jpg\"\n---\n\nBody **text**\n\nFrom pattern\n\n(Synced pattern 31 could not be read, so its content is missing here)\n"
+        );
+
+        // アイキャッチのURLが無ければ、IDを書く（PR #896のレビュー）
+        let result = call_tool_with(
+            &handler,
+            "get_post_markdown",
+            serde_json::json!({"post_id": 8}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tool_text(&result).contains("\nfeatured_media: 10\n"),
+            "{}",
+            tool_text(&result)
         );
 
         // 許していない投稿タイプは、読まずに断る
