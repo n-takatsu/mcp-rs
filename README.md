@@ -15,7 +15,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 `mcp-rs` is an MCP server written in Rust. MCP clients such as Claude Desktop and Claude Code connect to it over STDIO, and other clients over HTTP. It offers:
 
-- 50 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
+- 55 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
 - Read-only tools for one PostgreSQL, MySQL, MariaDB, SQLite, Redis, or MongoDB database (writes only when allowed)
 - The tools of external MCP servers, started as plugins (child process, Docker container, or Kubernetes Job)
 - For HTTP mode: API key or OAuth 2.1 authentication, per-caller tool limits, TLS/mTLS, rate limiting, and an audit log
@@ -44,7 +44,8 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **SEO Checks**: Check a post's headings, internal links (broken and redirected ones, and the post each goes to) and images without alt text (`check_post_structure`); list the images without alt text (`get_media` with `missing_alt`) and the posts not updated for a long time (`get_posts` with `modified_before`)
 - **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images. Shrink images and convert them to WebP before upload (`max_width`, `convert_to`)
 - **Categories & Tags Management**: Create, update, and delete, with hierarchical categories
-- **Comments**: List by status (awaiting moderation, spam and others), approve, mark as spam, reply, and delete
+- **Comments**: List by status (awaiting moderation, spam and others), approve, mark as spam, reply, and delete; sort many comments awaiting moderation into approved, spam and trash at once (`update_comments`)
+- **Site Maintenance**: Run the WordPress Site Health checks (`get_site_health`), list media that no post seems to use (`get_unused_media`; deletes nothing), list the authors with their IDs (`get_users`; no email addresses), and export a post as Markdown with front matter (`get_post_markdown`)
 - **YouTube & Social Embeds**: Rich media integration with security validation
 - **Site Settings**: Read and update site settings and the front page configuration
 - **Health Check**: Verify connectivity, authentication, permissions, and media upload capability

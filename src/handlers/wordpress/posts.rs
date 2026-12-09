@@ -2340,8 +2340,10 @@ mod tests {
         // 35〜37個目は、Abilities APIの`get_abilities`・`get_ability_result`・
         // `run_ability`（#885）。38・39個目は、汎用のRESTツール（#788）
         // 40〜45個目は、サイト内検索・プラグインとテーマの一覧・再利用ブロック・
-        // ブロックパターン（#786）、46〜50個目はメニュー（#786）
-        assert_eq!(tools.len(), 50);
+        // ブロックパターン（#786）、46〜50個目はメニュー（#786）。51〜55個目は、運用の小さな
+        // 道具（コメントの一括処理・サイトヘルス・投稿者・使われていないメディア・
+        // Markdownの書き出し。#814）
+        assert_eq!(tools.len(), 55);
         for old in [
             "get_categories",
             "get_tags",

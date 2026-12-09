@@ -2552,6 +2552,7 @@ dependencies = [
  "env_logger",
  "futures",
  "futures-util",
+ "html5ever",
  "http",
  "http-body-util",
  "hyper",

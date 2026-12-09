@@ -467,6 +467,31 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            // 運用の小さな道具（#814）
+            "get_site_health" | "get_users" | "get_unused_media" => {
+                let text = match params.name.as_str() {
+                    "get_site_health" => self.get_site_health_text().await?,
+                    "get_users" => self.get_users_text().await?,
+                    _ => self.get_unused_media_text().await?,
+                };
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "get_post_markdown" => {
+                let args = params.arguments.unwrap_or_default();
+                let post_id = positive_id_arg(&args, "post_id")?
+                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+                let post_type = optional_text_arg(&args, "post_type")?;
+                let text = self
+                    .get_post_markdown_text(post_id, post_type.as_deref().unwrap_or("post"))
+                    .await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "get_reusable_blocks" => {
                 let args = params.arguments.unwrap_or_default();
                 let block_id = match args.get("block_id") {
@@ -1862,6 +1887,15 @@ impl WordPressHandler {
                         "text": format!("Updated comment {}", comment_summary(&comment))
                     }],
                     "isError": false
+                }))
+            }
+            "update_comments" => {
+                let args = params.arguments.unwrap_or_default();
+                let changes = bulk_comments_arg(&args)?;
+                let (text, is_error) = self.update_comments_text(&changes).await;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": is_error
                 }))
             }
             "delete_comment" => {

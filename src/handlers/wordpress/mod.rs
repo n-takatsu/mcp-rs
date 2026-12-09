@@ -35,6 +35,7 @@ mod dispatch;
 mod embeds;
 mod format;
 mod health;
+mod html_markdown;
 mod image_prep;
 mod listing;
 mod markdown;
@@ -48,6 +49,7 @@ mod resources;
 mod rest;
 mod revisions;
 mod settings;
+mod site_ops;
 mod slug;
 mod social_preview;
 mod terms;
@@ -64,6 +66,7 @@ use self::comments::*;
 use self::discovery::*;
 use self::format::*;
 use self::health::*;
+use self::html_markdown::*;
 use self::image_prep::*;
 use self::listing::*;
 use self::markdown::*;
@@ -75,6 +78,7 @@ use self::resources::*;
 pub(crate) use self::rest::REST_NAMESPACES_NOTE;
 use self::rest::*;
 use self::revisions::*;
+use self::site_ops::*;
 use self::slug::*;
 use self::terms::*;
 #[cfg(test)]
@@ -356,7 +360,9 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "update_post_block"
         | "restore_revision"
         | "check_social_preview"
-        | "check_post_structure" => "post_id",
+        | "check_post_structure"
+        // Markdownの書き出し（#814）
+        | "get_post_markdown" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
         // abilityの名前（#885）
         "get_ability_result" | "run_ability" => "name",

@@ -312,6 +312,47 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "get_site_health".to_string(),
+            title: Some("Check Site Health".to_string()),
+            description: "Run the WordPress Site Health checks that WordPress offers over the REST API (automatic updates, loopback requests, HTTPS, connection to WordPress.org, the Authorization header, page cache) and return each one's result ('critical', 'recommended' or 'good') and what to do, the ones to fix first. Changes nothing. Some checks take several seconds. The Site Health screen in the WordPress admin has more checks (such as the PHP version). Needs a WordPress user who may view Site Health (administrators). wordpress_health_check, by contrast, checks only whether mcp-rs can use the site.".to_string(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_users".to_string(),
+            title: Some("List authors".to_string()),
+            description: "List the site's users with their ID, display name and slug, to find the ID to pass as author to get_posts. Changes nothing. Returns no email addresses or other personal data. WordPress lists only users who have published posts, unless the WordPress user in the mcp-rs config may list users (administrators).".to_string(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_unused_media".to_string(),
+            title: Some("Find unused media".to_string()),
+            description: format!("List media files that no post seems to use: not in the content or as the featured image of any post or page (or allowed custom post type) in any status, and not the site logo or icon. Changes nothing and deletes nothing. Reads the whole media library and every post, so it can take a while on a large site, and needs credentials that may edit others' posts (Editor or Administrator). The result is a list of candidates, the oldest first (at most {MAX_UNUSED_MEDIA_LISTED}): widgets, theme header and background images, menus, custom fields and plugin data are not checked, so check each one before deleting it with delete_media (which deletes permanently)."),
+            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
+            ..Default::default()
+        },
+        Tool {
+            name: "get_post_markdown".to_string(),
+            title: Some("Export a post as Markdown".to_string()),
+            description: "Return a post, page or allowed custom post type item as Markdown with YAML front matter (title, ID, status, dates, link, slug, author, category and tag names, excerpt and featured image URL), to keep a copy or to move it to another system. Changes nothing. Headings, paragraphs, lists, quotes, code, tables, links and images become Markdown; images and embeds keep their URLs on the site, so download them separately if the copy must not depend on the site. Layout that Markdown has no form for (columns, buttons, colors) is reduced to its text. Shortcodes stay as written.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "number",
+                        "description": "Post ID"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "description": "'post' (default), 'page', or an allowed custom post type"
+                    }
+                },
+                "required": ["post_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "get_reusable_blocks".to_string(),
             title: Some("List reusable blocks".to_string()),
             description: "List the site's reusable blocks (called patterns in the editor since WordPress 6.3; created by users, such as a call to action used in many posts), or read one with its content. A synced block is placed in a post with <!-- wp:block {\"ref\":ID} /-->, and a change to it shows everywhere it is placed; an unsynced one is a starting point whose content is copied into a post. Theme and plugin patterns are listed by get_block_patterns.".to_string(),
@@ -1086,6 +1127,38 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     }
                 },
                 "required": ["comment_id"]
+            }),
+            ..Default::default()
+        },
+        Tool {
+            name: "update_comments".to_string(),
+            title: Some("Moderate many comments".to_string()),
+            description: format!("Change the status of up to {MAX_BULK_COMMENTS} comments at once, for example to sort the comments awaiting moderation (get_comments with status 'hold') into approved, spam and trash. Approving publishes a comment; spam and trash take it off the site. The list is checked before anything is sent; then the comments are changed one by one, and a failure does not stop the rest. Returns each comment's new status; if any failed, the result is an error that lists which were changed and which were not."),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "comments": {
+                        "type": "array",
+                        "maxItems": MAX_BULK_COMMENTS,
+                        "description": "The comments to change, each once",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "comment_id": {
+                                    "type": "number",
+                                    "description": "Comment ID"
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": COMMENT_SET_STATUSES,
+                                    "description": "'approve' (published), 'hold' (awaiting moderation), 'spam', or 'trash'"
+                                }
+                            },
+                            "required": ["comment_id", "status"]
+                        }
+                    }
+                },
+                "required": ["comments"]
             }),
             ..Default::default()
         },
