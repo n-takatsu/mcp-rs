@@ -727,7 +727,7 @@ featured_image: "https://example.com/wp-content/uploads/2026/01/cover.jpg"
 Body with **bold**, [links](https://example.com/) and images.
 ```
 
-- A post written in the block editor is converted from its source (the block markers are left out). A synced pattern placed in it is replaced with the pattern's content; one that cannot be read is marked as missing in the body, and once the post would grow past 4 MiB, further patterns are marked as not expanded; a post written in the classic editor is converted from the HTML WordPress shows, which has its paragraphs
+- A post written in the block editor is converted from its source (the block markers are left out). A synced pattern placed in it is replaced with the pattern's content; one that cannot be read is marked as missing in the body, and once the post would grow past 4 MiB, or after 50 patterns or 4 MiB of pattern content have been read, further patterns are marked as not expanded; a post written in the classic editor is converted from the HTML WordPress shows, which has its paragraphs
 - Headings, paragraphs, lists, quotes, code, tables, links and images become Markdown. Images and embeds keep their URLs on the site, so download them separately if the copy must not depend on the site. Layout that Markdown has no form for (columns, buttons, colors) is reduced to its text, and shortcodes stay as written
 - Category and tag names, the author's name and the featured image URL are read with separate requests; if one cannot be read, the front matter has the ID instead
 - A password-protected post can be exported only with credentials that may edit it

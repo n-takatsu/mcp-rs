@@ -39,6 +39,9 @@ const MAX_PATTERN_DEPTH: usize = 3;
 /// 参照する記事で、本文が際限なく大きくならないように
 const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
 
+/// 1回の書き出しで読む同期パターンの数の上限
+const MAX_PATTERNS_READ: usize = 50;
+
 /// 本文の中で、メディアのIDを指すもの（ブロックの属性・画像のクラス等）
 fn media_ids_in(content: &str) -> std::collections::HashSet<u64> {
     static PATTERNS: std::sync::LazyLock<Vec<Regex>> = std::sync::LazyLock::new(|| {
@@ -637,6 +640,7 @@ impl WordPressHandler {
         };
         let mut contents: std::collections::HashMap<u64, Option<String>> =
             std::collections::HashMap::new();
+        let mut fetched_bytes = 0usize;
         let mut text = raw.to_string();
         // パターンの中のパターンも展開する。互いを含むものは、深さで止める
         for _ in 0..MAX_PATTERN_DEPTH {
@@ -647,10 +651,23 @@ impl WordPressHandler {
             if refs.is_empty() {
                 return text;
             }
+            // 読む数と、読んだ本文の合計の大きさに上限を設ける。超えた後は読まず、
+            // 展開しなかったと書く（PR #896のレビュー）
             for id in refs.iter().filter_map(|(_, id)| *id) {
-                if let std::collections::hash_map::Entry::Vacant(entry) = contents.entry(id) {
-                    entry.insert(self.synced_pattern_content(id).await);
+                if contents.contains_key(&id)
+                    || contents.len() >= MAX_PATTERNS_READ
+                    || fetched_bytes >= MAX_EXPANDED_BYTES
+                {
+                    continue;
                 }
+                let content = self.synced_pattern_content(id).await;
+                let size = content.as_ref().map_or(0, String::len);
+                fetched_bytes += size;
+                if fetched_bytes > MAX_EXPANDED_BYTES {
+                    // 上限を超えた本文は持たない
+                    continue;
+                }
+                contents.insert(id, content);
             }
             // 一致した範囲の外は元の本文から写し、新しい本文を1度だけ作る
             // （参照ごとに全文を作り直さない。PR #896のレビュー）
@@ -660,15 +677,16 @@ impl WordPressHandler {
                 expanded.push_str(&text[last..range.start]);
                 last = range.end;
                 let Some(id) = id else { continue };
-                match contents.get(&id).and_then(|content| content.as_deref()) {
-                    Some(content)
+                match contents.get(&id) {
+                    Some(Some(content))
                         if expanded.len() + content.len() + (text.len() - last)
                             <= MAX_EXPANDED_BYTES =>
                     {
                         expanded.push_str(content)
                     }
-                    Some(_) => expanded.push_str(&too_large(id)),
-                    None => expanded.push_str(&missing(id)),
+                    Some(None) => expanded.push_str(&missing(id)),
+                    // 大きすぎる、または上限のために読まなかったもの
+                    _ => expanded.push_str(&too_large(id)),
                 }
             }
             expanded.push_str(&text[last..]);
@@ -1100,6 +1118,29 @@ mod tests {
                 })
                 .to_string(),
             ),
+            // 読んだ本文が上限を超えたら、その後は読まない（PR #896のレビュー）
+            (
+                "/wp-json/wp/v2/posts/12",
+                "200 OK",
+                serde_json::json!({
+                    "id": 12, "status": "draft", "type": "post",
+                    "title": {"raw": "Huge", "rendered": "Huge"},
+                    "content": {
+                        "raw": "<!-- wp:block {\"ref\":33} /--><!-- wp:block {\"ref\":30} /-->",
+                        "rendered": "", "protected": false
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/blocks/33",
+                "200 OK",
+                serde_json::json!({
+                    "id": 33,
+                    "content": {"raw": format!("<p>{}</p>", "b".repeat(4_500_000))}
+                })
+                .to_string(),
+            ),
             (
                 "/wp-json/wp/v2/blocks/32",
                 "200 OK",
@@ -1154,6 +1195,25 @@ mod tests {
             .count(),
             2
         );
+
+        let result = call_tool_with(
+            &handler,
+            "get_post_markdown",
+            serde_json::json!({"post_id": 12}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(
+            !text.contains("bbbb") && !text.contains("From pattern"),
+            "{text}"
+        );
+        for id in [33, 30] {
+            assert!(
+                text.contains(&format!("(Synced pattern {id} was not expanded here because the post would become too large)")),
+                "{text}"
+            );
+        }
 
         // 許していない投稿タイプは、読まずに断る
         let error = call_tool_with(
