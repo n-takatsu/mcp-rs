@@ -35,6 +35,10 @@ const UNUSED_MEDIA_NOTE: &str = "These are candidates only. mcp-rs did not look 
 /// 同期パターンの中の同期パターンを、何段まで展開するか
 const MAX_PATTERN_DEPTH: usize = 3;
 
+/// 同期パターンを展開した後の本文の大きさの上限（バイト）。同じパターンを何度も
+/// 参照する記事で、本文が際限なく大きくならないように
+const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+
 /// 本文の中で、メディアのIDを指すもの（ブロックの属性・画像のクラス等）
 fn media_ids_in(content: &str) -> std::collections::HashSet<u64> {
     static PATTERNS: std::sync::LazyLock<Vec<Regex>> = std::sync::LazyLock::new(|| {
@@ -621,48 +625,58 @@ impl WordPressHandler {
                 "<p>(Synced pattern {id} could not be read, so its content is missing here)</p>"
             )
         };
+        let too_large = |id: u64| {
+            format!(
+                "<p>(Synced pattern {id} was not expanded here because the post would become too large)</p>"
+            )
+        };
+        let id_of = |found: &regex::Captures| {
+            serde_json::from_str::<serde_json::Value>(&found[1])
+                .ok()
+                .and_then(|attrs| attrs.get("ref").and_then(|v| v.as_u64()))
+        };
         let mut contents: std::collections::HashMap<u64, Option<String>> =
             std::collections::HashMap::new();
         let mut text = raw.to_string();
         // パターンの中のパターンも展開する。互いを含むものは、深さで止める
         for _ in 0..MAX_PATTERN_DEPTH {
-            let refs: Vec<(String, Option<u64>)> = REF
+            let refs: Vec<(std::ops::Range<usize>, Option<u64>)> = REF
                 .captures_iter(&text)
-                .map(|found| {
-                    let id = serde_json::from_str::<serde_json::Value>(&found[1])
-                        .ok()
-                        .and_then(|attrs| attrs.get("ref").and_then(|v| v.as_u64()));
-                    (found[0].to_string(), id)
-                })
+                .map(|found| (found.get(0).expect("whole match").range(), id_of(&found)))
                 .collect();
             if refs.is_empty() {
                 return text;
             }
-            for (comment, id) in refs {
-                let replacement = match id {
-                    Some(id) => {
-                        let content = match contents.get(&id) {
-                            Some(content) => content.clone(),
-                            None => {
-                                let content = self.synced_pattern_content(id).await;
-                                contents.insert(id, content.clone());
-                                content
-                            }
-                        };
-                        content.unwrap_or_else(|| missing(id))
-                    }
-                    None => String::new(),
-                };
-                text = text.replacen(&comment, &replacement, 1);
+            for id in refs.iter().filter_map(|(_, id)| *id) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = contents.entry(id) {
+                    entry.insert(self.synced_pattern_content(id).await);
+                }
             }
+            // 一致した範囲の外は元の本文から写し、新しい本文を1度だけ作る
+            // （参照ごとに全文を作り直さない。PR #896のレビュー）
+            let mut expanded = String::with_capacity(text.len());
+            let mut last = 0;
+            for (range, id) in refs {
+                expanded.push_str(&text[last..range.start]);
+                last = range.end;
+                let Some(id) = id else { continue };
+                match contents.get(&id).and_then(|content| content.as_deref()) {
+                    Some(content)
+                        if expanded.len() + content.len() + (text.len() - last)
+                            <= MAX_EXPANDED_BYTES =>
+                    {
+                        expanded.push_str(content)
+                    }
+                    Some(_) => expanded.push_str(&too_large(id)),
+                    None => expanded.push_str(&missing(id)),
+                }
+            }
+            expanded.push_str(&text[last..]);
+            text = expanded;
         }
         // 深さを超えたもの
         REF.replace_all(&text, |found: &regex::Captures| {
-            serde_json::from_str::<serde_json::Value>(&found[1])
-                .ok()
-                .and_then(|attrs| attrs.get("ref").and_then(|v| v.as_u64()))
-                .map(missing)
-                .unwrap_or_default()
+            id_of(found).map(missing).unwrap_or_default()
         })
         .into_owned()
     }
@@ -1071,6 +1085,30 @@ mod tests {
                 "200 OK",
                 r#"{"id":10,"status":"inherit"}"#.to_string(),
             ),
+            // 同じパターンを何度も参照する記事は、上限の大きさまで展開する
+            // （PR #896のレビュー）
+            (
+                "/wp-json/wp/v2/posts/11",
+                "200 OK",
+                serde_json::json!({
+                    "id": 11, "status": "draft", "type": "post",
+                    "title": {"raw": "Many", "rendered": "Many"},
+                    "content": {
+                        "raw": "<!-- wp:block {\"ref\":32} /-->".repeat(6),
+                        "rendered": "", "protected": false
+                    }
+                })
+                .to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/blocks/32",
+                "200 OK",
+                serde_json::json!({
+                    "id": 32,
+                    "content": {"raw": format!("<p>{}</p>", "a".repeat(1_000_000))}
+                })
+                .to_string(),
+            ),
         ])
         .await;
         let handler = handler_for_local_server(base);
@@ -1098,6 +1136,23 @@ mod tests {
             tool_text(&result).contains("\nfeatured_media: 10\n"),
             "{}",
             tool_text(&result)
+        );
+
+        let result = call_tool_with(
+            &handler,
+            "get_post_markdown",
+            serde_json::json!({"post_id": 11}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert_eq!(text.matches(&"a".repeat(1_000_000)).count(), 4);
+        assert_eq!(
+            text.matches(
+                "(Synced pattern 32 was not expanded here because the post would become too large)"
+            )
+            .count(),
+            2
         );
 
         // 許していない投稿タイプは、読まずに断る

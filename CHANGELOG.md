@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Markdownの書き出し（`get_post_markdown`。読むだけ）: 記事を、
     front matter（題・日時・スラッグ・投稿者・カテゴリーとタグの名前・
     抜粋・アイキャッチのURL）付きのMarkdownにする。同期パターンは、
-    その中身にする。HTMLの字句解析に、
+    その中身にする（展開した本文は4 MiBまで）。HTMLの字句解析に、
     `ammonia`が使う`html5ever`を使う（依存の版は増えない）
 - WordPress本体のREST APIのうち、まだ使っていなかった機能を道具に足した
   （#786）

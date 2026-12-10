@@ -24,7 +24,16 @@ pub(super) fn html_to_markdown(html: &str) -> String {
     let tokenizer = Tokenizer::new(sink, Default::default());
     let _ = tokenizer.feed(&input);
     tokenizer.end();
-    let writer = tokenizer.sink.0.into_inner();
+    let mut writer = tokenizer.sink.0.into_inner();
+    // 閉じていない`<pre>`・`<code>`の中身を、閉じたときと同じに書く。
+    // 書かないと、それより後の本文が消える（PR #896のレビュー）
+    writer.skip = 0;
+    while writer.pre > 0 {
+        writer.end("pre");
+    }
+    if writer.code.is_some() {
+        writer.end("code");
+    }
     writer.finish()
 }
 
@@ -685,6 +694,15 @@ https://www.youtube.com/watch?v=abc
         assert_eq!(
             html_to_markdown(html),
             "````\na  \n\n\n```\nb\n````\n\n\\~\\~\\~\n\n- A\n- B\n\n999999999. C\n999999999. D\n\n> ```\n> x\n>\n> y\n> ```\n\nEnd\n"
+        );
+        // 閉じていない`<pre>`・`<code>`の後の本文も消えない
+        assert_eq!(
+            html_to_markdown("<p>Before</p><pre>code\n<p>After</p>"),
+            "Before\n\n```\ncode\nAfter\n```\n"
+        );
+        assert_eq!(
+            html_to_markdown("<p>Before <code>x</p><p>After"),
+            "Before\n\n`xAfter`\n"
         );
     }
 
