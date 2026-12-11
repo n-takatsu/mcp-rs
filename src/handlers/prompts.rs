@@ -177,7 +177,7 @@ pub fn wordpress_prompt(
                 "Go through the comments awaiting moderation{on_post} on my WordPress site.\n\n\
                  1. Read them with get_comments (status \"hold\"{filter}).\n\
                  2. For each comment, suggest one of: approve, mark as spam, move to trash, or reply (with a draft reply), and say briefly why.\n\
-                 3. Wait for my decision. Then change the comments with update_comment and write replies with create_comment (replies are held for moderation by default).\n\n\
+                 3. Wait for my decision. Then change the comments with update_comments (many at once) or update_comment, and write replies with create_comment (replies are held for moderation by default).\n\n\
                  Never approve, reply to or delete a comment without my confirmation.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
             )

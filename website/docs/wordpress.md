@@ -39,12 +39,13 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Complete CRUD**: Create, read, update, and delete operations
 - **Blocks and Markdown**: Read a post as editor blocks and change one block (`get_post_blocks`, `update_post_block`); write the body in Markdown (`content_format`) (v0.33.0 and later)
 - **Bulk Replace**: Replace a text in the content of many posts at once, after a dry run (`replace_in_posts`; v0.33.0 and later)
-- **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
+- **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later), and sort many comments at once (`update_comments`; v0.33.0 and later)
 - **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
 - **Abilities API**: List and run the abilities that WordPress and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as SEO plugin values (v0.33.0 and later). See [Abilities API](#abilities)
 - **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), only in the namespaces allowed in the config (v0.33.0 and later). See [Plugin REST APIs](#plugin-rest-api)
 - **Site search, plugins and themes**: Search the published content across post types (`search_site`), and list the plugins and themes (`get_plugins`, `get_themes`) (v0.33.0 and later). See [Site search, plugins and themes](#site-info)
 - **Reusable blocks and patterns**: List, read and create reusable blocks (`get_reusable_blocks`, `create_reusable_block`), and read the block patterns that the theme and plugins offer (`get_block_patterns`) (v0.33.0 and later). See [Reusable blocks and patterns](#patterns)
+- **Site maintenance**: Run the Site Health checks (`get_site_health`), find media that no post uses (`get_unused_media`), list the authors (`get_users`), and export a post as Markdown (`get_post_markdown`) (v0.33.0 and later). See [Site maintenance](#maintenance)
 - **Navigation menus**: List the menus and their items, and add, change, move and remove items (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`) (v0.33.0 and later). See [Navigation menus](#menus)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
@@ -698,6 +699,39 @@ From v0.33.0, three read-only tools tell the AI more about the site:
 - **`get_plugins`**: Lists the installed plugins with their version and status (`active`, `inactive` or `network-active`), to know which features the site has, such as which SEO plugin is in use. `status` (`active` or `inactive`) lists only those. WordPress lists plugins only to users with the `activate_plugins` capability (administrators); with other credentials, the tool returns an error that says so. mcp-rs does not activate, deactivate or install plugins
 - **`get_themes`**: Lists the installed themes with their version, status, parent theme (for a child theme) and whether each is a block theme (WordPress 6.3 and later). Listing every theme needs the `switch_themes` capability; without it, the tool lists only the active theme and says so
 
+### Site maintenance {#maintenance}
+
+From v0.33.0, four read-only tools help with running the site. None of them changes anything:
+
+- **`get_site_health`**: Runs the Site Health checks that WordPress offers over the REST API (automatic updates, loopback requests, HTTPS, the connection to WordPress.org and the page cache) and returns each one's result (`critical`, `recommended` or `good`) and what to do, with its links, the ones to fix first. Some checks take several seconds. A check that the site's WordPress version does not have is listed as not available, and a check that the configured user may not run is named in the result. The check of the `Authorization` header is not run: it needs a test value that only the Site Health screen sends, so run it there (mcp-rs signs in through that header, so the header works whenever the other checks run). The Site Health screen in the WordPress admin (**Tools → Site Health**) has more checks, such as the PHP version, which WordPress does not offer over the REST API. Needs the `view_site_health_checks` capability (administrators). `wordpress_health_check`, by contrast, checks only whether mcp-rs can use the site
+- **`get_unused_media`**: Lists the media files that no post seems to use, the oldest first (at most 200): files that are not in the content or the featured image of any post or page (or allowed custom post type) in any status, including drafts and statuses that plugins add (but not posts in the trash), and are not the site logo or icon. The site logo and icon are read from the REST API index, which an Editor may read; if they cannot be read, the result says so. A file counts as used when the content has its URL (or the URL of one of its sizes) or its ID (an image block's `id`, the `wp-image-` class, a gallery's `ids`). Widgets, the theme's header and background images, menus, custom fields and data that plugins keep (such as product galleries) are not checked, nor is an allowed custom post type that cannot be read (the result names it and goes on with the others), so the result is a list of candidates: check each one before deleting it. `delete_media` deletes a file permanently. It reads the whole media library and every post, so it takes a while on a large site, and needs credentials that may edit others' posts (an Editor or Administrator)
+- **`get_users`**: Lists the users with their ID, display name and slug, to find the ID to pass as `author` to `get_posts`. It asks WordPress for these three fields only, so no email address or other personal data is read. WordPress lists only users who have published posts, unless the configured user may list users (administrators)
+- **`get_post_markdown`**: Returns a post, page or allowed custom post type item as Markdown with YAML front matter, to keep a copy or move it to another system. Parameters: `post_id` (required) and `post_type` (default `post`)
+
+```markdown
+---
+title: "Hello world"
+id: 7
+type: "post"
+status: "publish"
+date: "2026-01-02T03:04:05"
+link: "https://example.com/hello-world/"
+slug: "hello-world"
+author: "Ann"
+categories: ["News"]
+tags: ["Rust", "MCP"]
+excerpt: "A short summary"
+featured_image: "https://example.com/wp-content/uploads/2026/01/cover.jpg"
+---
+
+Body with **bold**, [links](https://example.com/) and images.
+```
+
+- A post written in the block editor is converted from its source (the block markers are left out). A synced pattern placed in it is replaced with the pattern's content; one that cannot be read is marked as missing in the body, and once the post would grow past 4 MiB, or after 50 patterns or 4 MiB of pattern content have been read, further patterns are marked as not expanded; a post written in the classic editor is converted from the HTML WordPress shows, which has its paragraphs
+- Headings, paragraphs, lists, quotes, code, tables, links and images become Markdown. Images and embeds keep their URLs on the site, so download them separately if the copy must not depend on the site. Layout that Markdown has no form for (columns, buttons, colors) is reduced to its text, and shortcodes stay as written
+- Category and tag names, the author's name and the featured image URL are read with separate requests; if one cannot be read, the front matter has the ID instead
+- A password-protected post can be exported only with credentials that may edit it
+
 ### Reusable blocks and patterns {#patterns}
 
 *Reusable blocks* are parts that users make in the editor and use in many posts, such as a call to action. Since WordPress 6.3 the editor calls them *patterns*: a *synced* one is placed in a post as a reference, so a change to it shows everywhere it is placed; an *unsynced* one is a starting point whose content is copied into a post. *Block patterns* are ready-made layouts that WordPress, the theme and plugins register.
@@ -1026,6 +1060,29 @@ Change a comment's status or text (v0.30.0 and later). Approving a comment publi
 - `content` (string, optional): New comment text
 
 Pass `status`, `content`, or both.
+
+## `update_comments`
+
+Change the status of up to 100 comments at once (v0.33.0 and later), for example to sort the comments awaiting moderation (`get_comments` with `status: "hold"`) into approved, spam and trash.
+
+**Parameters:**
+- `comments` (array, required): The comments to change, each once. Each item has `comment_id` (number) and `status` (`approve`, `hold`, `spam` or `trash`)
+
+```json
+{
+  "tool": "update_comments",
+  "arguments": {
+    "comments": [
+      { "comment_id": 41, "status": "approve" },
+      { "comment_id": 42, "status": "spam" },
+      { "comment_id": 43, "status": "trash" }
+    ]
+  }
+}
+```
+
+- The whole list is checked before anything is sent: if one item is not valid, no comment is changed
+- The comments are then changed one by one, and a failure does not stop the rest. The result lists each comment's new status; if any failed, the result is an error that says which were changed and which were not, so check them with `get_comments` before trying again. A comment whose result is unknown (for example, WordPress took the change but its response was lost) is listed as one that may or may not have changed, not as unchanged
 
 ## `delete_comment`
 

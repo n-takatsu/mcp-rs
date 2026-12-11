@@ -125,6 +125,8 @@ regex = "1.12"
 url = "2.5.9"
 urlencoding = "2.1"
 ammonia = "4.1.9"
+# 記事の本文をMarkdownにするときの、HTMLの字句解析（ammoniaが使うものと同じ版。#814）
+html5ever = "0.39"
 
 # WebSocket
 tungstenite = "0.28"
