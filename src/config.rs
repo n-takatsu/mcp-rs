@@ -1855,7 +1855,8 @@ impl Default for McpConfig {
                     size_mb: Some(100),
                 }),
                 log_module: Some(LogModuleConfig {
-                    separation: Some("separated".to_string()), // 本番推奨：モジュール分離
+                    // 分離ログはまだ作っていないので、単一ファイル（#898）
+                    separation: Some("single".to_string()),
                 }),
             },
             transport: TransportConfig {
@@ -2705,7 +2706,8 @@ impl McpConfig {
                     size_mb: Some(100),                   // リソース制約環境用：100MB制限
                 }),
                 log_module: Some(LogModuleConfig {
-                    separation: Some("separated".to_string()), // 本番推奨：モジュール分離
+                    // 分離ログはまだ作っていないので、単一ファイル（#898）
+                    separation: Some("single".to_string()),
                 }),
             },
             transport: TransportConfig {

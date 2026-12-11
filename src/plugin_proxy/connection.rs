@@ -159,6 +159,8 @@ pub(super) struct Connection {
     /// 印を付けたツールか。そうなら、WordPressへは`GET`だけを送る
     /// （PR #856のレビュー）
     pub(super) read_only_call: bool,
+    /// 標準エラーの最後の行。止まった理由に添える（#897）
+    pub(super) stderr_tail: StderrTail,
 }
 
 /// プラグインが、WordPressへの要求の答えを待っている間（#787）。答えを
@@ -206,6 +208,22 @@ impl Connection {
                 cleanup.run_twice(CLEANUP_RETRY_DELAY);
             }
         }
+    }
+
+    /// プラグインのプロセスが終わったときの理由。終了コードと、標準エラーの
+    /// 最後の行を添える（#897）。以前は「the plugin process exited」だけで、
+    /// 標準エラーはinfoでしか書かれないため、`log_level = "warn"`では、なぜ
+    /// 止まったかが分からなかった
+    pub(super) async fn exit_reason(&mut self) -> String {
+        let mut reason = "the plugin process exited".to_string();
+        if let Ok(Ok(status)) = tokio::time::timeout(EXIT_DETAILS_WAIT, self.child.wait()).await {
+            reason = format!("{reason} ({status})");
+        }
+        let lines = self.stderr_tail.last_lines(EXIT_DETAILS_WAIT).await;
+        if !lines.is_empty() {
+            reason = format!("{reason}; its last error output: {}", lines.join(" | "));
+        }
+        reason
     }
 
     pub(super) fn not_running_error(&self, reason: &str) -> McpError {
@@ -259,7 +277,7 @@ impl Connection {
                 }
             };
             if available.is_empty() {
-                let reason = "the plugin process exited".to_string();
+                let reason = self.exit_reason().await;
                 let error = self.not_running_error(&reason);
                 self.stop(reason);
                 return Err(error);
@@ -597,13 +615,22 @@ impl Connection {
     }
 }
 
-/// プラグインの標準エラー出力を、1行ずつ本体のログに記録する。
+/// プラグインの標準エラー出力を、1行ずつ本体のログに記録する。最後の数行は、
+/// プラグインが止まったときの理由に添えるために残す（#897）
 pub(super) fn spawn_stderr_logger(
     plugin: String,
     stderr: tokio::process::ChildStderr,
     secrets: Arc<Vec<String>>,
-) {
+) -> StderrTail {
+    let (done, finished) = tokio::sync::watch::channel(());
+    let tail = StderrTail {
+        lines: Arc::default(),
+        finished,
+    };
+    let kept = Arc::clone(&tail.lines);
     tokio::spawn(async move {
+        // 読み終えたら（このタスクが終わったら）`done`が落ち、待つ側に伝わる
+        let _done = done;
         let mut reader = BufReader::new(stderr);
         let mut buf = Vec::new();
         let mut lines = StderrLines::new(secrets);
@@ -618,11 +645,48 @@ pub(super) fn spawn_stderr_logger(
                 Ok(_) => {
                     if let Some(line) = lines.next(&buf) {
                         info!("[plugin {}] {}", plugin, line);
+                        if let Ok(mut kept) = kept.lock() {
+                            if kept.len() == STDERR_TAIL_LINES {
+                                kept.pop_front();
+                            }
+                            kept.push_back(truncate(&line, STDERR_TAIL_LINE_CHARS));
+                        }
                     }
                 }
             }
         }
     });
+    tail
+}
+
+/// 止まった理由に添える、標準エラーの最後の行の数（#897）
+pub(super) const STDERR_TAIL_LINES: usize = 5;
+
+/// 止まった理由に添える標準エラーの1行の長さ（文字）の上限
+pub(super) const STDERR_TAIL_LINE_CHARS: usize = 300;
+
+/// プラグインが止まったとき、終了コードと標準エラーの残りを待つ時間
+pub(super) const EXIT_DETAILS_WAIT: Duration = Duration::from_secs(1);
+
+/// プラグインが標準エラーに最後に書いた行（秘密の値は伏せたもの、#897）
+pub(super) struct StderrTail {
+    lines: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// 標準エラーを読み終えたら、送る側が落ちる
+    finished: tokio::sync::watch::Receiver<()>,
+}
+
+impl StderrTail {
+    /// 標準エラーを読み終えるのを`wait`まで待ち、残っている行を返す
+    pub(super) async fn last_lines(&mut self, wait: Duration) -> Vec<String> {
+        let _ = tokio::time::timeout(wait, async {
+            while self.finished.changed().await.is_ok() {}
+        })
+        .await;
+        self.lines
+            .lock()
+            .map(|lines| lines.iter().cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 /// プラグインの標準エラーの1回の読み取り（`MAX_STDERR_LINE_BYTES`まで）を、

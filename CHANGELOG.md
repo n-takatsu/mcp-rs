@@ -292,6 +292,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- プラグインが止まったとき、なぜ止まったかを知らせる（#897）。以前は
+  ログに「the plugin process exited」としか出ず、プラグインの標準エラーは
+  infoでしか書かれないため、`log_level = "warn"`では原因が分からなかった
+  - 止まった理由に、終了コードと、標準エラーの最後の5行（秘密の値は今と
+    同じく伏せ、1行300文字まで）を添える。warnのログと`mcp_rs_status`の
+    両方に出る
+  - 起動できなかったプラグイン・ハンドラーがあれば、`initialize`の
+    `instructions`で、その名前と、`mcp_rs_status`で理由を見られることを
+    MCPクライアントに知らせる（理由はパス等を含みうるので書かない。
+    認証していないHTTPの呼び出し元には知らせない）
+- ログの分け方（`[server.log_module] separation`）の既定を、単一ファイル
+  （`"single"`）にした（#898）。モジュール別の分離はまだ作っておらず、
+  以前は何も選んでいなくても、起動のたびに「モジュール別分離ログは
+  開発中です」のWARNが出ていた。`"separated"`・`"hybrid"`を選んだときだけ
+  今のWARNを出す。知らない値は単一ファイルにし、WARNで知らせる
 - プラグインのWordPressの中継で、WooCommerceの顧客（`/wp-json/wc/<版>/customers`。
   `customers/batch`も含む）への`GET`以外を断る。顧客のパスワードを変え、
   プラグインが中継を通らずに顧客としてサイトに入れるようになるため（#868の

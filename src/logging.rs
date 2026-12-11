@@ -192,16 +192,16 @@ pub enum LogRetention {
 
 #[derive(Debug, Clone)]
 pub enum ModuleSeparation {
-    /// 単一ファイル（mcp-rs.log）- 開発・小規模環境用
+    /// 単一ファイル（mcp-rs.log）。既定（#898）
     Single,
-    /// モジュール別ファイル分離（本番推奨）
+    /// モジュール別ファイル分離（開発中。今は単一ファイルに書く）
     /// - mcp-core.log: MCP サーバー基本動作
     /// - wordpress.log: WordPress ハンドラー
     /// - database.log: データベース関連
     /// - transport.log: HTTP/WebSocket 通信
     /// - security.log: セキュリティ監査
     Separated,
-    /// ハイブリッド（概要＋詳細分離）
+    /// ハイブリッド（概要＋詳細分離。開発中。今は単一ファイルに書く）
     /// - mcp-summary.log: エラー・警告の概要
     /// - モジュール別ログ: 詳細情報
     Hybrid,
@@ -216,7 +216,8 @@ impl Default for LogConfig {
             retention: LogRetention::External, // 業界標準：外部ツール任せ
             console_enabled: true,
             file_enabled: true,
-            module_separation: ModuleSeparation::Separated, // 本番推奨：モジュール別
+            // 分離ログはまだ作っていないので、既定は単一ファイル（#898）
+            module_separation: ModuleSeparation::Single,
         }
     }
 }
@@ -747,6 +748,16 @@ pub fn init_logging(config: &LogConfig) -> Result<Option<WorkerGuard>> {
             tracing::warn!("ハイブリッドログは開発中です。暫定的に単一ファイルを使用します。")
         }
         _ => {}
+    }
+    if let Some(unknown) = UNKNOWN_SEPARATION
+        .lock()
+        .ok()
+        .and_then(|mut unknown| unknown.take())
+    {
+        tracing::warn!(
+            "server.log_module.separation = {:?} は知らない値です。単一ファイル（\"single\"）にします（選べる値: \"single\", \"separated\", \"hybrid\"）",
+            unknown
+        );
     }
 
     // ファイル出力が有効な場合のみ、実際に書き込み可能なディレクトリを
@@ -1447,13 +1458,56 @@ fn parse_module_separation_config(config: &crate::config::LogModuleConfig) -> Mo
         Some("single") => ModuleSeparation::Single,
         Some("separated") => ModuleSeparation::Separated,
         Some("hybrid") => ModuleSeparation::Hybrid,
-        _ => ModuleSeparation::Separated, // デフォルトは分離
+        None => ModuleSeparation::Single,
+        Some(other) => {
+            // ログの準備の前なので、ここではまだ書けない。準備の後に書く（#898）
+            if let Ok(mut unknown) = UNKNOWN_SEPARATION.lock() {
+                *unknown = Some(other.to_string());
+            }
+            ModuleSeparation::Single
+        }
     }
 }
+
+/// 設定の`separation`に書かれていた知らない値。ログの準備の後にWARNで知らせる
+static UNKNOWN_SEPARATION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 分離ログはまだ作っていないので、何も選ばなければ単一ファイル。
+    /// 知らない値も単一ファイルにし、後でWARNで知らせる（#898）
+    #[test]
+    fn test_module_separation_defaults_to_single() {
+        assert!(matches!(
+            LogConfig::default().module_separation,
+            ModuleSeparation::Single
+        ));
+        let parse = |value: Option<&str>| {
+            parse_module_separation_config(&crate::config::LogModuleConfig {
+                separation: value.map(str::to_string),
+            })
+        };
+        assert!(matches!(parse(None), ModuleSeparation::Single));
+        assert!(matches!(parse(Some("single")), ModuleSeparation::Single));
+        assert!(matches!(
+            parse(Some("separated")),
+            ModuleSeparation::Separated
+        ));
+        assert!(matches!(parse(Some("hybrid")), ModuleSeparation::Hybrid));
+        assert!(matches!(parse(Some("seperated")), ModuleSeparation::Single));
+        assert_eq!(
+            UNKNOWN_SEPARATION.lock().unwrap().take().as_deref(),
+            Some("seperated")
+        );
+        // 設定ファイルに何も書かないときの既定（McpConfig::default）も単一ファイル
+        let config = crate::config::McpConfig::default();
+        assert!(matches!(
+            LogConfig::from_server_config(&config.server).module_separation,
+            ModuleSeparation::Single
+        ));
+    }
     use tempfile::tempdir;
 
     /// 古いログを消すとき、今書いているファイルは消さず、数・大きさにも

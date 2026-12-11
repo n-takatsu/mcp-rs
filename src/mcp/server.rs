@@ -1203,7 +1203,8 @@ impl McpServer {
                             );
                         }
                         session.set_protocol_version(version);
-                        Ok(Self::initialize_all(handlers, params, version).await)
+                        let instructions = status.startup_failure_instructions(caller);
+                        Ok(Self::initialize_all(handlers, params, version, instructions).await)
                     }
                     Err(e) => Err(McpError::InvalidParams(e.to_string())),
                 }
@@ -1397,17 +1398,26 @@ impl McpServer {
         handlers: &[(String, Arc<dyn McpHandler>)],
         params: InitializeParams,
         protocol_version: &str,
+        instructions: Option<String>,
     ) -> serde_json::Value {
         for (name, handler) in handlers {
             if let Err(e) = handler.initialize(params.clone()).await {
                 warn!("Handler '{}' failed to initialize: {}", name, e);
             }
         }
-        serde_json::json!({
+        let mut result = serde_json::json!({
             "protocolVersion": protocol_version,
             "capabilities": server_capabilities(),
             "serverInfo": crate::mcp::server_info_with_icons(protocol_version)
-        })
+        });
+        // 起動できなかったプラグイン等を、クライアントに知らせる（#897）。
+        // `instructions`は2025-03-26の版から
+        if let Some(instructions) = instructions {
+            if protocol_version != "2024-11-05" {
+                result["instructions"] = serde_json::Value::String(instructions);
+            }
+        }
+        result
     }
 
     /// 全ハンドラーのプロンプト（#643）。同じ名前は、先に登録したハンドラーのもの
@@ -2832,6 +2842,71 @@ mod tests {
         )
         .await;
         assert!(response.error.is_some());
+    }
+
+    /// 起動できなかったプラグインがあれば、`initialize`の`instructions`で
+    /// 名前を知らせる。理由（パス等を含みうる）は書かない（#897）
+    #[tokio::test]
+    async fn test_initialize_tells_about_plugins_that_failed_to_start() {
+        let initialize = |version: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0.0" }
+                }
+            })
+            .to_string()
+        };
+        let mut server = McpServer::new();
+        server.set_status_info(crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![(
+                "fs".to_string(),
+                "the plugin process exited (exit code: 1); its last error output: C:/secret/path"
+                    .to_string(),
+            )],
+            ..Default::default()
+        });
+        let dispatcher = server.dispatcher();
+        let result = dispatcher
+            .handle_message(&initialize("2025-06-18"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        let instructions = result["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("not available: fs."),
+            "{instructions}"
+        );
+        assert!(instructions.contains("mcp_rs_status"), "{instructions}");
+        assert!(!instructions.contains("secret"), "{instructions}");
+
+        // `instructions`の無い版には付けない
+        let result = server
+            .dispatcher()
+            .handle_message(&initialize("2024-11-05"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.get("instructions").is_none(), "{result}");
+
+        // 起動できなかったものが無ければ付けない
+        let server = McpServer::new();
+        let result = server
+            .dispatcher()
+            .handle_message(&initialize("2025-06-18"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.get("instructions").is_none(), "{result}");
     }
 
     #[tokio::test]

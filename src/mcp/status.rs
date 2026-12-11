@@ -61,6 +61,26 @@ impl StatusInfo {
         // 呼び出し元には見せない（#746）
         (self.mode == "http" && caller.name.is_none()) || caller.is_unauthenticated_remote()
     }
+
+    /// `initialize`の`instructions`に書く、起動できなかったプラグイン等の案内
+    /// （#897）。以前は、そのツールが黙って一覧から消えるだけだった。理由は
+    /// 書かず（パス等を含みうる）、`mcp_rs_status`で見るよう案内する。認証して
+    /// いないHTTPの呼び出し元には書かない
+    pub(crate) fn startup_failure_instructions(&self, caller: &Caller) -> Option<String> {
+        if self.plugin_failures.is_empty() || self.is_unauthenticated_http(caller) {
+            return None;
+        }
+        let names: Vec<&str> = self
+            .plugin_failures
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        Some(format!(
+            "These mcp-rs plugins or handlers failed to start, so their tools are not available: {}. Call {} to see why, and tell the user if they ask for one of those tools.",
+            names.join(", "),
+            STATUS_TOOL_NAME
+        ))
+    }
 }
 
 /// ツールの定義

@@ -561,7 +561,7 @@ impl PluginHandler {
             }
             return Err("could not open the plugin's standard input/output".to_string());
         };
-        spawn_stderr_logger(config.name.clone(), stderr, secrets);
+        let stderr_tail = spawn_stderr_logger(config.name.clone(), stderr, secrets);
 
         let mut connection = Connection {
             plugin: config.name.clone(),
@@ -578,6 +578,7 @@ impl PluginHandler {
             egress_proxy,
             wordpress,
             read_only_call: false,
+            stderr_tail,
         };
 
         let raw_tools = match tokio::time::timeout(
@@ -1076,6 +1077,9 @@ pub(crate) mod tests {
     /// テスト用のプラグインが、`noisy`に「読み取りだけ」の印を付ける
     pub(super) const TEST_PLUGIN_NOISY_READ_ONLY_ENV: &str = "MCP_RS_TEST_PLUGIN_NOISY_READ_ONLY";
 
+    /// テスト用のプラグインが、何も答えずに標準エラーへ書いて終わる（#897）
+    pub(super) const TEST_PLUGIN_EXIT_AT_START_ENV: &str = "MCP_RS_TEST_PLUGIN_EXIT_AT_START";
+
     /// テスト用のMCPサーバー。このテストバイナリ自身をプラグインとして
     /// 起動し、この関数だけを実行させる（`--exact`・`--ignored`）。通常の
     /// テスト実行では、環境変数が無いのですぐに終わる。
@@ -1088,6 +1092,12 @@ pub(crate) mod tests {
             return;
         }
         eprintln!("test plugin started");
+        if std::env::var(TEST_PLUGIN_EXIT_AT_START_ENV).is_ok() {
+            // 設定の誤りで止まるプラグイン（`server-filesystem`にフォルダーが無い等）
+            eprintln!("Warning: cannot use the folder (token-value)");
+            eprintln!("Error: None of the specified directories are accessible");
+            std::process::exit(3);
+        }
         let stdin = std::io::stdin();
         let mut lines = stdin.lock().lines();
         let mut out = std::io::stdout();
@@ -1939,6 +1949,27 @@ password = \"secret\"
         let results: Vec<Option<&str>> = entries.iter().map(|e| e.result.as_deref()).collect();
         assert_eq!(results, vec![Some("FAILURE"), Some("SUCCESS")]);
         assert_eq!(entries[0].level, AuditLevel::Error);
+    }
+
+    /// 起動の途中で止まったプラグインは、終了コードと標準エラーの最後の行を
+    /// 理由に書く。標準エラーの秘密の値は伏せる（#897）
+    #[tokio::test]
+    async fn test_exit_at_start_reports_exit_code_and_error_output() {
+        let mut config = test_plugin_config("gone");
+        config
+            .env
+            .insert(TEST_PLUGIN_EXIT_AT_START_ENV.to_string(), "1".to_string());
+        let error = match PluginHandler::start(&config).await {
+            Ok(_) => panic!("the plugin should not start"),
+            Err(error) => error,
+        };
+        assert!(error.contains("the plugin process exited ("), "{error}");
+        assert!(error.contains("3"), "{error}");
+        assert!(
+            error.contains("its last error output: test plugin started | Warning: cannot use the folder (***) | Error: None of the specified directories are accessible"),
+            "{error}"
+        );
+        assert!(!error.contains("token-value"), "{error}");
     }
 
     /// 起動の途中で止める合図を受けたら、起動を待たずにやめ、残りの
