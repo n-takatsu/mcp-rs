@@ -937,7 +937,18 @@ impl McpHandler for PluginHandler {
             Ok(mut connection) => match &connection.stopped {
                 Some(reason) => format!("stopped ({})", reason),
                 None => match connection.child.try_wait() {
-                    Ok(Some(exit)) => format!("exited ({})", exit),
+                    // 呼び出しの間に終わっていた。理由（終了コードと標準
+                    // エラーの最後の行）を残し、ログにも書く（PR #899の
+                    // レビュー）
+                    Ok(Some(exit)) => {
+                        let lines = connection
+                            .stderr_tail
+                            .last_lines(connection::EXIT_DETAILS_WAIT)
+                            .await;
+                        let reason = connection::describe_exit(Some(exit), &lines);
+                        connection.stop(reason.clone());
+                        format!("stopped ({})", reason)
+                    }
                     _ => "running".to_string(),
                 },
             },
@@ -1218,6 +1229,17 @@ pub(crate) mod tests {
                         }
                         "big" => {
                             text_result("x".repeat(args["bytes"].as_u64().unwrap_or(0) as usize))
+                        }
+                        "exit" if args.get("after_reply").is_some() => {
+                            // 答えてから、呼び出しの無い間に止まる（PR #899の
+                            // レビュー）
+                            eprintln!("Error: lost the connection to the database");
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": text_result("bye".to_string())
+                            }));
+                            std::process::exit(4)
                         }
                         "exit" => std::process::exit(3),
                         "cancels" => text_result(Value::Array(cancels.clone()).to_string()),
@@ -1927,6 +1949,56 @@ password = \"secret\"
             .unwrap_err();
         assert!(error.to_string().contains("not running"), "{}", error);
         assert_eq!(handler.list_tools().await.unwrap().len(), 11);
+    }
+
+    /// 呼び出しの無い間に止まったプラグインも、状態に終了コードと標準エラーの
+    /// 最後の行を出し、次の呼び出しにも同じ理由を返す（PR #899のレビュー）
+    #[tokio::test]
+    async fn test_status_shows_why_an_idle_plugin_stopped() {
+        let handler = PluginHandler::start(&test_plugin_config("idle"))
+            .await
+            .unwrap();
+        let result = call(&handler, "idle__exit", json!({ "after_reply": true }))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "bye");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            let status = handler.status().await.unwrap();
+            if status.contains("stopped") || std::time::Instant::now() > deadline {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            status.contains("stopped (the plugin process exited ("),
+            "{status}"
+        );
+        assert!(status.contains("4"), "{status}");
+        assert!(
+            status.contains("its last error output: test plugin started | Error: lost the connection to the database"),
+            "{status}"
+        );
+        let error = call(&handler, "idle__echo", json!({ "text": "x" }))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("lost the connection to the database"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_stderr_tail_line_fits_the_limit_with_the_ellipsis() {
+        let short = "a".repeat(connection::STDERR_TAIL_LINE_CHARS);
+        assert_eq!(connection::tail_line(&short), short);
+        let long = "あ".repeat(connection::STDERR_TAIL_LINE_CHARS + 1);
+        let kept = connection::tail_line(&long);
+        assert_eq!(kept.chars().count(), connection::STDERR_TAIL_LINE_CHARS);
+        assert!(kept.ends_with('…'), "{kept}");
     }
 
     /// 子プロセスが`isError: true`の結果を返したら、結果はそのまま中継し、

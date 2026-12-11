@@ -65,16 +65,32 @@ impl StatusInfo {
     /// `initialize`の`instructions`に書く、起動できなかったプラグイン等の案内
     /// （#897）。以前は、そのツールが黙って一覧から消えるだけだった。理由は
     /// 書かず（パス等を含みうる）、`mcp_rs_status`で見るよう案内する。認証して
-    /// いないHTTPの呼び出し元には書かない
-    pub(crate) fn startup_failure_instructions(&self, caller: &Caller) -> Option<String> {
-        if self.plugin_failures.is_empty() || self.is_unauthenticated_http(caller) {
+    /// いないHTTPの呼び出し元と、使えるツールを制限した呼び出し元（ほかの
+    /// ハンドラーの状態を見せない、#596）には書かない。同じ名前の設定が
+    /// 重なって2つ目だけ起動しなかったときは、1つ目が動いている
+    /// （`handlers`にある）ので、使えないとは書かない（PR #899のレビュー）
+    pub(crate) fn startup_failure_instructions(
+        &self,
+        caller: &Caller,
+        handlers: &[(String, Arc<dyn McpHandler>)],
+    ) -> Option<String> {
+        if self.is_unauthenticated_http(caller) || caller.access != crate::mcp::ToolAccess::All {
             return None;
         }
-        let names: Vec<&str> = self
-            .plugin_failures
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
+        let running = |name: &str| {
+            handlers.iter().any(|(handler, _)| {
+                handler == name || handler.strip_prefix("plugin:") == Some(name)
+            })
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for (name, _) in &self.plugin_failures {
+            if !running(name) && !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
         Some(format!(
             "These mcp-rs plugins or handlers failed to start, so their tools are not available: {}. Call {} to see why, and tell the user if they ask for one of those tools.",
             names.join(", "),

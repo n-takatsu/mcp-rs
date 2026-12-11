@@ -1203,7 +1203,7 @@ impl McpServer {
                             );
                         }
                         session.set_protocol_version(version);
-                        let instructions = status.startup_failure_instructions(caller);
+                        let instructions = status.startup_failure_instructions(caller, handlers);
                         Ok(Self::initialize_all(handlers, params, version, instructions).await)
                     }
                     Err(e) => Err(McpError::InvalidParams(e.to_string())),
@@ -2907,6 +2907,48 @@ mod tests {
             .result
             .unwrap();
         assert!(result.get("instructions").is_none(), "{result}");
+
+        // 使えるツールを制限した呼び出し元には、ほかのハンドラーの状態を
+        // 見せない（#596、PR #899のレビュー）
+        let info = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![
+                (
+                    "fs".to_string(),
+                    "another plugin has the same name".to_string(),
+                ),
+                ("git".to_string(), "the plugin process exited".to_string()),
+            ],
+            ..Default::default()
+        };
+        let restricted = crate::mcp::Caller::new(
+            "api_key:reader",
+            crate::mcp::ToolAccess::from_patterns(Some(&["@read_only".to_string()])).unwrap(),
+        );
+        assert_eq!(info.startup_failure_instructions(&restricted, &[]), None);
+
+        // 同じ名前の2つ目だけ起動しなかったときは、動いている1つ目を
+        // 使えないとは書かない
+        let running: Handlers = vec![(
+            "plugin:fs".to_string(),
+            Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+        )];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+            .unwrap();
+        assert!(text.contains("not available: git."), "{text}");
+        assert!(!text.contains("fs"), "{text}");
+        let running: Handlers = vec![
+            (
+                "plugin:fs".to_string(),
+                Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+            ),
+            ("plugin:git".to_string(), Arc::new(BrokenHandler)),
+        ];
+        assert_eq!(
+            info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running),
+            None
+        );
     }
 
     #[tokio::test]

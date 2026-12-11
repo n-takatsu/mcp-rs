@@ -740,26 +740,6 @@ pub fn init_logging(config: &LogConfig) -> Result<Option<WorkerGuard>> {
     // `with_default`等で一時的に使っただけでも`true`になる）
     let file_slot = FileSlot::default();
     install_subscriber(config, env_filter, &file_slot)?;
-    match (config.file_enabled, &config.module_separation) {
-        (true, ModuleSeparation::Separated) => {
-            tracing::warn!("モジュール別分離ログは開発中です。暫定的に単一ファイルを使用します。")
-        }
-        (true, ModuleSeparation::Hybrid) => {
-            tracing::warn!("ハイブリッドログは開発中です。暫定的に単一ファイルを使用します。")
-        }
-        _ => {}
-    }
-    if let Some(unknown) = UNKNOWN_SEPARATION
-        .lock()
-        .ok()
-        .and_then(|mut unknown| unknown.take())
-    {
-        tracing::warn!(
-            "server.log_module.separation = {:?} は知らない値です。単一ファイル（\"single\"）にします（選べる値: \"single\", \"separated\", \"hybrid\"）",
-            unknown
-        );
-    }
-
     // ファイル出力が有効な場合のみ、実際に書き込み可能なディレクトリを
     // フォールバック込みで解決する。結果はファイル書き込みに失敗する
     // ケースも含めて必ずstderrへ告知し、プロセス全体から参照できる
@@ -802,6 +782,28 @@ pub fn init_logging(config: &LogConfig) -> Result<Option<WorkerGuard>> {
     } else {
         None
     };
+
+    // 書き先（ファイル・stderrへの縮退）を決めてから知らせる。決める前の
+    // ログは、ファイルには届かない（PR #899のレビュー）
+    match (config.file_enabled, &config.module_separation) {
+        (true, ModuleSeparation::Separated) => {
+            tracing::warn!("モジュール別分離ログは開発中です。暫定的に単一ファイルを使用します。")
+        }
+        (true, ModuleSeparation::Hybrid) => {
+            tracing::warn!("ハイブリッドログは開発中です。暫定的に単一ファイルを使用します。")
+        }
+        _ => {}
+    }
+    if let Some(unknown) = UNKNOWN_SEPARATION
+        .lock()
+        .ok()
+        .and_then(|mut unknown| unknown.take())
+    {
+        tracing::warn!(
+            "server.log_module.separation = {:?} は知らない値です。単一ファイル（\"single\"）にします（選べる値: \"single\", \"separated\", \"hybrid\"）",
+            unknown
+        );
+    }
 
     tracing::info!("📝 ログシステム初期化完了");
     match current_log_destination() {

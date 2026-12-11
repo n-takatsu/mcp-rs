@@ -183,6 +183,33 @@ impl Drop for RelayInProgress<'_> {
     }
 }
 
+/// 止まった理由を集めている間に中断されても、プラグインを止める
+struct StopOnDrop<'a> {
+    connection: &'a mut Connection,
+    reason: Option<String>,
+}
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(reason) = self.reason.take() {
+            self.connection.stop(reason);
+        }
+    }
+}
+
+/// プロセスが終わったときの理由。終了コード（分かれば）と、標準エラーの
+/// 最後の行を添える（#897）
+pub(super) fn describe_exit(status: Option<std::process::ExitStatus>, lines: &[String]) -> String {
+    let mut reason = "the plugin process exited".to_string();
+    if let Some(status) = status {
+        reason = format!("{reason} ({status})");
+    }
+    if !lines.is_empty() {
+        reason = format!("{reason}; its last error output: {}", lines.join(" | "));
+    }
+    reason
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.kill();
@@ -215,15 +242,34 @@ impl Connection {
     /// 標準エラーはinfoでしか書かれないため、`log_level = "warn"`では、なぜ
     /// 止まったかが分からなかった
     pub(super) async fn exit_reason(&mut self) -> String {
-        let mut reason = "the plugin process exited".to_string();
-        if let Ok(Ok(status)) = tokio::time::timeout(EXIT_DETAILS_WAIT, self.child.wait()).await {
-            reason = format!("{reason} ({status})");
-        }
+        let status = match tokio::time::timeout(EXIT_DETAILS_WAIT, self.child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            _ => None,
+        };
         let lines = self.stderr_tail.last_lines(EXIT_DETAILS_WAIT).await;
-        if !lines.is_empty() {
-            reason = format!("{reason}; its last error output: {}", lines.join(" | "));
+        describe_exit(status, &lines)
+    }
+
+    /// 読み書きに失敗したとき、プラグインを止めて理由を返す。プロセスが
+    /// 終わっていれば、終了コードと標準エラーの最後の行を理由にする。終わって
+    /// いなければ`fallback`のまま。理由を集める間（最大で数秒）に期限切れ・
+    /// 取り消しで中断されても、`fallback`で止めたことは残す（PR #899の
+    /// レビュー）
+    pub(super) async fn stop_after_failure(&mut self, fallback: String) -> String {
+        let mut stopping = StopOnDrop {
+            connection: self,
+            reason: Some(fallback),
+        };
+        let exited = matches!(
+            tokio::time::timeout(EXIT_DETAILS_WAIT, stopping.connection.child.wait()).await,
+            Ok(Ok(_))
+        );
+        if exited {
+            let reason = stopping.connection.exit_reason().await;
+            stopping.reason = Some(reason);
         }
-        reason
+        drop(stopping);
+        self.stopped.clone().unwrap_or_default()
     }
 
     pub(super) fn not_running_error(&self, reason: &str) -> McpError {
@@ -255,10 +301,12 @@ impl Connection {
         writing.finished = true;
         drop(writing);
         if let Err(e) = result {
-            let reason = format!("could not write to the plugin: {}", e);
-            let error = self.not_running_error(&reason);
-            self.stop(reason);
-            return Err(error);
+            // 書く前にプラグインが終わっていたら、その理由を返す（PR #899の
+            // レビュー）
+            let reason = self
+                .stop_after_failure(format!("could not write to the plugin: {}", e))
+                .await;
+            return Err(self.not_running_error(&reason));
         }
         Ok(())
     }
@@ -277,10 +325,10 @@ impl Connection {
                 }
             };
             if available.is_empty() {
-                let reason = self.exit_reason().await;
-                let error = self.not_running_error(&reason);
-                self.stop(reason);
-                return Err(error);
+                let reason = self
+                    .stop_after_failure("the plugin process exited".to_string())
+                    .await;
+                return Err(self.not_running_error(&reason));
             }
             let (len, newline) = match available.iter().position(|b| *b == b'\n') {
                 Some(pos) => (pos + 1, true),
@@ -649,7 +697,7 @@ pub(super) fn spawn_stderr_logger(
                             if kept.len() == STDERR_TAIL_LINES {
                                 kept.pop_front();
                             }
-                            kept.push_back(truncate(&line, STDERR_TAIL_LINE_CHARS));
+                            kept.push_back(tail_line(&line));
                         }
                     }
                 }
@@ -664,6 +712,16 @@ pub(super) const STDERR_TAIL_LINES: usize = 5;
 
 /// 止まった理由に添える標準エラーの1行の長さ（文字）の上限
 pub(super) const STDERR_TAIL_LINE_CHARS: usize = 300;
+
+/// 残す1行。省略記号を含めて`STDERR_TAIL_LINE_CHARS`文字までにする
+/// （PR #899のレビュー）
+pub(super) fn tail_line(line: &str) -> String {
+    if line.chars().count() > STDERR_TAIL_LINE_CHARS {
+        truncate(line, STDERR_TAIL_LINE_CHARS - 1)
+    } else {
+        line.to_string()
+    }
+}
 
 /// プラグインが止まったとき、終了コードと標準エラーの残りを待つ時間
 pub(super) const EXIT_DETAILS_WAIT: Duration = Duration::from_secs(1);
@@ -682,6 +740,11 @@ impl StderrTail {
             while self.finished.changed().await.is_ok() {}
         })
         .await;
+        self.current_lines()
+    }
+
+    /// 今残っている行（待たない）
+    pub(super) fn current_lines(&self) -> Vec<String> {
         self.lines
             .lock()
             .map(|lines| lines.iter().cloned().collect())
