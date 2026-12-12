@@ -77,10 +77,14 @@ impl StatusInfo {
         if self.is_unauthenticated_http(caller) || caller.access != crate::mcp::ToolAccess::All {
             return None;
         }
+        // 重なりで起動しないのはプラグインだけ。プラグインは`plugin:<名前>`で
+        // 登録されるので、その名前とだけ比べる。組み込みのハンドラー
+        // （`wordpress`等）と同じ名前のプラグインを、同じものとみなさない
+        // （PR #899のレビュー）
         let running = |name: &str| {
-            handlers.iter().any(|(handler, _)| {
-                handler == name || handler.strip_prefix("plugin:") == Some(name)
-            })
+            handlers
+                .iter()
+                .any(|(handler, _)| handler.strip_prefix("plugin:") == Some(name))
         };
         let mut names: Vec<&str> = Vec::new();
         for (name, _) in &self.plugin_failures {

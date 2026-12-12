@@ -2949,6 +2949,21 @@ mod tests {
             info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running),
             None
         );
+
+        // 組み込みのハンドラーと同じ名前のプラグインは、別のものとみなす
+        let info = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![("wordpress".to_string(), "not found".to_string())],
+            ..Default::default()
+        };
+        let builtin: Handlers = vec![(
+            "wordpress".to_string(),
+            Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+        )];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &builtin)
+            .unwrap();
+        assert!(text.contains("not available: wordpress."), "{text}");
     }
 
     #[tokio::test]
