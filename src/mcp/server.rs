@@ -1203,7 +1203,8 @@ impl McpServer {
                             );
                         }
                         session.set_protocol_version(version);
-                        Ok(Self::initialize_all(handlers, params, version).await)
+                        let instructions = status.startup_failure_instructions(caller, handlers);
+                        Ok(Self::initialize_all(handlers, params, version, instructions).await)
                     }
                     Err(e) => Err(McpError::InvalidParams(e.to_string())),
                 }
@@ -1397,17 +1398,26 @@ impl McpServer {
         handlers: &[(String, Arc<dyn McpHandler>)],
         params: InitializeParams,
         protocol_version: &str,
+        instructions: Option<String>,
     ) -> serde_json::Value {
         for (name, handler) in handlers {
             if let Err(e) = handler.initialize(params.clone()).await {
                 warn!("Handler '{}' failed to initialize: {}", name, e);
             }
         }
-        serde_json::json!({
+        let mut result = serde_json::json!({
             "protocolVersion": protocol_version,
             "capabilities": server_capabilities(),
             "serverInfo": crate::mcp::server_info_with_icons(protocol_version)
-        })
+        });
+        // 起動できなかったプラグイン等を、クライアントに知らせる（#897）。
+        // `instructions`は2025-03-26の版から
+        if let Some(instructions) = instructions {
+            if protocol_version != "2024-11-05" {
+                result["instructions"] = serde_json::Value::String(instructions);
+            }
+        }
+        result
     }
 
     /// 全ハンドラーのプロンプト（#643）。同じ名前は、先に登録したハンドラーのもの
@@ -2832,6 +2842,128 @@ mod tests {
         )
         .await;
         assert!(response.error.is_some());
+    }
+
+    /// 起動できなかったプラグインがあれば、`initialize`の`instructions`で
+    /// 名前を知らせる。理由（パス等を含みうる）は書かない（#897）
+    #[tokio::test]
+    async fn test_initialize_tells_about_plugins_that_failed_to_start() {
+        let initialize = |version: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0.0" }
+                }
+            })
+            .to_string()
+        };
+        let mut server = McpServer::new();
+        server.set_status_info(crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![(
+                "fs".to_string(),
+                "the plugin process exited (exit code: 1); its last error output: C:/secret/path"
+                    .to_string(),
+            )],
+            ..Default::default()
+        });
+        let dispatcher = server.dispatcher();
+        let result = dispatcher
+            .handle_message(&initialize("2025-06-18"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        let instructions = result["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("not available: fs."),
+            "{instructions}"
+        );
+        assert!(instructions.contains("mcp_rs_status"), "{instructions}");
+        assert!(!instructions.contains("secret"), "{instructions}");
+
+        // `instructions`の無い版には付けない
+        let result = server
+            .dispatcher()
+            .handle_message(&initialize("2024-11-05"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.get("instructions").is_none(), "{result}");
+
+        // 起動できなかったものが無ければ付けない
+        let server = McpServer::new();
+        let result = server
+            .dispatcher()
+            .handle_message(&initialize("2025-06-18"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.get("instructions").is_none(), "{result}");
+
+        // 使えるツールを制限した呼び出し元には、ほかのハンドラーの状態を
+        // 見せない（#596、PR #899のレビュー）
+        let info = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![
+                (
+                    "fs".to_string(),
+                    "another plugin has the same name".to_string(),
+                ),
+                ("git".to_string(), "the plugin process exited".to_string()),
+            ],
+            ..Default::default()
+        };
+        let restricted = crate::mcp::Caller::new(
+            "api_key:reader",
+            crate::mcp::ToolAccess::from_patterns(Some(&["@read_only".to_string()])).unwrap(),
+        );
+        assert_eq!(info.startup_failure_instructions(&restricted, &[]), None);
+
+        // 同じ名前の2つ目だけ起動しなかったときは、動いている1つ目を
+        // 使えないとは書かない
+        let running: Handlers = vec![(
+            "plugin:fs".to_string(),
+            Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+        )];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+            .unwrap();
+        assert!(text.contains("not available: git."), "{text}");
+        assert!(!text.contains("fs"), "{text}");
+        let running: Handlers = vec![
+            (
+                "plugin:fs".to_string(),
+                Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+            ),
+            ("plugin:git".to_string(), Arc::new(BrokenHandler)),
+        ];
+        assert_eq!(
+            info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running),
+            None
+        );
+
+        // 組み込みのハンドラーと同じ名前のプラグインは、別のものとみなす
+        let info = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![("wordpress".to_string(), "not found".to_string())],
+            ..Default::default()
+        };
+        let builtin: Handlers = vec![(
+            "wordpress".to_string(),
+            Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+        )];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &builtin)
+            .unwrap();
+        assert!(text.contains("not available: wordpress."), "{text}");
     }
 
     #[tokio::test]

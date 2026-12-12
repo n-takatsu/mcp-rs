@@ -561,7 +561,7 @@ impl PluginHandler {
             }
             return Err("could not open the plugin's standard input/output".to_string());
         };
-        spawn_stderr_logger(config.name.clone(), stderr, secrets);
+        let stderr_tail = spawn_stderr_logger(config.name.clone(), stderr, secrets);
 
         let mut connection = Connection {
             plugin: config.name.clone(),
@@ -578,6 +578,7 @@ impl PluginHandler {
             egress_proxy,
             wordpress,
             read_only_call: false,
+            stderr_tail,
         };
 
         let raw_tools = match tokio::time::timeout(
@@ -936,7 +937,18 @@ impl McpHandler for PluginHandler {
             Ok(mut connection) => match &connection.stopped {
                 Some(reason) => format!("stopped ({})", reason),
                 None => match connection.child.try_wait() {
-                    Ok(Some(exit)) => format!("exited ({})", exit),
+                    // 呼び出しの間に終わっていた。理由（終了コードと標準
+                    // エラーの最後の行）を残し、ログにも書く（PR #899の
+                    // レビュー）
+                    Ok(Some(exit)) => {
+                        let lines = connection
+                            .stderr_tail
+                            .last_lines(connection::EXIT_DETAILS_WAIT)
+                            .await;
+                        let reason = connection::describe_exit(Some(exit), &lines);
+                        connection.stop(reason.clone());
+                        format!("stopped ({})", reason)
+                    }
                     _ => "running".to_string(),
                 },
             },
@@ -1076,6 +1088,9 @@ pub(crate) mod tests {
     /// テスト用のプラグインが、`noisy`に「読み取りだけ」の印を付ける
     pub(super) const TEST_PLUGIN_NOISY_READ_ONLY_ENV: &str = "MCP_RS_TEST_PLUGIN_NOISY_READ_ONLY";
 
+    /// テスト用のプラグインが、何も答えずに標準エラーへ書いて終わる（#897）
+    pub(super) const TEST_PLUGIN_EXIT_AT_START_ENV: &str = "MCP_RS_TEST_PLUGIN_EXIT_AT_START";
+
     /// テスト用のMCPサーバー。このテストバイナリ自身をプラグインとして
     /// 起動し、この関数だけを実行させる（`--exact`・`--ignored`）。通常の
     /// テスト実行では、環境変数が無いのですぐに終わる。
@@ -1088,6 +1103,12 @@ pub(crate) mod tests {
             return;
         }
         eprintln!("test plugin started");
+        if std::env::var(TEST_PLUGIN_EXIT_AT_START_ENV).is_ok() {
+            // 設定の誤りで止まるプラグイン（`server-filesystem`にフォルダーが無い等）
+            eprintln!("Warning: cannot use the folder (token-value)");
+            eprintln!("Error: None of the specified directories are accessible");
+            std::process::exit(3);
+        }
         let stdin = std::io::stdin();
         let mut lines = stdin.lock().lines();
         let mut out = std::io::stdout();
@@ -1208,6 +1229,17 @@ pub(crate) mod tests {
                         }
                         "big" => {
                             text_result("x".repeat(args["bytes"].as_u64().unwrap_or(0) as usize))
+                        }
+                        "exit" if args.get("after_reply").is_some() => {
+                            // 答えてから、呼び出しの無い間に止まる（PR #899の
+                            // レビュー）
+                            eprintln!("Error: lost the connection to the database");
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": text_result("bye".to_string())
+                            }));
+                            std::process::exit(4)
                         }
                         "exit" => std::process::exit(3),
                         "cancels" => text_result(Value::Array(cancels.clone()).to_string()),
@@ -1919,6 +1951,56 @@ password = \"secret\"
         assert_eq!(handler.list_tools().await.unwrap().len(), 11);
     }
 
+    /// 呼び出しの無い間に止まったプラグインも、状態に終了コードと標準エラーの
+    /// 最後の行を出し、次の呼び出しにも同じ理由を返す（PR #899のレビュー）
+    #[tokio::test]
+    async fn test_status_shows_why_an_idle_plugin_stopped() {
+        let handler = PluginHandler::start(&test_plugin_config("idle"))
+            .await
+            .unwrap();
+        let result = call(&handler, "idle__exit", json!({ "after_reply": true }))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "bye");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            let status = handler.status().await.unwrap();
+            if status.contains("stopped") || std::time::Instant::now() > deadline {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            status.contains("stopped (the plugin process exited ("),
+            "{status}"
+        );
+        assert!(status.contains("4"), "{status}");
+        assert!(
+            status.contains("its last error output: test plugin started | Error: lost the connection to the database"),
+            "{status}"
+        );
+        let error = call(&handler, "idle__echo", json!({ "text": "x" }))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("lost the connection to the database"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_stderr_tail_line_fits_the_limit_with_the_ellipsis() {
+        let short = "a".repeat(connection::STDERR_TAIL_LINE_CHARS);
+        assert_eq!(connection::tail_line(&short), short);
+        let long = "あ".repeat(connection::STDERR_TAIL_LINE_CHARS + 1);
+        let kept = connection::tail_line(&long);
+        assert_eq!(kept.chars().count(), connection::STDERR_TAIL_LINE_CHARS);
+        assert!(kept.ends_with('…'), "{kept}");
+    }
+
     /// 子プロセスが`isError: true`の結果を返したら、結果はそのまま中継し、
     /// 監査ログには`FAILURE`と記録する（#750）
     #[tokio::test]
@@ -1939,6 +2021,27 @@ password = \"secret\"
         let results: Vec<Option<&str>> = entries.iter().map(|e| e.result.as_deref()).collect();
         assert_eq!(results, vec![Some("FAILURE"), Some("SUCCESS")]);
         assert_eq!(entries[0].level, AuditLevel::Error);
+    }
+
+    /// 起動の途中で止まったプラグインは、終了コードと標準エラーの最後の行を
+    /// 理由に書く。標準エラーの秘密の値は伏せる（#897）
+    #[tokio::test]
+    async fn test_exit_at_start_reports_exit_code_and_error_output() {
+        let mut config = test_plugin_config("gone");
+        config
+            .env
+            .insert(TEST_PLUGIN_EXIT_AT_START_ENV.to_string(), "1".to_string());
+        let error = match PluginHandler::start(&config).await {
+            Ok(_) => panic!("the plugin should not start"),
+            Err(error) => error,
+        };
+        assert!(error.contains("the plugin process exited ("), "{error}");
+        assert!(error.contains("3"), "{error}");
+        assert!(
+            error.contains("its last error output: test plugin started | Warning: cannot use the folder (***) | Error: None of the specified directories are accessible"),
+            "{error}"
+        );
+        assert!(!error.contains("token-value"), "{error}");
     }
 
     /// 起動の途中で止める合図を受けたら、起動を待たずにやめ、残りの

@@ -106,7 +106,7 @@ mcp-rs --config my-config.toml
 
 ## ログ管理
 
-- `separation = "separated"` でモジュール別ログファイル分離推奨
+- ログは1つのファイル（日ごとに分かれ、`mcp-rs.log.YYYY-MM-DD`という名前）に書きます（`[server.log_module] separation = "single"`、既定）。モジュール別の分離（`"separated"`・`"hybrid"`）はまだ作っておらず、選んでも1つのファイルに書きます。そのときは起動のたびにWARNが出ます（`log_level = "error"`では、WARNも書かれないので出ません）
 - ログ保持ポリシーを適切に設定
 - ディスク容量を定期的に監視
 
