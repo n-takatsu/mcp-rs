@@ -4,12 +4,16 @@
 //! サイトを選ぶ（省けば最初のサイト）。サイトごとに`WordPressHandler`を
 //! 作るので、資格情報・レート制限・監査ログ（サイトのURLを記録する）は
 //! サイトごとに分かれる。リソース（`wordpress://posts`等）は、最初のサイト
-//! だけ
+//! だけ。サイトの間で記事を写すツール（`copy_post_between_sites`、#813）だけは、
+//! 複数のサイトのときに足す
 
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use crate::handlers::wordpress::{CUSTOM_POST_TYPES_NOTE, REST_NAMESPACES_NOTE};
+use crate::handlers::wordpress::{
+    copy_tool_definition, CopyOptions, WordPressHandler, COPY_TOOL_NAME, CUSTOM_POST_TYPES_NOTE,
+    REST_NAMESPACES_NOTE,
+};
 use crate::mcp::{
     InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolCallParams,
 };
@@ -20,13 +24,101 @@ pub const SITE_ARGUMENT: &str = "site";
 /// 複数のWordPressのサイト。最初のサイトが既定
 pub struct WordPressSites {
     sites: Vec<(String, Arc<dyn McpHandler>)>,
+    /// サイトの間で記事を写すツール（#813）に使う、サイトごとのハンドラー
+    /// （`sites`と同じ順）。`from_wordpress_handlers`で作ったときだけある
+    wordpress: Option<Vec<Arc<WordPressHandler>>>,
 }
 
 impl WordPressSites {
-    /// `sites`は（名前、ハンドラー）。最初が既定のサイト。空にはできない
+    /// `sites`は（名前、ハンドラー）。最初が既定のサイト。空にはできない。
+    /// サイトの間で記事を写すツールは足さない（`from_wordpress_handlers`を使う）
     pub fn new(sites: Vec<(String, Arc<dyn McpHandler>)>) -> Self {
         assert!(!sites.is_empty(), "WordPressSites needs at least one site");
-        Self { sites }
+        Self {
+            sites,
+            wordpress: None,
+        }
+    }
+
+    /// `new`と同じ。サイトが2つ以上なら、サイトの間で記事を写すツール
+    /// （`copy_post_between_sites`、#813）も足す
+    pub fn from_wordpress_handlers(sites: Vec<(String, Arc<WordPressHandler>)>) -> Self {
+        assert!(!sites.is_empty(), "WordPressSites needs at least one site");
+        let wordpress = sites.iter().map(|(_, h)| Arc::clone(h)).collect();
+        Self {
+            sites: sites
+                .into_iter()
+                .map(|(name, h)| (name, h as Arc<dyn McpHandler>))
+                .collect(),
+            wordpress: Some(wordpress),
+        }
+    }
+
+    /// 記事を写すツールを使えるか
+    fn can_copy(&self) -> bool {
+        self.wordpress.is_some() && self.sites.len() > 1
+    }
+
+    /// 名前のサイトのハンドラー（記事を写すツール用）
+    fn wordpress_site(
+        &self,
+        args: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<(String, Arc<WordPressHandler>), McpError> {
+        let name = args.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+        let index = self
+            .sites
+            .iter()
+            .position(|(site, _)| site == name)
+            .ok_or_else(|| {
+                McpError::InvalidParams(format!(
+                    "{key} must be one of: {}",
+                    self.names().join(", ")
+                ))
+            })?;
+        let handler = self
+            .wordpress
+            .as_ref()
+            .and_then(|handlers| handlers.get(index))
+            .ok_or_else(|| McpError::ToolNotFound(COPY_TOOL_NAME.to_string()))?;
+        Ok((name.to_string(), Arc::clone(handler)))
+    }
+
+    /// サイトの間で記事を写す（#813）。写す元・写す先の両方のレート制限を
+    /// 確かめ、両方のサイトの監査ログに残す
+    async fn copy_post(&self, params: ToolCallParams) -> Result<serde_json::Value, McpError> {
+        let started = std::time::Instant::now();
+        let args: serde_json::Map<String, serde_json::Value> =
+            params.arguments.unwrap_or_default().into_iter().collect();
+        let (from_name, from) = self.wordpress_site(&args, "from_site")?;
+        let (to_name, to) = self.wordpress_site(&args, "to_site")?;
+        if from_name == to_name {
+            return Err(McpError::InvalidParams(
+                "from_site and to_site must be different sites".to_string(),
+            ));
+        }
+        let source_id = args.get("post_id").map(|v| v.to_string());
+        let arguments: std::collections::HashMap<String, serde_json::Value> =
+            args.into_iter().collect();
+        let mut new_id = None;
+        let result = async {
+            let options = CopyOptions::from_arguments(&arguments)?;
+            from.check_tool_rate_limit().await?;
+            to.check_tool_rate_limit().await?;
+            let report = from
+                .copy_post_to(&to, &from_name, &to_name, &options)
+                .await?;
+            new_id = report.new_post_id.map(|id| id.to_string());
+            Ok(serde_json::json!({
+                "content": [{ "type": "text", "text": report.lines.join("\n") }]
+            }))
+        }
+        .await;
+        from.audit_cross_site_call(COPY_TOOL_NAME, source_id.as_deref(), &result, started)
+            .await;
+        to.audit_cross_site_call(COPY_TOOL_NAME, new_id.as_deref(), &result, started)
+            .await;
+        result
     }
 
     fn default_site(&self) -> &Arc<dyn McpHandler> {
@@ -213,13 +305,22 @@ impl McpHandler for WordPressSites {
                 .collect();
             merge_rest_namespaces(tool, &per_site);
         }
-        Ok(tools
+        let mut tools: Vec<Tool> = tools
             .into_iter()
             .map(|tool| self.with_site_argument(tool))
-            .collect())
+            .collect();
+        // サイトの間で記事を写すツール（#813）。サイトを`from_site`・`to_site`で
+        // 選ぶので、引数`site`は足さない
+        if self.can_copy() {
+            tools.push(copy_tool_definition(&self.names()));
+        }
+        Ok(tools)
     }
 
     async fn call_tool(&self, mut params: ToolCallParams) -> Result<serde_json::Value, McpError> {
+        if params.name == COPY_TOOL_NAME && self.can_copy() {
+            return self.copy_post(params).await;
+        }
         let handler = self.select(&mut params)?.clone();
         handler.call_tool(params).await
     }
@@ -602,5 +703,87 @@ password = \"p\"
             .await
             .unwrap();
         assert_eq!(resource["site"], "blog");
+    }
+
+    fn wordpress_handler() -> Arc<WordPressHandler> {
+        let config = crate::config::WordPressConfig {
+            // どのテストも、このホストへは送らない
+            url: "https://example.invalid".to_string(),
+            username: "test".to_string(),
+            password: "test".to_string(),
+            enabled: Some(true),
+            timeout_seconds: Some(30),
+            rate_limit: None,
+            encrypted_credentials: None,
+            keyring: None,
+            upload_allowed_dirs: None,
+            post_types: None,
+            abilities: None,
+            rest_namespaces: None,
+            default_site: None,
+            sites: Default::default(),
+        };
+        Arc::new(WordPressHandler::try_new(config).unwrap())
+    }
+
+    /// サイトの間で記事を写すツール（#813）は、`from_wordpress_handlers`で
+    /// 作った、2つ以上のサイトのときだけ足す。サイトは`from_site`・`to_site`で
+    /// 選ぶので、引数`site`は足さない
+    #[tokio::test]
+    async fn test_copy_tool_is_listed_only_with_several_wordpress_sites() {
+        let copy_tool = |tools: Vec<Tool>| tools.into_iter().find(|t| t.name == COPY_TOOL_NAME);
+
+        let several = WordPressSites::from_wordpress_handlers(vec![
+            ("staging".to_string(), wordpress_handler()),
+            ("production".to_string(), wordpress_handler()),
+        ]);
+        let tool = copy_tool(several.list_tools().await.unwrap()).expect("the copy tool");
+        let properties = &tool.input_schema["properties"];
+        assert!(properties.get(SITE_ARGUMENT).is_none(), "{properties}");
+        assert_eq!(
+            properties["to_site"]["enum"],
+            serde_json::json!(["staging", "production"])
+        );
+        let annotations = tool.annotations.unwrap();
+        assert_eq!(annotations.read_only_hint, Some(false));
+        assert_eq!(annotations.destructive_hint, Some(false));
+
+        let one = WordPressSites::from_wordpress_handlers(vec![(
+            "staging".to_string(),
+            wordpress_handler(),
+        )]);
+        assert!(copy_tool(one.list_tools().await.unwrap()).is_none());
+        assert!(copy_tool(sites().list_tools().await.unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_copy_to_the_same_site_or_an_unknown_site_is_refused() {
+        let sites = WordPressSites::from_wordpress_handlers(vec![
+            ("staging".to_string(), wordpress_handler()),
+            ("production".to_string(), wordpress_handler()),
+        ]);
+        let copy = |args: serde_json::Value| ToolCallParams {
+            name: COPY_TOOL_NAME.to_string(),
+            arguments: Some(serde_json::from_value(args).unwrap()),
+        };
+        let error = sites
+            .call_tool(copy(serde_json::json!({
+                "from_site": "staging", "to_site": "staging", "post_id": 1
+            })))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("must be different"), "{error}");
+        let error = sites
+            .call_tool(copy(serde_json::json!({
+                "from_site": "staging", "to_site": "shop", "post_id": 1
+            })))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("to_site must be one of: staging, production"),
+            "{error}"
+        );
     }
 }

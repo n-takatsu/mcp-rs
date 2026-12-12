@@ -39,6 +39,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Complete CRUD**: Create, read, update, and delete operations
 - **Blocks and Markdown**: Read a post as editor blocks and change one block (`get_post_blocks`, `update_post_block`); write the body in Markdown (`content_format`) (v0.33.0 and later)
 - **Bulk Replace**: Replace a text in the content of many posts at once, after a dry run (`replace_in_posts`; v0.33.0 and later)
+- **Copying between sites**: Copy a post or page with its images, categories and tags from one registered site to another, as a draft (`copy_post_between_sites`; v0.33.0 and later). See [Copying a post to another site](#copy-between-sites)
 - **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later), and sort many comments at once (`update_comments`; v0.33.0 and later)
 - **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
 - **Abilities API**: List and run the abilities that WordPress and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as SEO plugin values (v0.33.0 and later). See [Abilities API](#abilities)
@@ -150,7 +151,7 @@ url = "https://shop.example.com"
 keyring = "shop"
 ```
 
-- **Tools**: the tools stay the same (the number of tools does not grow). Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default
+- **Tools**: the tools stay the same. Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default. One tool is added: `copy_post_between_sites` (v0.33.0 and later; see [Copying a post to another site](#copy-between-sites))
 - **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []`, `abilities = []` or `rest_namespaces = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
 - **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
 - **Credentials**: each site has its own, preferably a dedicated user with an Application Password on that site. Store them with `mcp-rs wordpress-keyring set <name>` for each site
@@ -162,6 +163,27 @@ keyring = "shop"
 - [`mcp-rs init`](../guides/#mcp-rs-init) sets up the first site in the one-site form (`url` and `keyring` directly in `[handlers.wordpress]`), and then asks whether to add another site. From v0.30.0, adding one asks for a name for the site you have (it moves to `[handlers.wordpress.sites.<name>]` and becomes `default_site`, so tool calls without `site` still go to it), and for the new site's URL, credentials (kept in the OS credential store) and name. The rest of the config file and its comments are kept, with a backup copy. When the config file has a password in plain text, `init` asks whether to delete the backup copy, and deletes it unless you answer n: answer n to keep it for going back to the previous file. Run `mcp-rs init` again and keep the config file to add more sites later. To change the default site, edit `default_site`
 
 With one site, `url` and the credentials can still be written directly in `[handlers.wordpress]`, as in the examples above. That site is named `default`, and the tools get no `site` argument.
+
+#### Copying a post to another site {#copy-between-sites}
+
+`copy_post_between_sites` copies a post or page from one site to another, for example a post written on staging to production (v0.33.0 and later; only when two or more sites are used). Name the sites with `from_site` and `to_site`, and the post with `post_id` (and `post_type`: `post` by default, or `page`):
+
+```json
+{
+  "tool": "copy_post_between_sites",
+  "arguments": { "from_site": "staging", "to_site": "production", "post_id": 123 }
+}
+```
+
+- **What is copied**: the title, content, excerpt and slug (the original text, as the editor has it, when the source site's credentials can edit the post), and the featured image with its alt text. Categories and tags are copied for posts: they are matched by name on the target site
+- **Draft by default**: the copy is a draft. Pass `status` (`pending`, `private` or `publish`) to change it. Scheduling is not available: schedule the copy afterwards with `update_post`
+- **Copying the same post twice**: the copy is refused when the target site already has a post (in any status but trash) with the same slug, and the error names it. Pass `allow_duplicate: true` to copy anyway. A draft without a slug cannot be checked: the result says so
+- **Categories and tags the target site does not have** are not created: they are left out, and the result lists them. Pass `create_missing_terms: true` to create them (they are visible on the target site as soon as they are created, even while the copy is a draft). Parent categories are not copied
+- **Images in the content**: images stored on the source site (the same scheme, host and port as its `url`) are uploaded again to the target site, and their URLs and media IDs in the content are changed to the new ones. Up to 20 images per call; the others keep the source URL. Images stored elsewhere (a CDN, another site) are kept as they are. Pass `rehost_images: false` to keep every URL as it is. An image that cannot be uploaded (not a type `upload_media` accepts, larger than 10 MB, or not found) keeps the source URL, and the result lists it
+- **Credentials**: the source site is read with its own credentials, and the target site is written with its own. Images are downloaded with the source site's credentials only from the source site's own address, and redirects are not followed, so the credentials are not sent elsewhere
+- **Permissions**: the tool changes the target site, so it is not in `@read_only`. In HTTP mode, allow `copy_post_between_sites` by name in an API key's or access token's `tools`. As with the other tools, the limit applies to every site
+- **Rate limit and audit log**: the call counts against the rate limit of both sites, and is recorded in the audit log with each site's URL (the source post's ID, and the new post's ID)
+- If creating the post fails after images were uploaded, the error lists the uploaded media IDs, so you can delete them with `delete_media`
 
 ## Prompts {#prompts}
 
