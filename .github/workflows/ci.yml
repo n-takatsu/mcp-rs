@@ -104,6 +104,17 @@ jobs:
       if: runner.os == 'Linux' && matrix.rust == 'stable'
       run: python3 -m unittest discover -s scripts -p "test_*.py"
 
+    # plugins/の別パッケージ（microCMSのプラグイン、#841）。本体の
+    # ワークスペースに入れていないので、上のcargoのコマンドでは確かめられない
+    - name: Check the plugins in plugins/
+      if: runner.os == 'Linux' && matrix.rust == 'stable'
+      run: |
+        for manifest in plugins/*/Cargo.toml; do
+          cargo fmt --manifest-path "$manifest" -- --check
+          cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo test --locked --manifest-path "$manifest"
+        done
+
     - name: Run clippy
       if: runner.os == 'Linux' && matrix.rust == 'stable'
       # Limit clippy to the library target to avoid compiling examples on the runner.
@@ -299,7 +310,12 @@ jobs:
     - name: Install cargo-audit
       run: cargo install cargo-audit --locked
     - name: Run cargo audit
-      run: cargo audit --ignore RUSTSEC-2023-0071
       # RUSTSEC-2023-0071: RSA脆弱性を無視
       # 理由: sqlx-mysql経由の未使用依存関係のため影響なし
       # mysql_asyncを使用してMySQL機能を安全に実装済み
+      # plugins/の別パッケージ（#841）は、Cargo.lockが別なので、それぞれ確かめる
+      run: |
+        cargo audit --ignore RUSTSEC-2023-0071
+        for lock in plugins/*/Cargo.lock; do
+          cargo audit --file "$lock"
+        done

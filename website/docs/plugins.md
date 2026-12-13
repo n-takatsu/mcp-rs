@@ -200,6 +200,47 @@ What mcp-rs enforces is the same as for WordPress sites:
 - **Otherwise, what the plugin can do is limited only by the key**: it can do anything the key allows, including changing and deleting content. Use a key with only the permissions the plugin needs (microCMS lets you choose the methods and the APIs for each key)
 - Changes to `[api_sites]` and to the stored key take effect when mcp-rs restarts
 
+### The microCMS plugin
+
+From v0.33.0, the mcp-rs repository has a plugin for [microCMS](https://microcms.io/) that uses this: [`plugins/microcms`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/microcms). Its tools have the names of the WordPress tools of mcp-rs, so the same instructions work for both:
+
+| Tool | What it does | Request to microCMS |
+|---|---|---|
+| `get_posts` | Lists the content of an API, one page at a time (`per_page` up to 100, `page`), with the total. `search`, `filters` (microCMS's filters, such as `category[equals]news`), `orderby` (`date`, `modified`, `created` or `title`) and `order` narrow and sort it. Each item has its ID, title and dates | `GET /api/v1/<endpoint>` |
+| `get_post` | Reads one item (`post_id`) with all of its fields. `draft_key` reads a draft | `GET /api/v1/<endpoint>/<post_id>` |
+| `create_post` | Creates an item from `title`, `content` and other `fields`, always as a draft | `POST /api/v1/<endpoint>?status=draft` |
+| `update_post` | Changes the fields given, saved as a draft: a published item stays as it is on the site until the change is published | `PATCH /api/v1/<endpoint>/<post_id>?status=draft` |
+
+The plugin never publishes or deletes content: publish it in microCMS's admin screen after checking it. Every tool also takes `site` (one of the plugin's `api_sites`, optional when there is only one) and `endpoint` (the API).
+
+Build it from a clone of the repository (Rust is needed, as for mcp-rs itself):
+
+```bash
+cargo build --release --manifest-path plugins/microcms/Cargo.toml
+# the program: plugins/microcms/target/release/mcp-rs-microcms (.exe on Windows)
+```
+
+Store the API key with `mcp-rs api-site-keyring set blog` (URL `https://<service ID>.microcms.io`, header `X-MICROCMS-API-KEY`), then:
+
+```toml
+[api_sites.blog]
+url = "https://<service ID>.microcms.io"
+keyring = "blog"
+path_prefix = "/api/v1/"
+
+[[plugins]]
+name = "microcms"
+command = "C:/tools/mcp-rs-microcms.exe"   # where you put the program
+api_sites = ["blog"]
+# Optional; the defaults match microCMS's blog template:
+# env = { MICROCMS_ENDPOINT = "blogs", MICROCMS_TITLE_FIELD = "title", MICROCMS_CONTENT_FIELD = "content" }
+```
+
+- `MICROCMS_ENDPOINT` is the API used when a tool is called without `endpoint`. `MICROCMS_TITLE_FIELD` and `MICROCMS_CONTENT_FIELD` are the field IDs of the title and the body in your API's schema (the tools' `title` and `content`). Other fields go in `fields`, by field ID
+- Give the API key in microCMS only the permissions you want the plugin to have: `GET` to list and read, `POST` to create drafts, and `PATCH` to change content. To list and read drafts without their draft keys, also allow getting all drafts. The plugin does not need `PUT` or `DELETE`
+- `get_posts` and `get_post` are marked read-only, so mcp-rs lets them send only `GET`
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
 ## Managing plugins from the command line
 
 From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins, and adds them:
