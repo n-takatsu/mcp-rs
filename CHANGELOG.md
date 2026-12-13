@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- プラグインに、WordPress以外のサイトのAPI（microCMS等のヘッドレスCMS）を、
+  APIキーを渡さずに使わせる仕組みを足した（#841の1つ目）。WordPressの
+  `wordpress_sites`（#787）と同じ形
+  - 設定ファイルの`[api_sites.<名前>]`に、APIの`url`（`https://`だけ）と
+    `keyring`を書き、`[[plugins]]`の`api_sites`で名前を選ぶ。`path_prefix`で、
+    送れるパスの範囲を絞れる
+  - APIキーは、新しい`mcp-rs api-site-keyring set <名前>`で、OSの資格情報
+    ストアに入れる（ヘッダーの名前と値。`X-MICROCMS-API-KEY`、
+    `Authorization: Bearer ...`等）。入れたときのURLと、設定ファイルの`url`の
+    オリジンが違えば、キーを送らない
+  - プラグインは、ツールの呼び出しの最中に`mcp-rs/api/request`を送り、本体が
+    ヘッダーを付けて送る。プラグインはヘッダーを決められない。転送は追わない。
+    1回ずつ監査ログに残し、サイトの`rate_limit`で数える。読み取りだけの印の
+    ツールからは`GET`だけ
+  - `mcp-rs check`は、`api_sites`のサイトが設定ファイルにあり、APIキーが
+    資格情報ストアにあるかを確かめる。`mcp-rs uninstall`は、`[api_sites]`の
+    `keyring`の項目も消すかを聞く
 - 登録したWordPressのサイトの間で、記事を写すツール（`copy_post_between_sites`）を
   足した（#813。サイトが2つ以上のときだけ）。ステージングで作った記事を本番に
   写す等に使う

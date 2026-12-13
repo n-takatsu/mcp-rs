@@ -255,7 +255,7 @@ pub async fn check_file(config_path: Option<&str>, offline: bool) -> Report {
     check_version(&config, offline, &mut report).await;
     check_wordpress(&config, credentials_ok, offline, &mut report).await;
     check_database(&config, offline, &mut report).await;
-    let sites = crate::plugin_proxy::PluginWordPressSites::from_config(&config);
+    let sites = crate::plugin_proxy::PluginSites::from_config(&config);
     check_plugins(&config.plugins, &sites, offline, &mut report).await;
     check_logs(&config, &mut report);
     check_audit_log(&config, &mut report).await;
@@ -697,7 +697,7 @@ async fn connect_database(_settings: &crate::config::DatabaseSettings) -> Result
 /// MCPの`initialize`・`tools/list`に答えるか（#589）。確かめたら止める
 async fn check_plugins(
     plugins: &[PluginConfig],
-    sites: &crate::plugin_proxy::PluginWordPressSites,
+    sites: &crate::plugin_proxy::PluginSites,
     offline: bool,
     report: &mut Report,
 ) {
@@ -747,6 +747,12 @@ async fn check_plugins(
         }
         // `wordpress_sites`（#787）。本体で使っているサイトか
         if let Err(e) = crate::plugin_proxy::check_wordpress_sites(plugin, sites) {
+            report.push(Status::Error, &item, e);
+            continue;
+        }
+        // `api_sites`（#841）。設定ファイルにあり、APIキーが資格情報ストアに
+        // あるサイトか
+        if let Err(e) = crate::plugin_proxy::check_api_sites(plugin, sites) {
             report.push(Status::Error, &item, e);
             continue;
         }
@@ -806,7 +812,7 @@ fn report_plugin_cleanups(cleanups: &crate::plugin_proxy::CleanupReport, report:
 /// メモリにだけ残す（ツールは呼ばない）
 async fn report_plugin_start(
     plugin: &PluginConfig,
-    sites: &crate::plugin_proxy::PluginWordPressSites,
+    sites: &crate::plugin_proxy::PluginSites,
     item: &str,
     report: &mut Report,
 ) {
@@ -1266,7 +1272,7 @@ mod tests {
         let mut report = Report::default();
         check_plugins(
             &config.plugins,
-            &crate::plugin_proxy::PluginWordPressSites::default(),
+            &crate::plugin_proxy::PluginSites::default(),
             true,
             &mut report,
         )
@@ -1308,7 +1314,7 @@ mod tests {
         let mut report = Report::default();
         check_plugins(
             &config.plugins,
-            &crate::plugin_proxy::PluginWordPressSites::default(),
+            &crate::plugin_proxy::PluginSites::default(),
             true,
             &mut report,
         )
@@ -1344,7 +1350,7 @@ mod tests {
         let mut report = Report::default();
         check_plugins(
             &config.plugins,
-            &crate::plugin_proxy::PluginWordPressSites::default(),
+            &crate::plugin_proxy::PluginSites::default(),
             true,
             &mut report,
         )
@@ -1372,7 +1378,7 @@ mod tests {
         let mut report = Report::default();
         check_plugins(
             &[plugin],
-            &crate::plugin_proxy::PluginWordPressSites::default(),
+            &crate::plugin_proxy::PluginSites::default(),
             false,
             &mut report,
         )

@@ -153,10 +153,11 @@ pub(super) struct Connection {
     pub(super) started: bool,
     /// `network = "allowlist"`の中継のプロキシ（#615）。プラグインと一緒に止める
     pub(super) egress_proxy: Option<Child>,
-    /// `wordpress_sites`のサイトへ、プラグインの要求を送る（#787）
-    pub(super) wordpress: Option<Arc<wordpress::PluginWordPress>>,
+    /// `wordpress_sites`・`api_sites`のサイトへ、プラグインの要求を送る
+    /// （#787・#841）。要求の名前で選ぶ
+    pub(super) relays: Vec<Arc<dyn SiteRelay>>,
     /// 今の呼び出しが、プラグインが「読み取りだけ」（`readOnlyHint`）と
-    /// 印を付けたツールか。そうなら、WordPressへは`GET`だけを送る
+    /// 印を付けたツールか。そうなら、サイトへは`GET`だけを送る
     /// （PR #856のレビュー）
     pub(super) read_only_call: bool,
     /// 標準エラーの最後の行。止まった理由に添える（#897）
@@ -488,29 +489,32 @@ impl Connection {
                         // 中継・監査しない
                         let for_this_call =
                             message.pointer("/params/requestId") == Some(&json!(id));
-                        let reply = match (&self.wordpress, request_method) {
-                            // ツールの呼び出しの最中だけ、WordPressへ送る（#787）
-                            (Some(_), wordpress::REQUEST_METHOD)
-                                if method == "tools/call" && !for_this_call =>
-                            {
+                        let relay = self
+                            .relays
+                            .iter()
+                            .find(|relay| relay.request_method() == request_method)
+                            .cloned();
+                        let reply = match relay {
+                            // ツールの呼び出しの最中だけ、サイトへ送る（#787・#841）
+                            Some(relay) if method == "tools/call" && !for_this_call => {
                                 warn!(
                                     "Plugin '{}' sent {} whose requestId is not the tool call being handled (refused)",
                                     self.plugin,
-                                    wordpress::REQUEST_METHOD
+                                    relay.request_method()
                                 );
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": request_id,
                                     "error": {
                                         "code": -32600,
-                                        "message": format!("{}: requestId must be the id of the tools/call request being handled ({id})", wordpress::REQUEST_METHOD)
+                                        "message": format!("{}: requestId must be the id of the tools/call request being handled ({id})", relay.request_method())
                                     }
                                 })
                             }
                             // 「読み取りだけ」の印のツールからは、`GET`だけを送る
                             // （PR #856のレビュー。`trust_annotations`で印を信頼しても、
                             // 書き込みには使わせない）
-                            (Some(_), wordpress::REQUEST_METHOD)
+                            Some(relay)
                                 if method == "tools/call"
                                     && self.read_only_call
                                     && message
@@ -519,20 +523,21 @@ impl Connection {
                                         != Some("GET") =>
                             {
                                 warn!(
-                                    "Plugin '{}' sent a WordPress request other than GET from a tool marked read-only (refused)",
-                                    self.plugin
+                                    "Plugin '{}' sent a request to {} other than GET from a tool marked read-only (refused)",
+                                    self.plugin,
+                                    relay.target_name()
                                 );
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": request_id,
                                     "error": {
                                         "code": -32600,
-                                        "message": "this tool is marked read-only (readOnlyHint), so only GET can be sent to WordPress"
+                                        "message": format!("this tool is marked read-only (readOnlyHint), so only GET can be sent to {}", relay.target_name())
                                     }
                                 })
                             }
                             // 既に取り消されていれば、送らずに断る（PR #856のレビュー）
-                            (Some(_), wordpress::REQUEST_METHOD)
+                            Some(_)
                                 if method == "tools/call"
                                     && cancel
                                         .as_ref()
@@ -544,10 +549,7 @@ impl Connection {
                                     "error": { "code": -32800, "message": "the tool call was cancelled" }
                                 })
                             }
-                            (Some(wordpress), wordpress::REQUEST_METHOD)
-                                if method == "tools/call" =>
-                            {
-                                let wordpress = wordpress.clone();
+                            Some(relay) if method == "tools/call" => {
                                 let params = message.get("params").cloned().unwrap_or(Value::Null);
                                 // 別のタスクで送る。取り消し・期限切れ・終了で待つのを
                                 // やめても、送った要求は終わりまで進め、監査ログに残す
@@ -556,18 +558,19 @@ impl Connection {
                                 let caller = crate::mcp::current_caller().unwrap_or_default();
                                 // 別のタスクが動き出す前から数える（止めるときに待つため。
                                 // PR #856のレビュー）
-                                let ticket = wordpress.start_relay();
+                                let ticket = relay.start_relay();
                                 // 送る前に取り消されたら、送らない（PR #865のレビュー）
                                 let relay_cancel = cancel.as_deref().cloned();
+                                let target = relay.target_name();
                                 let relay =
                                     tokio::spawn(crate::mcp::with_caller(caller, async move {
-                                        wordpress.relay(&params, ticket, relay_cancel).await
+                                        relay.relay(&params, ticket, relay_cancel).await
                                     }));
                                 let relay = async {
                                     relay.await.unwrap_or_else(|e| {
                                         Err(json!({
                                             "code": -32603,
-                                            "message": format!("the request to WordPress failed: {e}")
+                                            "message": format!("the request to {target} failed: {e}")
                                         }))
                                     })
                                 };
@@ -600,22 +603,22 @@ impl Connection {
                                     }
                                 }
                             }
-                            (Some(_), wordpress::REQUEST_METHOD) => {
+                            Some(relay) => {
                                 warn!(
                                     "Plugin '{}' sent {} outside a tool call (refused)",
                                     self.plugin,
-                                    wordpress::REQUEST_METHOD
+                                    relay.request_method()
                                 );
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": request_id,
                                     "error": {
                                         "code": -32600,
-                                        "message": format!("{} can be sent only while a tool is being called", wordpress::REQUEST_METHOD)
+                                        "message": format!("{} can be sent only while a tool is being called", relay.request_method())
                                     }
                                 })
                             }
-                            _ => {
+                            None => {
                                 debug!(
                                     "Plugin '{}' sent request '{}', which is not supported",
                                     self.plugin, request_method

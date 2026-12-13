@@ -64,31 +64,46 @@ pub fn check_keyring(config: &PluginConfig) -> Result<(), String> {
 
 /// `wordpress_sites`に書いたサイトを使えるか（`mcp-rs check`。#787）。
 /// 書いていなければ確かめない
-pub fn check_wordpress_sites(
-    config: &PluginConfig,
-    sites: &PluginWordPressSites,
-) -> Result<(), String> {
+pub fn check_wordpress_sites(config: &PluginConfig, sites: &PluginSites) -> Result<(), String> {
     if config.wordpress_sites.is_empty() {
         return Ok(());
     }
-    wordpress::check(config, sites)?;
+    wordpress::check(config, &sites.wordpress)?;
     // 起動のときと同じく、mcp-rsが使う環境変数の名前を確かめる（PR #856の
     // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含めて
     // 確かめる
+    check_reserved_sites_env(config, wordpress::SITES_ENV_VAR)
+}
+
+/// `api_sites`に書いたサイトを使えるか（`mcp-rs check`。#841）。書いて
+/// いなければ確かめない
+pub fn check_api_sites(config: &PluginConfig, sites: &PluginSites) -> Result<(), String> {
+    if config.api_sites.is_empty() {
+        return Ok(());
+    }
+    api_sites::check(config, &sites.api)?;
+    check_reserved_sites_env(config, api_sites::SITES_ENV_VAR)
+}
+
+/// mcp-rsがサイトの名前を知らせる環境変数（`name`）を、`env`・`keyring`の
+/// 項目に書いていないか
+fn check_reserved_sites_env(config: &PluginConfig, name: &str) -> Result<(), String> {
     if plugin_env(config)?
         .iter()
-        .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
+        .any(|(key, _)| same_env_name(key, name))
     {
-        return Err(reserved_sites_env_error());
+        return Err(reserved_sites_env_error(name));
     }
     Ok(())
 }
 
-pub(super) fn reserved_sites_env_error() -> String {
-    format!(
-        "env: {} is set by mcp-rs for wordpress_sites. Remove it from env or the keyring entry",
-        wordpress::SITES_ENV_VAR
-    )
+pub(super) fn reserved_sites_env_error(name: &str) -> String {
+    let field = if name == api_sites::SITES_ENV_VAR {
+        "api_sites"
+    } else {
+        "wordpress_sites"
+    };
+    format!("env: {name} is set by mcp-rs for {field}. Remove it from env or the keyring entry")
 }
 
 /// `env`に直接書いた値が、APIキー・トークンらしいかを見る接頭辞（#866）。
@@ -256,7 +271,10 @@ pub(super) fn docker_cli_env() -> Vec<(String, String)> {
 pub(super) fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
     let mut secrets: Vec<String> = env
         .iter()
-        .filter(|(key, _)| !same_env_name(key, wordpress::SITES_ENV_VAR))
+        .filter(|(key, _)| {
+            !same_env_name(key, wordpress::SITES_ENV_VAR)
+                && !same_env_name(key, api_sites::SITES_ENV_VAR)
+        })
         // 改行のある値は、行ごとにも伏せる（標準エラーは1行ずつ読むため。
         // PR #864のレビュー）
         .flat_map(|(_, value)| {
@@ -555,7 +573,7 @@ password = \"secret\"
         )
         .unwrap();
         site.enabled = Some(true);
-        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let sites = PluginSites::from_list(vec![("blog".to_string(), site)]);
         let mut config = test_plugin_config("wpcheck");
         assert!(check_wordpress_sites(&config, &sites).is_ok());
         config.wordpress_sites = vec!["blog".to_string()];

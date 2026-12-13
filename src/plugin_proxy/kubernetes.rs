@@ -951,6 +951,7 @@ mod tests {
             rate_limit: None,
             trust_annotations: None,
             wordpress_sites: Vec::new(),
+            api_sites: Vec::new(),
         }
     }
 

@@ -26,7 +26,7 @@ use tracing::{info, warn};
 
 use crate::config::PluginConfig;
 use crate::mcp::{HandlerRegistry, McpHandler};
-use crate::plugin_proxy::{PluginHandler, PluginWordPressSites};
+use crate::plugin_proxy::{PluginHandler, PluginSites};
 use crate::security::AuditLogger;
 
 /// 設定ファイルを確かめる間隔
@@ -171,8 +171,8 @@ pub struct PluginReloader {
     /// 前に設定ファイルを読めなかった理由と、それをログに書いたか（続けて
     /// 同じ理由で読めないときだけ書き、繰り返しは書かない。PR #865のレビュー）
     read_failure: Option<(String, bool)>,
-    /// `wordpress_sites`で使えるサイト（#787）
-    wordpress_sites: PluginWordPressSites,
+    /// `wordpress_sites`・`api_sites`で使えるサイト（#787・#841）
+    plugin_sites: PluginSites,
 }
 
 impl PluginReloader {
@@ -199,14 +199,15 @@ impl PluginReloader {
             last_content: None,
             last_modified: None,
             read_failure: None,
-            wordpress_sites: PluginWordPressSites::default(),
+            plugin_sites: PluginSites::default(),
         }
     }
 
-    /// プラグインの`wordpress_sites`で使えるサイト（#787。起動のときに読んだ
-    /// もの。`[handlers.wordpress]`の変更は、今までどおり再起動で使われる）
-    pub fn with_wordpress_sites(mut self, sites: PluginWordPressSites) -> Self {
-        self.wordpress_sites = sites;
+    /// プラグインの`wordpress_sites`・`api_sites`で使えるサイト（#787・#841。
+    /// 起動のときに読んだもの。`[handlers.wordpress]`・`[api_sites]`の変更は、
+    /// 再起動で使われる）
+    pub fn with_plugin_sites(mut self, sites: PluginSites) -> Self {
+        self.plugin_sites = sites;
         self
     }
 
@@ -367,7 +368,7 @@ impl PluginReloader {
         let (started, failures) = crate::plugin_proxy::start_plugins_until(
             &changes.start,
             self.audit_logger.clone(),
-            &self.wordpress_sites,
+            &self.plugin_sites,
             stop,
         )
         .await;

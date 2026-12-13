@@ -24,6 +24,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Map, Value};
 use tracing::warn;
 
+use super::relay::{InFlight, RelayTicket, SiteRelay};
 use crate::config::{McpConfig, PluginConfig, WordPressConfig};
 use crate::security::{AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter};
 
@@ -42,11 +43,11 @@ const REST_PREFIX: &str = "/wp-json/";
 /// パスの長さの上限
 const MAX_PATH_LEN: usize = 2048;
 
-/// WordPressから受け取る本文の大きさの上限
+/// サイトから受け取る本文の大きさの上限
 const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// サイトの`timeout_seconds`が無いときの待ち時間（本体のWordPressと同じ）
-const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub(super) const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 /// プラグインに返す、WordPressの応答のヘッダー
 const RESPONSE_HEADERS: &[&str] = &["content-type", "link", "x-wp-total", "x-wp-totalpages"];
@@ -61,10 +62,10 @@ const RESERVED_QUERY_NAMES: &[&str] = &["_method", "_envelope", "_jsonp", "rest_
 const BLOCKED_PATH_SEGMENTS: &[&str] = &["application-passwords"];
 
 /// JSON-RPCのエラーの番号
-const INVALID_PARAMS: i64 = -32602;
-const INTERNAL_ERROR: i64 = -32603;
-const RATE_LIMITED: i64 = -32000;
-const CANCELLED: i64 = -32800;
+pub(super) const INVALID_PARAMS: i64 = -32602;
+pub(super) const INTERNAL_ERROR: i64 = -32603;
+pub(super) const RATE_LIMITED: i64 = -32000;
+pub(super) const CANCELLED: i64 = -32800;
 
 /// 本体で使っているWordPressのサイト（名前と、資格情報を解決した設定）。
 /// プラグインの`wordpress_sites`は、この中から選ぶ
@@ -149,17 +150,7 @@ pub struct PluginWordPress {
     audit_logger: Arc<AuditLogger>,
     /// 送っている途中の要求の数（止めるときに、監査ログに残すまで待つ。
     /// PR #856のレビュー）
-    in_flight: Arc<tokio::sync::watch::Sender<usize>>,
-}
-
-/// 送っている途中の要求を数える（`PluginWordPress::start_relay`）。監査ログに
-/// 残し終えて落とすと減らす
-pub struct RelayTicket(Arc<tokio::sync::watch::Sender<usize>>);
-
-impl Drop for RelayTicket {
-    fn drop(&mut self) {
-        self.0.send_modify(|n| *n = n.saturating_sub(1));
-    }
+    in_flight: InFlight,
 }
 
 impl PluginWordPress {
@@ -204,7 +195,7 @@ impl PluginWordPress {
             sites: map,
             client,
             audit_logger,
-            in_flight: Arc::new(tokio::sync::watch::channel(0).0),
+            in_flight: InFlight::default(),
         })))
     }
 
@@ -220,23 +211,14 @@ impl PluginWordPress {
 
     /// 送っている途中の要求が無くなるまで、`timeout`まで待つ
     pub async fn wait_until_idle(&self, timeout: Duration) {
-        let mut in_flight = self.in_flight.subscribe();
-        if tokio::time::timeout(timeout, in_flight.wait_for(|n| *n == 0))
-            .await
-            .is_err()
-        {
-            warn!(
-                "Plugin '{}': a request to WordPress did not finish within {} seconds while stopping; it may be missing from the audit log",
-                self.plugin,
-                timeout.as_secs()
-            );
-        }
+        self.in_flight
+            .wait_until_idle(timeout, &self.plugin, "WordPress")
+            .await;
     }
 
     /// 要求を数え始める。送るタスクを動かす前に呼び、`relay`に渡す
     pub fn start_relay(&self) -> RelayTicket {
-        self.in_flight.send_modify(|n| *n += 1);
-        RelayTicket(self.in_flight.clone())
+        self.in_flight.start()
     }
 
     /// プラグインの要求（`params`）を、サイトへ送る。返すのは、JSON-RPCの
@@ -374,6 +356,38 @@ impl PluginWordPress {
     }
 }
 
+#[async_trait::async_trait]
+impl SiteRelay for PluginWordPress {
+    fn request_method(&self) -> &'static str {
+        REQUEST_METHOD
+    }
+
+    fn capability(&self) -> (&'static str, Value) {
+        (CAPABILITY, PluginWordPress::capability(self))
+    }
+
+    fn target_name(&self) -> &'static str {
+        "WordPress"
+    }
+
+    fn start_relay(&self) -> RelayTicket {
+        PluginWordPress::start_relay(self)
+    }
+
+    async fn relay(
+        &self,
+        params: &Value,
+        ticket: RelayTicket,
+        cancel: Option<crate::mcp::CallCancellation>,
+    ) -> Result<Value, Value> {
+        PluginWordPress::relay(self, params, ticket, cancel).await
+    }
+
+    async fn wait_until_idle(&self, timeout: Duration) {
+        PluginWordPress::wait_until_idle(self, timeout).await
+    }
+}
+
 /// 監査ログに残すパス（PR #856のレビュー）。サイトのフォルダを除いた
 /// `/wp-json/`からの、名前空間とルートの最初の区切り（`wc/v3/products`）
 /// までと、その後の数字だけの区切り（投稿等のID）を残し、ほかの区切りは
@@ -402,12 +416,12 @@ fn audit_path(path: &str, base_path: &str) -> String {
 }
 
 /// JSON-RPCのエラー
-fn error(code: i64, message: impl Into<String>) -> Value {
+pub(super) fn error(code: i64, message: impl Into<String>) -> Value {
     json!({ "code": code, "message": message.into() })
 }
 
 /// 送れなかった理由。URLは除く（問い合わせに、検索の言葉等が入りうる）
-fn without_url(e: &reqwest::Error) -> String {
+pub(super) fn without_url(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timed out".to_string()
     } else if e.is_connect() {
@@ -422,7 +436,7 @@ fn without_url(e: &reqwest::Error) -> String {
 }
 
 /// 本文を、上限まで読む
-async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(super) async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| without_url(&e))? {
         if bytes.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
@@ -585,7 +599,7 @@ fn php_variable_name(key: &str) -> String {
 }
 
 /// 問い合わせの値（文字列・数・真偽値）
-fn scalar(key: &str, value: &Value) -> Result<String, String> {
+pub(super) fn scalar(key: &str, value: &Value) -> Result<String, String> {
     match value {
         Value::String(s) => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),
@@ -596,11 +610,19 @@ fn scalar(key: &str, value: &Value) -> Result<String, String> {
     }
 }
 
-/// パスを確かめる。`/wp-json/`で始まり、`.`・`..`・空の区切り・`?`・`#`・`\`・
-/// 空白・制御文字・`/`や`.`や`\`を`%`で書いたものを含まない
+/// パスを確かめる。`/wp-json/`で始まり、`check_path_shape`の形
 fn check_path(path: &str) -> Result<(), String> {
     if !path.starts_with(REST_PREFIX) {
         return Err(format!("path must start with {REST_PREFIX}"));
+    }
+    check_path_shape(path)
+}
+
+/// パスの形を確かめる。`/`で始まり、`.`・`..`・空の区切り・`?`・`#`・`\`・
+/// 空白・制御文字・`/`や`.`や`\`を`%`で書いたものを含まない
+pub(super) fn check_path_shape(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err("path must start with /".to_string());
     }
     if path.len() > MAX_PATH_LEN {
         return Err(format!("path is longer than {MAX_PATH_LEN} bytes"));

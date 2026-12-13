@@ -33,6 +33,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // プラグインに使わせるサイトのAPIキー（#841）
+    if args.get(1).map(String::as_str) == Some(mcp_rs::security::api_site_keyring_tool::SUBCOMMAND)
+    {
+        if let Err(e) = mcp_rs::security::api_site_keyring_tool::run(&args[2..]) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // `network = "allowlist"`のプラグインの中継のプロキシ（#615）。mcp-rsの
     // Dockerイメージの中で、mcp-rsが起動する。設定ファイル・ログには触れない
     if args.get(1).map(String::as_str) == Some(mcp_rs::egress_proxy::SUBCOMMAND) {
@@ -378,12 +388,12 @@ async fn build_server(
     // プラグイン（#394）。起動できなかったプラグインは警告を出して飛ばす。
     // 起動の途中で終了の合図を受けたら、起動を待たずにやめ、後片付けを
     // 始める（#775。起動し終えたプラグインは、呼ぶ側が止める）
-    // `wordpress_sites`で使えるサイト（#787）
-    let wordpress_sites = mcp_rs::plugin_proxy::PluginWordPressSites::from_config(config);
+    // `wordpress_sites`・`api_sites`で使えるサイト（#787・#841）
+    let plugin_sites = mcp_rs::plugin_proxy::PluginSites::from_config(config);
     let (plugins, plugin_failures) = mcp_rs::plugin_proxy::start_plugins_until(
         &config.plugins,
         audit_logger.clone(),
-        &wordpress_sites,
+        &plugin_sites,
         async {
             shutdown.wait().await;
         },
@@ -412,7 +422,7 @@ async fn build_server(
                 startup_failures.clone(),
                 warn_read_only,
             )
-            .with_wordpress_sites(wordpress_sites.clone())
+            .with_plugin_sites(plugin_sites.clone())
         });
     startup_failures.extend(plugin_failures);
 
