@@ -30,6 +30,7 @@ mod abilities;
 mod blocks;
 mod client;
 mod comments;
+mod copy;
 mod discovery;
 mod dispatch;
 mod embeds;
@@ -63,6 +64,8 @@ use self::abilities::*;
 use self::blocks::*;
 use self::client::*;
 use self::comments::*;
+pub(crate) use self::copy::CopyOptions;
+pub use self::copy::{copy_tool_definition, COPY_TOOL_NAME};
 use self::discovery::*;
 use self::format::*;
 use self::health::*;
@@ -115,7 +118,8 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
             ..base
         };
     }
-    let creates = name.starts_with("create_") || name.starts_with("upload_");
+    let creates =
+        name.starts_with("create_") || name.starts_with("upload_") || name.starts_with("copy_");
     // ブロックの差し込みは、同じ呼び出しを繰り返すと2つ入る。版の確かめは、
     // 前の保存が終わったかどうかを見分けられない（PR #874のレビュー）
     // 一括の置き換えも、繰り返すと、置き換えた文字列をさらに置き換えうる
@@ -139,6 +143,8 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
 /// 新規ツール追加時も個別対応なしに自動的に監査ログ対象へ含まれる。
 const MUTATING_TOOL_PREFIXES: &[&str] = &[
     "create_", "update_", "delete_", "upload_", "set_", "restore_", "replace_", "run_",
+    // サイトの間で記事を写す（#813。複数のサイトのときだけ）
+    "copy_",
 ];
 
 /// ツール名が変更系（WordPress側の状態を変更する）かどうかを判定する。

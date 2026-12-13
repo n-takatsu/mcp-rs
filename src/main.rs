@@ -294,7 +294,7 @@ async fn build_server(
             // サイトごとにハンドラーを作る（#640）。ほかのサイトが無ければ、
             // 今までどおり1つのハンドラーを登録する（引数`site`は足さない）
             let site_list = wp_config.site_list()?;
-            let mut sites: Vec<(String, Arc<dyn mcp_rs::mcp::McpHandler>)> = Vec::new();
+            let mut sites: Vec<(String, Arc<WordPressHandler>)> = Vec::new();
             for (name, site_config) in site_list {
                 let wp_handler = WordPressHandler::try_new(site_config.clone())
                     .map_err(|e| format!("WordPress handler creation failed ({}): {}", name, e))?
@@ -329,9 +329,11 @@ async fn build_server(
             } else {
                 server.add_handler(
                     "wordpress".to_string(),
-                    Arc::new(mcp_rs::handlers::wordpress_sites::WordPressSites::new(
-                        sites,
-                    )),
+                    Arc::new(
+                        mcp_rs::handlers::wordpress_sites::WordPressSites::from_wordpress_handlers(
+                            sites,
+                        ),
+                    ),
                 );
             }
         }
