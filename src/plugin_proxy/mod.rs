@@ -30,7 +30,8 @@
 //! （`start_plugins_until`等）を置く。`env`: 渡す環境変数と伏せる値、
 //! `container`: `docker run`の引数と通信先の許可リストのプロキシ、
 //! `cleanup`: 後片付け、`connection`: プラグインとのMCPの通信、
-//! `kubernetes`: Kubernetesで動かす、`wordpress`: WordPressへの中継。
+//! `kubernetes`: Kubernetesで動かす、`relay`: サイトへの中継の共通の形、
+//! `wordpress`: WordPressへの中継、`api_sites`: ほかのサイトのAPIへの中継。
 
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
@@ -46,11 +47,13 @@ use tracing::{debug, info, warn};
 
 use crate::config::{PluginConfig, PluginContainerConfig};
 
+mod api_sites;
 mod cleanup;
 mod connection;
 mod container;
 mod env;
 mod kubernetes;
+mod relay;
 mod wordpress;
 #[cfg(test)]
 pub(crate) use self::cleanup::CLEANUP_REGISTRY_TEST_LOCK;
@@ -60,15 +63,54 @@ use self::connection::*;
 use self::container::*;
 use self::env::*;
 pub use self::env::{
-    check_env_references, check_keyring, check_wordpress_sites, env_warnings, same_env_name,
+    check_api_sites, check_env_references, check_keyring, check_wordpress_sites, env_warnings,
+    same_env_name,
 };
+use self::relay::SiteRelay;
 use crate::mcp::{
     InitializeParams, McpError, McpHandler, Resource, ResourceReadParams, Tool, ToolAnnotations,
     ToolCallParams, LATEST_PROTOCOL_VERSION,
 };
 use crate::security::{AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter};
-pub use wordpress::WordPressSites as PluginWordPressSites;
+pub(crate) use api_sites::SITES_ENV_VAR as API_SITES_ENV_VAR;
 pub(crate) use wordpress::SITES_ENV_VAR as WORDPRESS_SITES_ENV_VAR;
+
+/// プラグインに使わせる、本体のサイト。WordPressのサイト（`wordpress_sites`、
+/// #787）と、ほかのサイトのAPI（`api_sites`、#841）
+#[derive(Clone, Default)]
+pub struct PluginSites {
+    wordpress: wordpress::WordPressSites,
+    api: api_sites::ApiSites,
+}
+
+impl PluginSites {
+    /// 設定ファイルから作る。資格情報は、本体が持つ（ほかのサイトのAPIキーは、
+    /// ここでOSの資格情報ストアから読む）
+    pub fn from_config(config: &crate::config::McpConfig) -> Self {
+        Self {
+            wordpress: wordpress::WordPressSites::from_config(config),
+            api: api_sites::ApiSites::from_config(config),
+        }
+    }
+
+    /// テスト用。WordPressのサイトだけ
+    #[cfg(test)]
+    pub(crate) fn from_list(sites: Vec<(String, crate::config::WordPressConfig)>) -> Self {
+        Self {
+            wordpress: wordpress::WordPressSites::from_list(sites),
+            api: api_sites::ApiSites::default(),
+        }
+    }
+
+    /// テスト用。ほかのサイトのAPIだけ
+    #[cfg(test)]
+    pub(crate) fn from_api_sites(api: api_sites::ApiSites) -> Self {
+        Self {
+            wordpress: wordpress::WordPressSites::default(),
+            api,
+        }
+    }
+}
 
 /// プラグイン名とツール名の区切り
 pub const TOOL_NAME_SEPARATOR: &str = "__";
@@ -201,7 +243,7 @@ pub async fn start_plugins_reporting_failures(
     start_plugins_until(
         configs,
         audit_logger,
-        &PluginWordPressSites::default(),
+        &PluginSites::default(),
         std::future::pending(),
     )
     .await
@@ -220,7 +262,7 @@ pub async fn start_plugins_reporting_failures(
 pub async fn start_plugins_until(
     configs: &[PluginConfig],
     audit_logger: Arc<AuditLogger>,
-    sites: &PluginWordPressSites,
+    sites: &PluginSites,
     stop: impl std::future::Future<Output = ()>,
 ) -> (Vec<(String, Arc<PluginHandler>)>, Vec<(String, String)>) {
     let mut stop = std::pin::pin!(stop);
@@ -339,7 +381,7 @@ impl PluginHandler {
         config: &PluginConfig,
         audit_logger: Arc<AuditLogger>,
     ) -> Result<Self, String> {
-        Self::start_with_sites(config, audit_logger, &PluginWordPressSites::default()).await
+        Self::start_with_sites(config, audit_logger, &PluginSites::default()).await
     }
 
     /// `start_with_audit_logger`と同じ。`wordpress_sites`は、`sites`
@@ -347,7 +389,7 @@ impl PluginHandler {
     pub async fn start_with_sites(
         config: &PluginConfig,
         audit_logger: Arc<AuditLogger>,
-        sites: &PluginWordPressSites,
+        sites: &PluginSites,
     ) -> Result<Self, String> {
         validate_plugin_name(&config.name)?;
         if config.container.is_some() && config.kubernetes.is_some() {
@@ -380,7 +422,7 @@ impl PluginHandler {
     async fn start_inner(
         config: &PluginConfig,
         audit_logger: Arc<AuditLogger>,
-        sites: &PluginWordPressSites,
+        sites: &PluginSites,
     ) -> Result<Self, String> {
         let call_timeout = Duration::from_secs(
             config
@@ -392,25 +434,32 @@ impl PluginHandler {
             .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
 
         let mut env = plugin_env(config)?;
-        // `wordpress_sites`（#787）。資格情報は渡さず、使えるサイトの名前だけを
-        // 知らせる
-        let wordpress =
-            wordpress::PluginWordPress::for_plugin(config, sites, audit_logger.clone())?;
-        if let Some(wordpress) = &wordpress {
-            if env
-                .iter()
-                .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
-            {
-                return Err(reserved_sites_env_error());
-            }
-            env.push((
-                wordpress::SITES_ENV_VAR.to_string(),
-                wordpress.site_names().join(","),
-            ));
-            env.sort();
-        }
-        // プラグインの標準エラーで伏せる値（#861）
+        // プラグインの標準エラーで伏せる値（#861）。本体が足すサイトの名前は
+        // 秘密ではないので、足す前の値から作る
         let secrets = secrets_to_redact(&env);
+        // `wordpress_sites`（#787）・`api_sites`（#841）。資格情報は渡さず、
+        // 使えるサイトの名前だけを知らせる
+        let mut relays: Vec<Arc<dyn SiteRelay>> = Vec::new();
+        let mut sites_env = Vec::new();
+        if let Some(wordpress) =
+            wordpress::PluginWordPress::for_plugin(config, &sites.wordpress, audit_logger.clone())?
+        {
+            sites_env.push((wordpress::SITES_ENV_VAR, wordpress.site_names()));
+            relays.push(wordpress);
+        }
+        if let Some(api) =
+            api_sites::PluginApi::for_plugin(config, &sites.api, audit_logger.clone())?
+        {
+            sites_env.push((api_sites::SITES_ENV_VAR, api.site_names()));
+            relays.push(api);
+        }
+        for (name, site_names) in sites_env {
+            if env.iter().any(|(key, _)| same_env_name(key, name)) {
+                return Err(reserved_sites_env_error(name));
+            }
+            env.push((name.to_string(), site_names.join(",")));
+        }
+        env.sort();
         let mut cleanup = None;
         // `network = "allowlist"`の中継のプロキシ（#615）
         let mut egress_proxy = None;
@@ -576,7 +625,7 @@ impl PluginHandler {
             cleanup,
             started: false,
             egress_proxy,
-            wordpress,
+            relays,
             read_only_call: false,
             stderr_tail,
         };
@@ -689,12 +738,20 @@ impl PluginHandler {
         connection: &mut Connection,
         max_bytes: usize,
     ) -> Result<Vec<Value>, McpError> {
-        // `wordpress_sites`があれば、使えるサイトを知らせる（#787）
-        let capabilities = match &connection.wordpress {
-            Some(wordpress) => {
-                json!({ "experimental": { wordpress::CAPABILITY: wordpress.capability() } })
-            }
-            None => json!({}),
+        // `wordpress_sites`・`api_sites`があれば、使えるサイトを知らせる
+        // （#787・#841）
+        let experimental: serde_json::Map<String, Value> = connection
+            .relays
+            .iter()
+            .map(|relay| {
+                let (name, value) = relay.capability();
+                (name.to_string(), value)
+            })
+            .collect();
+        let capabilities = if experimental.is_empty() {
+            json!({})
+        } else {
+            json!({ "experimental": experimental })
         };
         let initialized = connection
             .request(
@@ -982,13 +1039,16 @@ impl McpHandler for PluginHandler {
             connection.kill();
             connection.stopped = Some("mcp-rs is shutting down".to_string());
         }
-        let wordpress = connection.wordpress.clone();
+        let relays = connection.relays.clone();
         drop(connection);
-        // 送り終えていないWordPressへの要求を、監査ログに残すまで待つ
-        // （#787、PR #856のレビュー）
-        if let Some(wordpress) = wordpress {
-            wordpress.wait_until_idle(RELAY_SHUTDOWN_TIMEOUT).await;
-        }
+        // 送り終えていないサイトへの要求を、監査ログに残すまで待つ
+        // （#787・#841、PR #856のレビュー）
+        futures::future::join_all(
+            relays
+                .iter()
+                .map(|relay| relay.wait_until_idle(RELAY_SHUTDOWN_TIMEOUT)),
+        )
+        .await;
     }
 }
 
@@ -1286,13 +1346,17 @@ pub(crate) mod tests {
                             // `mcp-rs/wordpress/request`を送り、答えをそのまま返す（#787）。
                             // `requestId`は、受け取った`tools/call`の`id`（#859）。
                             // `request_id_offset`で、ほかの呼び出しの`id`にする
+                            // `relay_method`で、ほかの中継（`mcp-rs/api/request`、#841）に送る
                             let mut params = args["wordpress"].clone();
                             let offset = args["request_id_offset"].as_i64().unwrap_or(0);
                             params["requestId"] = json!(id.as_i64().unwrap() + offset);
+                            let method = args["relay_method"]
+                                .as_str()
+                                .unwrap_or("mcp-rs/wordpress/request");
                             send(json!({
                                 "jsonrpc": "2.0",
                                 "id": "wp-1",
-                                "method": "mcp-rs/wordpress/request",
+                                "method": method,
                                 "params": params
                             }));
                             let reply: Value =
@@ -1363,6 +1427,7 @@ pub(crate) mod tests {
             rate_limit: None,
             trust_annotations: None,
             wordpress_sites: Vec::new(),
+            api_sites: Vec::new(),
         }
     }
 
@@ -1613,7 +1678,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         site.enabled = Some(true);
-        let sites = PluginWordPressSites::from_list(vec![
+        let sites = PluginSites::from_list(vec![
             ("blog".to_string(), site.clone()),
             ("shop".to_string(), site),
         ]);
@@ -1672,6 +1737,142 @@ pub(crate) mod tests {
         handler.shutdown().await;
     }
 
+    /// `api_sites`のプラグイン（#841）。WordPressのサイトと一緒に使え、
+    /// `initialize`と環境変数で、それぞれのサイトの名前を知る。
+    /// `mcp-rs/api/request`は、`path_prefix`の外・使わせていないサイトなら、
+    /// 送らずに断る。読み取りだけの印のツールからは`GET`だけ
+    #[tokio::test]
+    async fn test_api_sites_are_relayed() {
+        let store = api_sites::tests::store_with_key("blog", "https://example.microcms.io");
+        let mut blog = api_sites::tests::site_config("https://example.microcms.io", "blog");
+        blog.path_prefix = Some("/api/v1/".to_string());
+        let api = api_sites::ApiSites::from_sites(
+            &[
+                ("blog", blog),
+                (
+                    "news",
+                    api_sites::tests::site_config("https://example.microcms.io", "blog"),
+                ),
+            ],
+            &store,
+        );
+        let mut wordpress: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        wordpress.enabled = Some(true);
+        let sites = PluginSites {
+            wordpress: wordpress::WordPressSites::from_list(vec![("shop".to_string(), wordpress)]),
+            api,
+        };
+        let mut config = test_plugin_config("cms");
+        config.wordpress_sites = vec!["shop".to_string()];
+        config.api_sites = vec!["blog".to_string()];
+        config
+            .env
+            .insert(TEST_PLUGIN_WP_INIT_ENV.to_string(), "1".to_string());
+        let handler = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .unwrap();
+
+        let result = call(&handler, "cms__noisy", json!({ "init": true }))
+            .await
+            .unwrap();
+        let init: Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(
+            init["capabilities"],
+            json!({ "experimental": {
+                "mcp-rs/wordpress": { "sites": ["shop"] },
+                "mcp-rs/api": { "sites": ["blog"] }
+            } })
+        );
+        let result = call(&handler, "cms__env", json!({})).await.unwrap();
+        let keys = text(&result);
+        assert!(
+            keys.split(',').any(|key| key == "MCP_RS_API_SITES"),
+            "{keys}"
+        );
+
+        for (request, expected) in [
+            (
+                json!({ "method": "GET", "path": "/admin/" }),
+                "path must start with /api/v1/",
+            ),
+            (
+                json!({ "site": "news", "method": "GET", "path": "/api/v1/x" }),
+                "cannot use the API site 'news'",
+            ),
+            (
+                json!({ "method": "GET", "path": "/api/v1/x", "headers": {} }),
+                "unknown parameter 'headers'",
+            ),
+        ] {
+            let result = call(
+                &handler,
+                "cms__noisy",
+                json!({ "wordpress": request, "relay_method": "mcp-rs/api/request" }),
+            )
+            .await
+            .unwrap();
+            let reply: Value = serde_json::from_str(text(&result)).unwrap();
+            assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{message}");
+        }
+        handler.shutdown().await;
+    }
+
+    /// `api_sites`は、設定ファイルにあり、APIキーのあるサイトだけ。
+    /// `MCP_RS_API_SITES`を`env`に書いたプラグインも起動しない（#841）
+    #[tokio::test]
+    async fn test_api_sites_must_be_configured() {
+        let store = api_sites::tests::store_with_key("blog", "https://example.microcms.io");
+        let api = api_sites::ApiSites::from_sites(
+            &[(
+                "blog",
+                api_sites::tests::site_config("https://example.microcms.io", "blog"),
+            )],
+            &store,
+        );
+        let sites = PluginSites::from_api_sites(api);
+        let mut config = test_plugin_config("cms");
+        config.api_sites = vec!["shop".to_string()];
+        let e = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.contains("api_sites: 'shop' is not in [api_sites]"), "{e}");
+        assert!(check_api_sites(&config, &sites).is_err());
+
+        config.api_sites = vec!["blog".to_string()];
+        assert!(check_api_sites(&config, &sites).is_ok());
+        config
+            .env
+            .insert("MCP_RS_API_SITES".to_string(), "other".to_string());
+        let e = check_api_sites(&config, &sites).unwrap_err();
+        assert!(
+            e.contains("MCP_RS_API_SITES is set by mcp-rs for api_sites"),
+            "{e}"
+        );
+        let e = PluginHandler::start_with_sites(
+            &config,
+            Arc::new(AuditLogger::with_defaults()),
+            &sites,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(e.contains("MCP_RS_API_SITES is set by mcp-rs"), "{e}");
+    }
+
     /// プラグインの要求は、`requestId`が今のツール呼び出しのときだけ中継する
     /// （#859）。答えずに期限切れになった呼び出し（取り消しで応答を返さない
     /// プラグインと同じ）の後も、次の呼び出しの要求は中継し、前の呼び出しの
@@ -1686,7 +1887,7 @@ password = \"secret\"
         )
         .unwrap();
         site.enabled = Some(true);
-        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let sites = PluginSites::from_list(vec![("blog".to_string(), site)]);
         let mut config = test_plugin_config("wpbound");
         config.wordpress_sites = vec!["blog".to_string()];
         config.call_timeout_seconds = Some(1);
@@ -1739,7 +1940,7 @@ password = \"secret\"
         )
         .unwrap();
         site.enabled = Some(true);
-        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let sites = PluginSites::from_list(vec![("blog".to_string(), site)]);
         let mut config = test_plugin_config("wpro");
         config.wordpress_sites = vec!["blog".to_string()];
         config.trust_annotations = Some(true);
@@ -1813,7 +2014,7 @@ password = \"secret\"
         let e = PluginHandler::start_with_sites(
             &config,
             Arc::new(AuditLogger::with_defaults()),
-            &PluginWordPressSites::default(),
+            &PluginSites::default(),
         )
         .await
         .err()
@@ -1825,7 +2026,7 @@ password = \"secret\"
         )
         .unwrap();
         site.enabled = Some(true);
-        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let sites = PluginSites::from_list(vec![("blog".to_string(), site)]);
         config
             .env
             .insert("MCP_RS_WORDPRESS_SITES".to_string(), "other".to_string());
@@ -2060,7 +2261,7 @@ password = \"secret\"
         let (started, failed) = start_plugins_until(
             &[first, slow, rest],
             audit_logger,
-            &PluginWordPressSites::default(),
+            &PluginSites::default(),
             // 1つ目が起動し、2つ目の`initialize`を待っている間に合図を受ける
             tokio::time::sleep(Duration::from_secs(3)),
         )
@@ -2085,7 +2286,7 @@ password = \"secret\"
         let (started, failed) = start_plugins_until(
             &[test_plugin_config("never")],
             Arc::new(AuditLogger::with_defaults()),
-            &PluginWordPressSites::default(),
+            &PluginSites::default(),
             std::future::ready(()),
         )
         .await;

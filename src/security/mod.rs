@@ -1,4 +1,5 @@
 pub mod anti_replay;
+pub mod api_site_keyring_tool;
 pub mod audit_log;
 pub mod auth;
 pub mod credential_tool;

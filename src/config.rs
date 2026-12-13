@@ -58,6 +58,10 @@ pub struct McpConfig {
     /// データベース（`[database]`、#453）。省略時は使わない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<DatabaseSettings>,
+    /// プラグインに使わせる、WordPress以外のサイトのAPI（`[api_sites.<名前>]`、
+    /// #841）。APIキーは資格情報ストアに置き、本体が付けて送る
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_sites: BTreeMap<String, ApiSiteConfig>,
     /// 読み込んだ設定ファイルのパス（絶対パス）。監査ログの既定の書き込み先や、
     /// 相対パスの基準に使う。設定ファイルには書かない
     #[serde(skip)]
@@ -550,7 +554,7 @@ impl PluginConfig {
     /// イメージのタグ・ダイジェスト（版を上げても入れ直さなくてよい）だけ
     pub fn keyring_binding(&self) -> String {
         /// `[[plugins]]`で、結び付けない項目
-        const NOT_BOUND: [&str; 8] = [
+        const NOT_BOUND: [&str; 9] = [
             "name",
             "enabled",
             "keyring",
@@ -558,8 +562,9 @@ impl PluginConfig {
             "max_response_bytes",
             "rate_limit",
             "trust_annotations",
-            // 動かすもの・場所は変えない（資格情報は本体が持つ、#787）
+            // 動かすもの・場所は変えない（資格情報は本体が持つ、#787・#841）
             "wordpress_sites",
+            "api_sites",
         ];
         /// `[plugins.container]`・`[plugins.kubernetes]`で、結び付けない
         /// 項目（資源の上限と、待つ時間）
@@ -740,6 +745,12 @@ pub struct PluginConfig {
     /// `/wp-json/`へ送る。使えるのは、本体で使っているサイトだけ
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wordpress_sites: Vec<String>,
+    /// プラグインに使わせる、WordPress以外のサイトのAPIの名前（#841。
+    /// `[api_sites.<名前>]`の名前）。APIキーはプラグインに渡さず、プラグインが
+    /// ツールの呼び出しの最中に送る`mcp-rs/api/request`を、本体がヘッダーを
+    /// 付けて送る
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_sites: Vec<String>,
 }
 
 impl fmt::Debug for PluginConfig {
@@ -762,6 +773,7 @@ impl fmt::Debug for PluginConfig {
             .field("rate_limit", &self.rate_limit)
             .field("trust_annotations", &self.trust_annotations)
             .field("wordpress_sites", &self.wordpress_sites)
+            .field("api_sites", &self.api_sites)
             .finish()
     }
 }
@@ -1419,6 +1431,32 @@ pub struct WordPressConfig {
     pub sites: BTreeMap<String, WordPressConfig>,
 }
 
+/// プラグインに使わせる、WordPress以外のサイトのAPI（`[api_sites.<名前>]`、
+/// #841）。プラグインには、APIキーもURLも渡さない。プラグインがツールの
+/// 呼び出しの最中に送る`mcp-rs/api/request`を、本体が資格情報ストアの
+/// ヘッダーを付けて、`url`の`path_prefix`の下へ送る
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSiteConfig {
+    /// APIのURL（`https://`だけ。例: `https://example.microcms.io`）
+    pub url: String,
+    /// 資格情報ストアの項目の名前（`mcp-rs api-site-keyring set <名前>`で
+    /// 入れる）。項目には、送るヘッダーの名前と値、使ってよいオリジンが入る
+    pub keyring: String,
+    /// `false`で、このサイトを使わない。省けば使う
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// 送ってよいパスの範囲（例: `/api/v1/`）。省けば`/`（URLの下のすべて）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// 1回の要求を待つ秒数。省けば30
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// 回数の制限（プラグインごとに数える）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+}
+
 /// 汎用のRESTツールで使ってよい、1つの名前空間（#788）
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1867,6 +1905,7 @@ impl Default for McpConfig {
             plugins: Vec::new(),
             audit: None,
             database: None,
+            api_sites: BTreeMap::new(),
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
@@ -2771,6 +2810,7 @@ impl McpConfig {
             plugins: Vec::new(),
             audit: None,
             database: None,
+            api_sites: BTreeMap::new(),
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
@@ -5719,6 +5759,7 @@ context = \"prod\"
             rate_limit: None,
             trust_annotations: None,
             wordpress_sites: Vec::new(),
+            api_sites: Vec::new(),
         };
 
         let mut relative = plugin("./server", Some("data"));

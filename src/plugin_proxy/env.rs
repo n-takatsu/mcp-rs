@@ -64,31 +64,46 @@ pub fn check_keyring(config: &PluginConfig) -> Result<(), String> {
 
 /// `wordpress_sites`に書いたサイトを使えるか（`mcp-rs check`。#787）。
 /// 書いていなければ確かめない
-pub fn check_wordpress_sites(
-    config: &PluginConfig,
-    sites: &PluginWordPressSites,
-) -> Result<(), String> {
+pub fn check_wordpress_sites(config: &PluginConfig, sites: &PluginSites) -> Result<(), String> {
     if config.wordpress_sites.is_empty() {
         return Ok(());
     }
-    wordpress::check(config, sites)?;
+    wordpress::check(config, &sites.wordpress)?;
     // 起動のときと同じく、mcp-rsが使う環境変数の名前を確かめる（PR #856の
     // レビュー）。起動と同じ`plugin_env`で、`keyring`の項目の名前も含めて
     // 確かめる
+    check_reserved_sites_env(config, wordpress::SITES_ENV_VAR)
+}
+
+/// `api_sites`に書いたサイトを使えるか（`mcp-rs check`。#841）。書いて
+/// いなければ確かめない
+pub fn check_api_sites(config: &PluginConfig, sites: &PluginSites) -> Result<(), String> {
+    if config.api_sites.is_empty() {
+        return Ok(());
+    }
+    api_sites::check(config, &sites.api)?;
+    check_reserved_sites_env(config, api_sites::SITES_ENV_VAR)
+}
+
+/// mcp-rsがサイトの名前を知らせる環境変数（`name`）を、`env`・`keyring`の
+/// 項目に書いていないか
+fn check_reserved_sites_env(config: &PluginConfig, name: &str) -> Result<(), String> {
     if plugin_env(config)?
         .iter()
-        .any(|(key, _)| same_env_name(key, wordpress::SITES_ENV_VAR))
+        .any(|(key, _)| same_env_name(key, name))
     {
-        return Err(reserved_sites_env_error());
+        return Err(reserved_sites_env_error(name));
     }
     Ok(())
 }
 
-pub(super) fn reserved_sites_env_error() -> String {
-    format!(
-        "env: {} is set by mcp-rs for wordpress_sites. Remove it from env or the keyring entry",
-        wordpress::SITES_ENV_VAR
-    )
+pub(super) fn reserved_sites_env_error(name: &str) -> String {
+    let field = if name == api_sites::SITES_ENV_VAR {
+        "api_sites"
+    } else {
+        "wordpress_sites"
+    };
+    format!("env: {name} is set by mcp-rs for {field}. Remove it from env or the keyring entry")
 }
 
 /// `env`に直接書いた値が、APIキー・トークンらしいかを見る接頭辞（#866）。
@@ -251,12 +266,14 @@ pub(super) fn docker_cli_env() -> Vec<(String, String)> {
 }
 
 /// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
-/// 関係の無い文字まで伏せるので除く。`MCP_RS_WORDPRESS_SITES`（サイトの名前）も
-/// 秘密ではないので除く。長い順（重なる値の、長い方を先に伏せる）
+/// 関係の無い文字まで伏せるので除く。本体が作るサイトの名前の変数
+/// （`MCP_RS_WORDPRESS_SITES`・`MCP_RS_API_SITES`）は秘密ではないので、それを
+/// 足す前の`env`を渡す（変数の名前だけでは除かない。`env`や資格情報ストアで
+/// 同じ名前に入れた値は伏せる。PR #902のレビュー）。長い順（重なる値の、長い方を
+/// 先に伏せる）
 pub(super) fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
     let mut secrets: Vec<String> = env
         .iter()
-        .filter(|(key, _)| !same_env_name(key, wordpress::SITES_ENV_VAR))
         // 改行のある値は、行ごとにも伏せる（標準エラーは1行ずつ読むため。
         // PR #864のレビュー）
         .flat_map(|(_, value)| {
@@ -519,21 +536,23 @@ mod tests {
         }
     }
 
-    /// プラグインに渡した値は、標準エラーのログで伏せる。短い値とサイトの
-    /// 名前は伏せない（#861）
+    /// プラグインに渡した値は、標準エラーのログで伏せる。短い値は伏せない（#861）
     #[test]
     fn test_secrets_are_redacted_from_stderr() {
         let env = vec![
             ("API_KEY".to_string(), "sk-secret-123".to_string()),
             ("TOKEN".to_string(), "sk-secret-123456".to_string()),
             ("REGION".to_string(), "eu".to_string()),
-            ("MCP_RS_WORDPRESS_SITES".to_string(), "blogsite".to_string()),
         ];
         let secrets = secrets_to_redact(&env);
         assert_eq!(
             *secrets,
             vec!["sk-secret-123456".to_string(), "sk-secret-123".to_string()]
         );
+        // サイトの名前の変数と同じ名前でも、本体が作った値でなければ伏せる
+        let user_set =
+            secrets_to_redact(&[("MCP_RS_API_SITES".to_string(), "sk-secret-789".to_string())]);
+        assert_eq!(*user_set, vec!["sk-secret-789".to_string()]);
         assert_eq!(
             redact_secrets(
                 "bad key sk-secret-123456 and sk-secret-123 in eu for blogsite",
@@ -555,7 +574,7 @@ password = \"secret\"
         )
         .unwrap();
         site.enabled = Some(true);
-        let sites = PluginWordPressSites::from_list(vec![("blog".to_string(), site)]);
+        let sites = PluginSites::from_list(vec![("blog".to_string(), site)]);
         let mut config = test_plugin_config("wpcheck");
         assert!(check_wordpress_sites(&config, &sites).is_ok());
         config.wordpress_sites = vec!["blog".to_string()];

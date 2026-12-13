@@ -304,6 +304,7 @@ impl Uninstall<'_> {
                 EntryKind::WordPress => Some(crate::security::keyring_tool::SUBCOMMAND),
                 EntryKind::Database => Some(crate::database_keyring::SUBCOMMAND),
                 EntryKind::Plugin => Some(crate::plugin_keyring::SUBCOMMAND),
+                EntryKind::ApiSite => Some(crate::security::api_site_keyring_tool::SUBCOMMAND),
                 EntryKind::Other => None,
             })
             .map(|subcommand| match &argument {
@@ -461,6 +462,7 @@ fn describe_kind(kind: EntryKind) -> &'static str {
         EntryKind::WordPress => "WordPress credentials",
         EntryKind::Database => "database credentials",
         EntryKind::Plugin => "plugin environment variables",
+        EntryKind::ApiSite => "API-site credentials",
         EntryKind::Other => "an entry that is not mcp-rs credentials",
     }
 }
@@ -533,6 +535,17 @@ fn keyring_entries(path: &Path) -> Vec<(String, EntryKind)> {
         for plugin in plugins {
             if let Some(name) = keyring(Some(plugin)) {
                 let entry = (name, EntryKind::Plugin);
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    // WordPress以外のサイトのAPIキー（#841）
+    if let Some(sites) = table.get("api_sites").and_then(toml::Value::as_table) {
+        for site in sites.values() {
+            if let Some(name) = keyring(Some(site)) {
+                let entry = (name, EntryKind::ApiSite);
                 if !entries.contains(&entry) {
                     entries.push(entry);
                 }
@@ -780,6 +793,22 @@ name = \"c\"
     }
 
     /// ほかのWordPressのサイトの項目も、消すかを聞く（#640）。同じ名前は1回
+    #[test]
+    fn test_keyring_entries_include_api_sites() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[api_sites.blog]\nurl = \"https://example.microcms.io\"\nkeyring = \"cms\"\n\n\
+             [api_sites.news]\nurl = \"https://example.microcms.io\"\nkeyring = \"cms\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            keyring_entries(&config),
+            vec![("cms".to_string(), EntryKind::ApiSite)]
+        );
+    }
+
     #[test]
     fn test_keyring_entries_include_other_sites() {
         let dir = tempfile::tempdir().unwrap();
