@@ -133,6 +133,39 @@ pub(crate) struct CopyReport {
 /// 上げ直したメディア（写す元のURL → 写す先のID・URL）
 type Rehosted = HashMap<String, (u64, String)>;
 
+/// この呼び出しで、写す先に作ったもの。途中で失敗したとき、エラーに添えて
+/// 知らせる（PR #900のレビュー）
+#[derive(Debug, Default)]
+struct Created {
+    /// 作ったカテゴリー・タグ（種類と名前、分かればID）
+    terms: Vec<String>,
+    /// 上げたメディアのID
+    media: Vec<u64>,
+}
+
+impl Created {
+    /// 失敗のエラーに、作ったものと、確かめ方を添える
+    fn error(&self, error: McpError, to_name: &str) -> McpError {
+        if self.terms.is_empty() && self.media.is_empty() {
+            return error;
+        }
+        let mut text = error.to_string();
+        if !self.terms.is_empty() {
+            text.push_str(&format!(
+                ". Categories and tags created on '{to_name}' for this copy were kept: {}",
+                self.terms.join(", ")
+            ));
+        }
+        if !self.media.is_empty() {
+            text.push_str(&format!(
+                ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_media, check on '{to_name}' whether a post was created and uses them (get_posts with site '{to_name}')",
+                join_ids(&self.media)
+            ));
+        }
+        McpError::ExternalApi(text)
+    }
+}
+
 impl WordPressHandler {
     /// ツールの呼び出しのレート制限を確かめる（サイトをまたぐツール用）
     pub(crate) async fn check_tool_rate_limit(&self) -> Result<(), McpError> {
@@ -155,6 +188,11 @@ impl WordPressHandler {
     ) {
         self.audit_tool_call(tool_name, target_id, result, started)
             .await;
+    }
+
+    /// サイトのURL（同じサイトを別の名前で登録していないかを確かめる）
+    pub(crate) fn site_url(&self) -> &str {
+        &self.base_url
     }
 
     /// このサイト（写す元）の記事を、`target`（写す先）に写す
@@ -213,54 +251,54 @@ impl WordPressHandler {
             )),
         }
 
+        let mut created = Created::default();
         // カテゴリー・タグは名前で合わせる（`post`だけ）
         let (categories, tags) = if options.post_type == "post" {
             let categories = self
-                .copy_categories(
+                .copy_terms(
                     target,
+                    TermKind::Categories,
                     post.categories.as_deref().unwrap_or(&[]),
                     to_name,
                     options,
                     &mut report,
+                    &mut created,
                 )
-                .await?;
+                .await
+                .map_err(|e| created.error(e, to_name))?;
             let tags = self
-                .copy_tags(
+                .copy_terms(
                     target,
+                    TermKind::Tags,
                     post.tags.as_deref().unwrap_or(&[]),
                     to_name,
                     options,
                     &mut report,
+                    &mut created,
                 )
-                .await?;
+                .await
+                .map_err(|e| created.error(e, to_name))?;
             (categories, tags)
         } else {
             (None, None)
         };
 
         let mut rehosted = Rehosted::new();
-        let mut uploaded_ids = Vec::new();
         if options.rehost_images {
             content = self
-                .rehost_content_images(
-                    target,
-                    &content,
-                    &mut rehosted,
-                    &mut uploaded_ids,
-                    &mut report,
-                )
+                .rehost_content_images(target, &content, &mut rehosted, &mut created, &mut report)
                 .await;
         }
 
         let featured_media_id = match post.featured_media.filter(|id| *id > 0) {
             Some(id) => {
-                self.copy_featured_image(target, id, &mut rehosted, &mut uploaded_ids, &mut report)
+                self.copy_featured_image(target, id, &mut rehosted, &mut created, &mut report)
                     .await
             }
             None => None,
         };
 
-        let created = target
+        let post_created = target
             .create_advanced_post(PostCreateParams {
                 title,
                 content,
@@ -274,24 +312,24 @@ impl WordPressHandler {
                 ..Default::default()
             })
             .await
-            .map_err(|e| {
-                if uploaded_ids.is_empty() {
-                    e
-                } else {
-                    McpError::ExternalApi(format!(
-                        "{e}. The media uploaded to '{to_name}' for this copy were kept: IDs {}. Delete them with delete_media if you do not retry",
-                        join_ids(&uploaded_ids)
-                    ))
-                }
-            })?;
+            .map_err(|e| created.error(e, to_name))?;
 
-        let new_id = created.id.unwrap_or_default();
+        // IDの無い応答は、作られたかどうかが分からない（PR #900のレビュー）
+        let Some(new_id) = post_created.id.filter(|id| *id > 0) else {
+            return Err(created.error(
+                McpError::ExternalApi(format!(
+                    "'{to_name}' answered without the ID of the new {}, so mcp-rs cannot tell whether it was created. Check on '{to_name}' (get_posts with site '{to_name}') before copying again",
+                    options.post_type
+                )),
+                to_name,
+            ));
+        };
         report.new_post_id = Some(new_id);
         let mut head = format!(
             "Copied {} {} from '{from_name}' to '{to_name}' as {} {} (status: {})",
-            options.post_type, options.post_id, options.post_type, new_id, created.status
+            options.post_type, options.post_id, options.post_type, new_id, post_created.status
         );
-        if let Some(link) = &created.link {
+        if let Some(link) = &post_created.link {
             head.push_str(&format!(": {link}"));
         }
         report.lines.insert(0, head);
@@ -324,90 +362,104 @@ impl WordPressHandler {
         }))
     }
 
-    async fn copy_categories(
+    /// カテゴリーかタグを、名前で合わせる。写す先に無いものは、
+    /// `create_missing_terms`のときだけ作る。作ったものは、1つ作るたびに
+    /// `created`に入れる（後で失敗したとき、エラーに添えるため）
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_terms(
         &self,
         target: &WordPressHandler,
+        kind: TermKind,
         ids: &[u64],
         to_name: &str,
         options: &CopyOptions,
         report: &mut CopyReport,
+        created: &mut Created,
     ) -> Result<Option<Vec<u64>>, McpError> {
         if ids.is_empty() {
             return Ok(None);
         }
         let names: Vec<String> = self
-            .get_categories()
+            .term_names_and_ids(kind)
             .await?
             .into_iter()
-            .filter(|c| c.id.is_some_and(|id| ids.contains(&id)))
-            .map(|c| c.name)
+            .filter(|(_, id)| ids.contains(id))
+            .map(|(name, _)| name)
             .collect();
-        let existing: Vec<(String, u64)> = target
-            .get_categories()
-            .await?
-            .into_iter()
-            .filter_map(|c| c.id.map(|id| (c.name, id)))
-            .collect();
+        let existing = target.term_names_and_ids(kind).await?;
         let mut matched = Vec::new();
         let mut missing = Vec::new();
-        let mut created = Vec::new();
+        let mut made = Vec::new();
+        let mut unassigned = Vec::new();
         for name in names {
             if let Some(id) = find_term(&existing, &name) {
                 matched.push(id);
             } else if options.create_missing_terms {
-                let category = target.create_category(&name, None, None, None).await?;
-                matched.extend(category.id);
-                created.push(name);
+                let id = match kind {
+                    TermKind::Categories => {
+                        target.create_category(&name, None, None, None).await?.id
+                    }
+                    TermKind::Tags => target.create_tag(&name, None, None).await?.id,
+                };
+                // IDが無ければ、作られたかもしれないが、記事には付けられない
+                match id.filter(|id| *id > 0) {
+                    Some(id) => {
+                        created
+                            .terms
+                            .push(format!("{} '{name}' (ID {id})", kind.singular()));
+                        matched.push(id);
+                        made.push(name);
+                    }
+                    None => {
+                        created
+                            .terms
+                            .push(format!("{} '{name}' (ID unknown)", kind.singular()));
+                        unassigned.push(name);
+                    }
+                }
             } else {
                 missing.push(name);
             }
         }
-        report_terms(report, "categories", to_name, &created, &missing);
+        let label = kind.plural();
+        if !made.is_empty() {
+            report.lines.push(format!(
+                "Created {label} on '{to_name}': {}",
+                made.join(", ")
+            ));
+        }
+        if !unassigned.is_empty() {
+            report.lines.push(format!(
+                "These {label} were sent to '{to_name}', but it did not answer with their IDs, so they were not set on the copy. Check them on '{to_name}' (get_terms) and set them with update_post: {}",
+                unassigned.join(", ")
+            ));
+        }
+        if !missing.is_empty() {
+            report.lines.push(format!(
+                "Not set, because '{to_name}' does not have these {label} (pass create_missing_terms: true to create them): {}",
+                missing.join(", ")
+            ));
+        }
         // 合うものが無ければ送らない（WordPressの既定のまま）
         Ok(Some(matched).filter(|ids| !ids.is_empty()))
     }
 
-    async fn copy_tags(
-        &self,
-        target: &WordPressHandler,
-        ids: &[u64],
-        to_name: &str,
-        options: &CopyOptions,
-        report: &mut CopyReport,
-    ) -> Result<Option<Vec<u64>>, McpError> {
-        if ids.is_empty() {
-            return Ok(None);
-        }
-        let names: Vec<String> = self
-            .get_tags()
-            .await?
-            .into_iter()
-            .filter(|t| t.id.is_some_and(|id| ids.contains(&id)))
-            .map(|t| t.name)
-            .collect();
-        let existing: Vec<(String, u64)> = target
-            .get_tags()
-            .await?
-            .into_iter()
-            .filter_map(|t| t.id.map(|id| (t.name, id)))
-            .collect();
-        let mut matched = Vec::new();
-        let mut missing = Vec::new();
-        let mut created = Vec::new();
-        for name in names {
-            if let Some(id) = find_term(&existing, &name) {
-                matched.push(id);
-            } else if options.create_missing_terms {
-                let tag = target.create_tag(&name, None, None).await?;
-                matched.extend(tag.id);
-                created.push(name);
-            } else {
-                missing.push(name);
-            }
-        }
-        report_terms(report, "tags", to_name, &created, &missing);
-        // 合うものが無ければ送らない（WordPressの既定のまま）
-        Ok(Some(matched).filter(|ids| !ids.is_empty()))
+    /// カテゴリーかタグの、名前とID
+    async fn term_names_and_ids(&self, kind: TermKind) -> Result<Vec<(String, u64)>, McpError> {
+        Ok(match kind {
+            TermKind::Categories => self
+                .get_categories()
+                .await?
+                .into_iter()
+                .filter_map(|c| c.id.map(|id| (c.name, id)))
+                .collect(),
+            TermKind::Tags => self
+                .get_tags()
+                .await?
+                .into_iter()
+                .filter_map(|t| t.id.map(|id| (t.name, id)))
+                .collect(),
+        })
     }
 
     /// 本文の画像のうち、このサイトにあるものを`target`に上げ直し、URLと
@@ -418,7 +470,7 @@ impl WordPressHandler {
         target: &WordPressHandler,
         content: &str,
         rehosted: &mut Rehosted,
-        uploaded_ids: &mut Vec<u64>,
+        created: &mut Created,
         report: &mut CopyReport,
     ) -> String {
         let images = content_images(content);
@@ -445,7 +497,7 @@ impl WordPressHandler {
                 skipped += 1;
                 continue;
             }
-            if let Err(e) = self.rehost_one(target, url, rehosted, uploaded_ids).await {
+            if let Err(e) = self.rehost_one(target, url, rehosted, created).await {
                 failed.push(format!("{url} ({e})"));
             }
         }
@@ -467,13 +519,27 @@ impl WordPressHandler {
             ));
         }
 
-        // メディアのID（`wp-image-N`・ブロックの`"id":N`）も、新しいIDにする
-        let mut ids = HashMap::new();
+        // メディアのID（`wp-image-N`・ブロックの`"id":N`）も、新しいIDにする。
+        // 同じIDの画像（大きさ違い等）が、すべて同じ新しいメディアになったとき
+        // だけ（上げ直せなかったものが残れば、IDも元のまま。PR #900のレビュー）
+        let mut by_id: HashMap<u64, Vec<Option<u64>>> = HashMap::new();
         for image in &ours {
-            if let (Some(old), Some((new, _))) = (image.media_id, rehosted.get(&image.url)) {
-                ids.insert(old, *new);
+            if let Some(old) = image.media_id {
+                by_id
+                    .entry(old)
+                    .or_default()
+                    .push(rehosted.get(&image.url).map(|(new, _)| *new));
             }
         }
+        let ids: HashMap<u64, u64> = by_id
+            .into_iter()
+            .filter_map(|(old, news)| {
+                let first = (*news.first()?)?;
+                news.iter()
+                    .all(|n| *n == Some(first))
+                    .then_some((old, first))
+            })
+            .collect();
         let urls: HashMap<String, String> = rehosted
             .iter()
             .map(|(old, (_, new))| (old.clone(), new.clone()))
@@ -486,7 +552,7 @@ impl WordPressHandler {
         target: &WordPressHandler,
         media_id: u64,
         rehosted: &mut Rehosted,
-        uploaded_ids: &mut Vec<u64>,
+        created: &mut Created,
         report: &mut CopyReport,
     ) -> Option<u64> {
         let media = match self.get_media_item(media_id).await {
@@ -504,11 +570,11 @@ impl WordPressHandler {
                 .push("The featured image was not copied: it has no file URL".to_string());
             return None;
         };
-        let reused = rehosted.contains_key(&url);
-        match self.rehost_one(target, &url, rehosted, uploaded_ids).await {
+        match self.rehost_one(target, &url, rehosted, created).await {
             Ok(new_id) => {
-                let alt = media.alt_text.clone().filter(|a| !a.is_empty());
-                if let (Some(alt), false) = (alt, reused) {
+                // 本文の画像として上げ直したものを使うときも、代替テキストを写す
+                // （本文の画像の上げ直しでは、送らない。PR #900のレビュー）
+                if let Some(alt) = media.alt_text.clone().filter(|a| !a.is_empty()) {
                     let params = MediaUpdateParams {
                         alt_text: Some(alt),
                         ..Default::default()
@@ -540,16 +606,27 @@ impl WordPressHandler {
         target: &WordPressHandler,
         url: &str,
         rehosted: &mut Rehosted,
-        uploaded_ids: &mut Vec<u64>,
+        created: &mut Created,
     ) -> Result<u64, McpError> {
         if let Some((id, _)) = rehosted.get(url) {
             return Ok(*id);
         }
         let (bytes, filename, mime_type) = self.download_site_file(url).await?;
         let media = target.upload_media(&bytes, &filename, mime_type).await?;
-        let id = media.id.unwrap_or_default();
-        uploaded_ids.push(id);
-        let new_url = media.source_url.unwrap_or_else(|| url.to_string());
+        // IDとファイルのURLの両方が分かったときだけ、上げ直せたとする
+        // （PR #900のレビュー）。IDだけ分かれば、後で消せるよう知らせる
+        let Some(id) = media.id.filter(|id| *id > 0) else {
+            return Err(McpError::ExternalApi(
+                "the target site answered without the media ID; it may have been uploaded"
+                    .to_string(),
+            ));
+        };
+        created.media.push(id);
+        let Some(new_url) = media.source_url.filter(|u| !u.is_empty()) else {
+            return Err(McpError::ExternalApi(format!(
+                "the target site answered without the file URL of media {id}"
+            )));
+        };
         rehosted.insert(url.to_string(), (id, new_url));
         Ok(id)
     }
@@ -618,13 +695,23 @@ pub(super) fn content_images(content: &str) -> Vec<ContentImage> {
     static IMG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static SRC: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     static ID: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let img = IMG.get_or_init(|| Regex::new(r"(?is)<img\b[^>]*>").unwrap());
-    let src = SRC.get_or_init(|| Regex::new(r#"(?is)\ssrc\s*=\s*["']([^"']+)["']"#).unwrap());
+    // 引用符の中の`>`では、タグを終えない（PR #900のレビュー）
+    let img = IMG.get_or_init(|| Regex::new(r#"(?is)<img\b(?:[^>"']|"[^"]*"|'[^']*')*>"#).unwrap());
+    let src =
+        SRC.get_or_init(|| Regex::new(r#"(?is)\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
     let id = ID.get_or_init(|| Regex::new(r"\bwp-image-(\d+)\b").unwrap());
     img.find_iter(content)
         .filter_map(|tag| {
             let tag = tag.as_str();
-            let url = src.captures(tag)?.get(1)?.as_str().replace("&amp;", "&");
+            let captures = src.captures(tag)?;
+            let url = captures
+                .get(1)
+                .or_else(|| captures.get(2))?
+                .as_str()
+                .replace("&amp;", "&");
+            if url.is_empty() {
+                return None;
+            }
             let media_id = id
                 .captures(tag)
                 .and_then(|c| c.get(1))
@@ -634,24 +721,31 @@ pub(super) fn content_images(content: &str) -> Vec<ContentImage> {
         .collect()
 }
 
-/// 本文の画像のURLとメディアのIDを書き換える。IDは、`wp-image-N`と、
+/// 本文の画像のURLとメディアのIDを書き換える。URLは、`src`・`href`の値が
+/// 上げ直したURLと同じものだけを、1回で書き換える（一部が同じURL・書き換えた
+/// 後の値は、書き換えない。PR #900のレビュー）。IDは、`wp-image-N`と、
 /// `<!-- wp:image {...} -->`の`"id":N`だけを書き換える
 pub(super) fn rewrite_images(
     content: &str,
     urls: &HashMap<String, String>,
     ids: &HashMap<u64, u64>,
 ) -> String {
-    let mut text = content.to_string();
-    // 長いURLから置き換える（短いURLが、長いURLの一部のことがある）
-    let mut pairs: Vec<(&String, &String)> = urls.iter().collect();
-    pairs.sort_by_key(|(old, _)| std::cmp::Reverse(old.len()));
-    for (old, new) in pairs {
-        text = text.replace(old.as_str(), new);
-        let escaped_old = old.replace('&', "&amp;");
-        if escaped_old != *old {
-            text = text.replace(&escaped_old, &new.replace('&', "&amp;"));
+    static ATTRIBUTE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let attribute = ATTRIBUTE.get_or_init(|| {
+        Regex::new(r#"(?is)(\s(?:src|href)\s*=\s*)(?:"([^"]*)"|'([^']*)')"#).unwrap()
+    });
+    let text = attribute.replace_all(content, |c: &regex::Captures| {
+        let (value, quote) = match (c.get(2), c.get(3)) {
+            (Some(v), _) => (v.as_str(), '"'),
+            (None, Some(v)) => (v.as_str(), '\''),
+            _ => return c[0].to_string(),
+        };
+        match urls.get(&value.replace("&amp;", "&")) {
+            Some(new) => format!("{}{quote}{}{quote}", &c[1], new.replace('&', "&amp;")),
+            None => c[0].to_string(),
         }
-    }
+    });
+    let text = text.into_owned();
     if ids.is_empty() {
         return text;
     }
@@ -703,24 +797,26 @@ fn find_term(existing: &[(String, u64)], name: &str) -> Option<u64> {
         .map(|(_, id)| *id)
 }
 
-fn report_terms(
-    report: &mut CopyReport,
-    kind: &str,
-    to_name: &str,
-    created: &[String],
-    missing: &[String],
-) {
-    if !created.is_empty() {
-        report.lines.push(format!(
-            "Created {kind} on '{to_name}': {}",
-            created.join(", ")
-        ));
+/// カテゴリーかタグか
+#[derive(Debug, Clone, Copy)]
+enum TermKind {
+    Categories,
+    Tags,
+}
+
+impl TermKind {
+    fn plural(self) -> &'static str {
+        match self {
+            Self::Categories => "categories",
+            Self::Tags => "tags",
+        }
     }
-    if !missing.is_empty() {
-        report.lines.push(format!(
-            "Not set, because '{to_name}' does not have these {kind} (pass create_missing_terms: true to create them): {}",
-            missing.join(", ")
-        ));
+
+    fn singular(self) -> &'static str {
+        match self {
+            Self::Categories => "category",
+            Self::Tags => "tag",
+        }
     }
 }
 
@@ -827,7 +923,13 @@ mod tests {
 
     /// 写す元のサイト。投稿5（本文に、このサイトの画像と、ほかの場所の画像）、
     /// カテゴリー「News」、タグ「rust」、アイキャッチ画像（メディア7）
+    const SOURCE_CONTENT: &str = "<!-- wp:image {\"id\":12} -->\n<figure><img src=\"{base_url}/wp-content/uploads/cat.gif\" class=\"wp-image-12\"/></figure>\n<!-- /wp:image -->\n<p><img src=\"https://cdn.example/dog.gif\"></p>";
+
     async fn source_site() -> WordPressHandler {
+        source_site_with(SOURCE_CONTENT).await
+    }
+
+    async fn source_site_with(raw_content: &str) -> WordPressHandler {
         let post = serde_json::json!({
             "id": 5,
             "slug": "hello-world",
@@ -836,7 +938,7 @@ mod tests {
             "title": { "rendered": "Hello", "raw": "Hello" },
             "content": {
                 "rendered": "<p>rendered</p>",
-                "raw": "<!-- wp:image {\"id\":12} -->\n<figure><img src=\"{base_url}/wp-content/uploads/cat.gif\" class=\"wp-image-12\"/></figure>\n<!-- /wp:image -->\n<p><img src=\"https://cdn.example/dog.gif\"></p>"
+                "raw": raw_content
             },
             "excerpt": { "rendered": "<p>e</p>", "raw": "Short" },
             "categories": [3],
@@ -989,6 +1091,92 @@ mod tests {
                 .iter()
                 .any(|(request, _)| request.starts_with("POST")),
             "{requests:?}"
+        );
+    }
+
+    /// 同じメディアの画像（大きさ違い）の片方を上げ直せなければ、IDは
+    /// 元のまま。上げ直せた画像のURLだけを書き換える（PR #900のレビュー）
+    #[tokio::test]
+    async fn test_media_id_is_kept_when_some_of_its_images_were_not_uploaded() {
+        let source = source_site_with(
+            "<!-- wp:image {\"id\":12} -->\n<figure><img src=\"{base_url}/wp-content/uploads/cat.gif\" class=\"wp-image-12\"/></figure>\n<!-- /wp:image -->\n<!-- wp:image {\"id\":12} -->\n<figure><img src=\"{base_url}/missing/cat-300x200.gif\" class=\"wp-image-12\"/></figure>\n<!-- /wp:image -->",
+        )
+        .await;
+        let (target_base, captured) = spawn_routing_capturing_server(target_routes("[]")).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let report = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap();
+        let text = report.lines.join("\n");
+        assert!(
+            text.contains("Images that could not be uploaded again kept the source URL"),
+            "{text}"
+        );
+        let requests = captured.lock().await;
+        let (_, body) = requests
+            .iter()
+            .find(|(request, _)| request == "POST /wp-json/wp/v2/posts")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        let content = body["content"].as_str().unwrap();
+        assert!(!content.contains("wp-image-50"), "{content}");
+        assert_eq!(content.matches("wp-image-12").count(), 2, "{content}");
+        assert!(
+            content.contains(r#"src="https://target.example/uploads/new.gif""#),
+            "{content}"
+        );
+        assert!(content.contains("/missing/cat-300x200.gif"), "{content}");
+    }
+
+    /// 写す先の応答に新しい記事のIDが無ければ、成功にしない
+    #[tokio::test]
+    async fn test_answer_without_the_new_post_id_is_an_error() {
+        let source = source_site().await;
+        let mut routes = target_routes("[]");
+        routes[1].1 = r#"{"status":"draft","title":{"rendered":"Hello"}}"#.to_string();
+        let (target_base, _) = spawn_routing_capturing_server(routes).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let error = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("answered without the ID of the new post"),
+            "{error}"
+        );
+        // 上げた画像のIDと、消す前に確かめることを添える
+        assert!(
+            error.contains("Media uploaded to 'production' for this copy were kept: IDs 50"),
+            "{error}"
+        );
+        assert!(
+            error.contains("check on 'production' whether a post was created"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_img_tag_with_a_quoted_greater_than_sign() {
+        let images = content_images(r#"<img alt="A > B" src="https://a.example/cat.jpg">"#);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].url, "https://a.example/cat.jpg");
+    }
+
+    #[test]
+    fn test_rewrite_images_changes_only_exact_attribute_values() {
+        let content = r#"<img src="https://a.example/cat.jpg"><img src="https://a.example/cat.jpg?size=large"><p>https://a.example/cat.jpg</p><a href='https://a.example/cat.jpg'>x</a>"#;
+        let urls = HashMap::from([(
+            "https://a.example/cat.jpg".to_string(),
+            "https://b.example/cat.jpg".to_string(),
+        )]);
+        let rewritten = rewrite_images(content, &urls, &HashMap::new());
+        assert_eq!(
+            rewritten,
+            r#"<img src="https://b.example/cat.jpg"><img src="https://a.example/cat.jpg?size=large"><p>https://a.example/cat.jpg</p><a href='https://b.example/cat.jpg'>x</a>"#
         );
     }
 
