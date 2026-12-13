@@ -847,6 +847,33 @@ pub fn check_api_header_name(header: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Check the `url` of an API site (#841): an `https://` URL without a query,
+/// a fragment, a user name or a password (credentials in the URL would be
+/// sent as well). A path is allowed. Used both when the key is stored and at
+/// startup, so a URL accepted by one is accepted by the other. The error does
+/// not repeat the URL. Returns the URL without the trailing `/`.
+pub fn check_api_site_url(url: &str) -> Result<url::Url, String> {
+    let url = url.trim();
+    if !url.starts_with("https://") {
+        return Err("the url must start with https://".to_string());
+    }
+    let parsed = url::Url::parse(url.trim_end_matches('/'))
+        .map_err(|e| format!("the url is not a valid URL ({e})"))?;
+    if parsed.host().is_none() {
+        return Err("the url has no host".to_string());
+    }
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "the url must not have a query, a fragment, a user name or a password".to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
 /// Read the API site credentials named `name` and check that they are for
 /// `configured_url` (the `url` of `[api_sites.<name>]`).
 pub fn load_api_site_credentials(
@@ -891,6 +918,8 @@ pub fn read_api_site_credentials(
         || stored.url.is_empty()
         || stored.value.is_empty()
         || check_api_header_name(&stored.header).is_err()
+        // 送るときと同じ検査（改行等の入った値は、送る前に知らせる）
+        || reqwest::header::HeaderValue::from_str(&stored.value).is_err()
     {
         return Err(invalid());
     }
@@ -910,11 +939,9 @@ pub fn store_api_site_credentials(
     credentials: &ApiSiteKeyringCredentials,
 ) -> Result<(), String> {
     let name = check_name(name).map_err(|e| e.to_string())?;
-    if !credentials.site_url.trim().starts_with("https://") {
-        return Err("the URL must start with https://".to_string());
-    }
-    let site_url = site_origin(&credentials.site_url)
-        .ok_or_else(|| "the URL is not a valid https:// URL".to_string())?;
+    let site_url = check_api_site_url(&credentials.site_url)?
+        .origin()
+        .ascii_serialization();
     check_api_header_name(&credentials.header)?;
     if credentials.value.is_empty() {
         return Err("the header value is empty".to_string());

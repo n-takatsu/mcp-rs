@@ -434,6 +434,9 @@ impl PluginHandler {
             .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
 
         let mut env = plugin_env(config)?;
+        // プラグインの標準エラーで伏せる値（#861）。本体が足すサイトの名前は
+        // 秘密ではないので、足す前の値から作る
+        let secrets = secrets_to_redact(&env);
         // `wordpress_sites`（#787）・`api_sites`（#841）。資格情報は渡さず、
         // 使えるサイトの名前だけを知らせる
         let mut relays: Vec<Arc<dyn SiteRelay>> = Vec::new();
@@ -457,8 +460,6 @@ impl PluginHandler {
             env.push((name.to_string(), site_names.join(",")));
         }
         env.sort();
-        // プラグインの標準エラーで伏せる値（#861）
-        let secrets = secrets_to_redact(&env);
         let mut cleanup = None;
         // `network = "allowlist"`の中継のプロキシ（#615）
         let mut egress_proxy = None;

@@ -79,9 +79,8 @@ fn parse(args: &[String]) -> Result<Action, String> {
                 "set" => Ok(Action::Set(name)),
                 "show" => Ok(Action::Show(name)),
                 "delete" => Ok(Action::Delete(name)),
-                other => Err(format!(
-                    "unknown action '{other}' (use set, show or delete). {usage}"
-                )),
+                // 入力は文に入れない（取り違えたキーを、もう一度出さないように）
+                _ => Err(format!("unknown action (use set, show or delete). {usage}")),
             }
         }
         [action] if matches!(action.as_str(), "set" | "show" | "delete") => {
@@ -117,11 +116,16 @@ fn run_with(
             // ほかの資格情報（WordPress・データベース・プラグイン）を上書きしない
             check_not_other(store, &name)?;
             let credentials = read()?;
+            // 入力を待つ間に、同じ名前でほかの資格情報が入ったかもしれないので、
+            // 書く直前にもう一度確かめる（ストアは、確かめて書くことを1度には
+            // できないので、隙間は残る）
+            check_not_other(store, &name)?;
             store_api_site_credentials(store, &name, &credentials)?;
             let stored = read_api_site_credentials(store, &name)?;
             eprintln!(
-                "Stored the {} header for {} as '{name}' in the OS credential store (service '{KEYRING_SERVICE}').",
-                stored.header, stored.site_url
+                "Stored {} for {} as '{name}' in the OS credential store (service '{KEYRING_SERVICE}').",
+                shown_header(&stored.header),
+                stored.site_url
             );
             eprintln!("In the config file, write this in the site's [api_sites.<site>]:");
             eprintln!("  keyring = {}", toml_string(&name));
@@ -129,7 +133,7 @@ fn run_with(
         Action::Show(name) => {
             let credentials = read_api_site_credentials(store, &name)?;
             println!("site: {}", credentials.site_url);
-            println!("header: {}", credentials.header);
+            println!("header: {}", shown_header(&credentials.header));
             println!("value: (stored, not shown)");
         }
         Action::Delete(name) => {
@@ -148,6 +152,31 @@ fn run_with(
         }
     }
     Ok(())
+}
+
+/// よく使われるヘッダーの名前。ほかの名前は表示しない（ヘッダー名の行に、
+/// 誤ってキーを貼ったかもしれないので。PR #902のレビュー）
+const KNOWN_HEADERS: &[&str] = &[
+    "Authorization",
+    "X-MICROCMS-API-KEY",
+    "X-API-KEY",
+    "API-KEY",
+    "X-AUTH-TOKEN",
+    "X-ACCESS-TOKEN",
+];
+
+/// 表示するヘッダーの名前。よく使われる名前でなければ、名前を出さない
+fn shown_header(header: &str) -> String {
+    match KNOWN_HEADERS
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(header))
+    {
+        Some(known) => format!("the {known} header"),
+        None => format!(
+            "a custom header ({} characters; the name is not shown in case it is a key)",
+            header.chars().count()
+        ),
+    }
 }
 
 /// `name`に、APIキーでない資格情報が入っていれば断る
@@ -210,14 +239,13 @@ fn check_input(
     header: String,
     value: Zeroizing<String>,
 ) -> Result<ApiSiteKeyringCredentials, Box<dyn std::error::Error>> {
-    // 入力は文に入れない（行を取り違えると、キーが表示されるため）
-    if super::keyring_store::site_origin(&site_url).is_none()
-        || !site_url.trim().starts_with("https://")
-    {
-        return Err(
-            "the first line (the URL) is not a URL starting with https:// (mcp-rs sends API keys over HTTPS only). Provide three lines: URL, header name, header value"
-                .into(),
-        );
+    // 入力は文に入れない（行を取り違えると、キーが表示されるため）。起動時と
+    // 同じ検査（クエリ等の付いたURLは、起動時に使えない）
+    if let Err(e) = super::keyring_store::check_api_site_url(&site_url) {
+        return Err(format!(
+            "the first line (the URL) cannot be used: {e} (mcp-rs sends API keys over HTTPS only). Provide three lines: URL, header name, header value"
+        )
+        .into());
     }
     if let Err(e) = super::keyring_store::check_api_header_name(&header) {
         // 名前の形が正しくなければ、取り違えたキーかもしれないので出さない
@@ -270,6 +298,21 @@ mod tests {
         let err = parse(&args(&["set", "a", "my-secret-key"])).unwrap_err();
         assert!(err.contains("never from arguments"));
         assert!(!err.contains("my-secret-key"));
+        // 知らない動作の名前も、文に出さない
+        let err = parse(&args(&["my-secret-key", "blog"])).unwrap_err();
+        assert!(err.contains("unknown action"), "{err}");
+        assert!(!err.contains("my-secret-key"), "{err}");
+    }
+
+    #[test]
+    fn test_custom_header_name_is_not_shown() {
+        assert_eq!(
+            shown_header("x-microcms-api-key"),
+            "the X-MICROCMS-API-KEY header"
+        );
+        let shown = shown_header("sk_live_abcdef123");
+        assert!(!shown.contains("sk_live"), "{shown}");
+        assert!(shown.contains("custom header"), "{shown}");
     }
 
     #[test]
@@ -294,6 +337,19 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("https://"), "{err}");
+        // 起動時に使えないURL（クエリ・フラグメント・パスワード）は、入れる前に止める
+        for url in [
+            "https://example.com/api?draft=1",
+            "https://example.com/api#a",
+            "https://:pw@example.com",
+        ] {
+            let err = read_lines(format!("{url}\nX-A\nv\n").as_bytes())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("the first line (the URL)"), "{err}");
+            assert!(!err.contains("example.com"), "{err}");
+        }
         // ヘッダーの名前の行にキーを書いても、出さない
         let err = read_lines("https://example.com\nmy secret key\nv\n".as_bytes())
             .err()
@@ -350,6 +406,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("holds other credentials"), "{err}");
+        // 入力を待つ間に、ほかの資格情報が入ったときも、上書きしない
+        let racing = MemoryStore::default();
+        let err = run_with(&args(&["set", "blog"]), &racing, || {
+            racing
+                .set(
+                    "blog",
+                    r#"{"kind":"wordpress","url":"https://a.example","username":"u","password":"p"}"#,
+                )
+                .unwrap();
+            Ok(microcms())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("holds other credentials"), "{err}");
+        assert!(racing.get("blog").unwrap().unwrap().contains("wordpress"));
         let err = run_with(&args(&["delete", "blog"]), &store, || Ok(microcms()))
             .unwrap_err()
             .to_string();

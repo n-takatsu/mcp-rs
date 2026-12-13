@@ -266,15 +266,14 @@ pub(super) fn docker_cli_env() -> Vec<(String, String)> {
 }
 
 /// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
-/// 関係の無い文字まで伏せるので除く。`MCP_RS_WORDPRESS_SITES`（サイトの名前）も
-/// 秘密ではないので除く。長い順（重なる値の、長い方を先に伏せる）
+/// 関係の無い文字まで伏せるので除く。本体が作るサイトの名前の変数
+/// （`MCP_RS_WORDPRESS_SITES`・`MCP_RS_API_SITES`）は秘密ではないので、それを
+/// 足す前の`env`を渡す（変数の名前だけでは除かない。`env`や資格情報ストアで
+/// 同じ名前に入れた値は伏せる。PR #902のレビュー）。長い順（重なる値の、長い方を
+/// 先に伏せる）
 pub(super) fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
     let mut secrets: Vec<String> = env
         .iter()
-        .filter(|(key, _)| {
-            !same_env_name(key, wordpress::SITES_ENV_VAR)
-                && !same_env_name(key, api_sites::SITES_ENV_VAR)
-        })
         // 改行のある値は、行ごとにも伏せる（標準エラーは1行ずつ読むため。
         // PR #864のレビュー）
         .flat_map(|(_, value)| {
@@ -537,21 +536,23 @@ mod tests {
         }
     }
 
-    /// プラグインに渡した値は、標準エラーのログで伏せる。短い値とサイトの
-    /// 名前は伏せない（#861）
+    /// プラグインに渡した値は、標準エラーのログで伏せる。短い値は伏せない（#861）
     #[test]
     fn test_secrets_are_redacted_from_stderr() {
         let env = vec![
             ("API_KEY".to_string(), "sk-secret-123".to_string()),
             ("TOKEN".to_string(), "sk-secret-123456".to_string()),
             ("REGION".to_string(), "eu".to_string()),
-            ("MCP_RS_WORDPRESS_SITES".to_string(), "blogsite".to_string()),
         ];
         let secrets = secrets_to_redact(&env);
         assert_eq!(
             *secrets,
             vec!["sk-secret-123456".to_string(), "sk-secret-123".to_string()]
         );
+        // サイトの名前の変数と同じ名前でも、本体が作った値でなければ伏せる
+        let user_set =
+            secrets_to_redact(&[("MCP_RS_API_SITES".to_string(), "sk-secret-789".to_string())]);
+        assert_eq!(*user_set, vec!["sk-secret-789".to_string()]);
         assert_eq!(
             redact_secrets(
                 "bad key sk-secret-123456 and sk-secret-123 in eu for blogsite",

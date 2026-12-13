@@ -159,11 +159,11 @@ mcp-rs api-site-keyring set blog
 # Header value: (hidden)
 ```
 
-For a bearer token, use the header `Authorization` and write the value as `Bearer <token>`. `mcp-rs api-site-keyring show blog` prints the URL and the header name (not the value), and `delete` removes the entry. Headers that mcp-rs sets itself or that change how the request is sent (such as `Host`, `Content-Type`, `Content-Length`, `Accept` or `Proxy-Authorization`) cannot be stored. Then write the site in the config file, and name it in the plugin's `api_sites`:
+For a bearer token, use the header `Authorization` and write the value as `Bearer <token>`. `mcp-rs api-site-keyring show blog` prints the URL and the header (not the value), and `delete` removes the entry. `set` and `show` print the header name only for common names (`Authorization`, `X-MICROCMS-API-KEY`, `X-API-KEY`, `API-KEY`, `X-AUTH-TOKEN`, `X-ACCESS-TOKEN`); for another name they print only its length, in case a key was entered on the header-name line by mistake. Headers that mcp-rs sets itself or that change how the request is sent (such as `Host`, `Content-Type`, `Content-Length`, `Accept` or `Proxy-Authorization`) cannot be stored. Then write the site in the config file, and name it in the plugin's `api_sites`:
 
 ```toml
 [api_sites.blog]
-url = "https://example.microcms.io"   # https:// only
+url = "https://example.microcms.io"   # https:// only; no query, fragment, user name or password
 keyring = "blog"                      # the name given to mcp-rs api-site-keyring set
 # Optional:
 # path_prefix = "/api/v1/"            # default "/": every path under url
@@ -188,9 +188,9 @@ While one of its tools is being called, the plugin sends mcp-rs a JSON-RPC reque
             "path": "/api/v1/blogs", "query": {"limit": 10}}}
 ```
 
-- `requestId`, `site`, `method` and `body` work as for [`mcp-rs/wordpress/request`](#using-a-wordpress-site-registered-in-mcp-rs). `path` must start with `path_prefix`, and must not contain `?`, `#`, `\`, `.` or `..` segments, empty segments, or `%2e`, `%2f`, `%5c` or `%00`. `query` is an object of strings, numbers, booleans, or arrays of them; an array is sent as the same name repeated (`ids=a&ids=b`). The plugin cannot set headers: mcp-rs sends only the stored header, `Accept: application/json`, and `Content-Type: application/json` with a body
+- `requestId`, `site`, `method` and `body` work as for [`mcp-rs/wordpress/request`](#using-a-wordpress-site-registered-in-mcp-rs). `path` must start with `path_prefix` (compared after both are percent-encoded the same way, so `{` and `%7B` are the same), and must not contain `?`, `#`, `\`, `.` or `..` segments, empty segments, or `%2e`, `%2f`, `%5c` or `%00`. `query` is an object of strings, numbers, booleans, or arrays of them; an array is sent as the same name repeated (`ids=a&ids=b`). The plugin cannot set headers: mcp-rs sends only the stored header, `Accept: application/json`, and `Content-Type: application/json` with a body
 - The answer is `{"status": 200, "headers": {...}, "body": ...}`, with the headers `content-type`, `link`, `retry-after` and `x-total-count` when the site sends them. A request that mcp-rs refuses, or that cannot reach the site, gets a JSON-RPC error
-- A plugin learns which sites it can use from `initialize` (`capabilities.experimental["mcp-rs/api"].sites`) and from the environment variable `MCP_RS_API_SITES` (the names, separated by `,`). A plugin can have both `wordpress_sites` and `api_sites`
+- A plugin learns which sites it can use from `initialize` (`capabilities.experimental["mcp-rs/api"].sites`) and from the environment variable `MCP_RS_API_SITES` (the names, separated by `,`; a site name in `api_sites` therefore cannot contain `,`). A plugin can have both `wordpress_sites` and `api_sites`
 
 What mcp-rs enforces is the same as for WordPress sites:
 

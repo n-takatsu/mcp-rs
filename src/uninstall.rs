@@ -462,7 +462,7 @@ fn describe_kind(kind: EntryKind) -> &'static str {
         EntryKind::WordPress => "WordPress credentials",
         EntryKind::Database => "database credentials",
         EntryKind::Plugin => "plugin environment variables",
-        EntryKind::ApiSite => "an API key of an API site",
+        EntryKind::ApiSite => "API-site credentials",
         EntryKind::Other => "an entry that is not mcp-rs credentials",
     }
 }

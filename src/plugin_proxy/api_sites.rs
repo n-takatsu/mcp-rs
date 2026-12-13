@@ -28,7 +28,9 @@ use super::wordpress::{
     INTERNAL_ERROR, INVALID_PARAMS, RATE_LIMITED,
 };
 use crate::config::{ApiSiteConfig, McpConfig, PluginConfig, RateLimitConfig};
-use crate::security::keyring_store::{load_api_site_credentials, OsKeyring, SecretStore};
+use crate::security::keyring_store::{
+    check_api_site_url, load_api_site_credentials, OsKeyring, SecretStore,
+};
 use crate::security::{AuditCategory, AuditLevel, AuditLogEntry, AuditLogger, RateLimiter};
 
 /// プラグインが本体に送る要求の名前
@@ -91,6 +93,10 @@ impl ApiSites {
         let mut selected: Vec<(String, ResolvedSite)> = Vec::new();
         for name in &config.api_sites {
             let name = name.trim();
+            if name.contains(',') {
+                // `MCP_RS_API_SITES`はコンマで区切るので、区別できなくなる
+                return Err(format!("api_sites: '{name}' must not contain a comma"));
+            }
             if selected.iter().any(|(n, _)| n == name) {
                 return Err(format!("api_sites: '{name}' is written twice"));
             }
@@ -124,15 +130,9 @@ fn resolve(
     store: &dyn SecretStore,
 ) -> Result<ResolvedSite, String> {
     let url = site.url.trim();
-    if !url.starts_with("https://") {
-        return Err("the url must start with https://".to_string());
-    }
-    let base = url::Url::parse(url.trim_end_matches('/'))
-        .map_err(|e| format!("the url is not a valid URL ({e})"))?;
-    if base.query().is_some() || base.fragment().is_some() || !base.username().is_empty() {
-        return Err("the url must not have a query, a fragment or a user name".to_string());
-    }
-    let path_prefix = path_prefix(site.path_prefix.as_deref())?;
+    // 資格情報ストアに入れるときと同じ検査
+    let base = check_api_site_url(url)?;
+    let path_prefix = encoded_path_prefix(&base, &path_prefix(site.path_prefix.as_deref())?)?;
     let credentials = load_api_site_credentials(store, &site.keyring, url)?;
     let header = reqwest::header::HeaderName::from_bytes(credentials.header.as_bytes())
         .map_err(|_| format!("the header of the keyring entry for '{name}' is not valid"))?;
@@ -152,8 +152,25 @@ fn path_prefix(prefix: Option<&str>) -> Result<String, String> {
     if prefix == "/" {
         return Ok(prefix.to_string());
     }
-    check_path_shape(prefix).map_err(|e| format!("path_prefix: {e}"))?;
-    Ok(format!("{}/", prefix.trim_end_matches('/')))
+    let prefix = format!("{}/", prefix.trim_end_matches('/'));
+    // 末尾の`/`を補った形で確かめる（長さの上限を超えないように）
+    check_path_shape(&prefix).map_err(|e| format!("path_prefix: {e}"))?;
+    Ok(prefix)
+}
+
+/// `path_prefix`を、URLのパーサーが作る形（`{`等をエンコードした形）にそろえる。
+/// 要求のURLも同じパーサーで組み立てるので、同じ形で比べられる
+fn encoded_path_prefix(base: &url::Url, prefix: &str) -> Result<String, String> {
+    let base_path = base.path().trim_end_matches('/');
+    let joined = url::Url::parse(&format!("{}{prefix}", base.as_str().trim_end_matches('/')))
+        .map_err(|e| format!("path_prefix: {e}"))?;
+    let encoded = joined
+        .path()
+        .strip_prefix(base_path)
+        .filter(|p| p.starts_with('/') && joined.origin() == base.origin())
+        .ok_or_else(|| "path_prefix: it must stay under the url".to_string())?;
+    check_path_shape(encoded).map_err(|e| format!("path_prefix: {e}"))?;
+    Ok(encoded.to_string())
 }
 
 /// `api_sites`が使えるか（`mcp-rs check`。起動せずに確かめる）
@@ -481,26 +498,27 @@ impl Request {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("path is required (under {})", entry.path_prefix))?;
         check_path_shape(path)?;
-        if !path.starts_with(&entry.path_prefix) {
-            return Err(format!("path must start with {}", entry.path_prefix));
-        }
         let mut url = url::Url::parse(&format!(
             "{}{}",
             entry.base.as_str().trim_end_matches('/'),
             path
         ))
         .map_err(|e| format!("path: {e}"))?;
-        // 組み立てたURLが、サイトの`path_prefix`の下のままか
+        // 組み立てたURLが、サイトの`path_prefix`の下のままか。`path_prefix`は
+        // URLのパーサーが作る形にそろえてあるので、組み立てた後のパスと比べる
+        if url.origin() != entry.base.origin() {
+            return Err(format!(
+                "path must stay under {} of the site",
+                entry.path_prefix
+            ));
+        }
         let prefix = format!(
             "{}{}",
             entry.base.path().trim_end_matches('/'),
             entry.path_prefix
         );
-        if url.origin() != entry.base.origin() || !url.path().starts_with(&prefix) {
-            return Err(format!(
-                "path must stay under {} of the site",
-                entry.path_prefix
-            ));
+        if !url.path().starts_with(&prefix) {
+            return Err(format!("path must start with {}", entry.path_prefix));
         }
         match params.get("query") {
             None | Some(Value::Null) => {}
@@ -655,6 +673,9 @@ pub(crate) mod tests {
         assert!(e.contains("api-site-keyring set none"), "{e}");
         let e = check(&plugin(&["blog", "blog"]), &sites).unwrap_err();
         assert!(e.contains("written twice"), "{e}");
+        // `MCP_RS_API_SITES`の区切りと区別できない名前
+        let e = check(&plugin(&["blog,shop"]), &sites).unwrap_err();
+        assert!(e.contains("comma"), "{e}");
         // どの文にも、APIキーを出さない
         for name in ["other", "plain", "missing"] {
             let e = check(&plugin(&[name]), &sites).unwrap_err();
@@ -739,6 +760,39 @@ pub(crate) mod tests {
         assert_eq!(path_prefix(Some(" /api/v1/ ")).unwrap(), "/api/v1/");
         assert!(path_prefix(Some("api")).is_err());
         assert!(path_prefix(Some("/a/../b")).is_err());
+        // 末尾の`/`を補うと、長さの上限を超える
+        assert!(path_prefix(Some(&format!("/{}", "a".repeat(2047)))).is_err());
+        // 補っても上限の内なら使える
+        assert!(path_prefix(Some(&format!("/{}", "a".repeat(2046)))).is_ok());
+    }
+
+    #[test]
+    fn test_rejects_url_with_password() {
+        let store = store_with_key("blog", "https://example.microcms.io");
+        let sites = ApiSites::from_sites(
+            &[(
+                "blog",
+                site_config("https://:pw@example.microcms.io", "blog"),
+            )],
+            &store,
+        );
+        let e = check(&plugin(&["blog"]), &sites).unwrap_err();
+        assert!(e.contains("password"), "{e}");
+        assert!(!e.contains("pw@"), "{e}");
+    }
+
+    #[test]
+    fn test_compares_encoded_path_prefix() {
+        let api = microcms(Some("/api/{draft}/"));
+        assert_eq!(api.sites["blog"].resolved.path_prefix, "/api/%7Bdraft%7D/");
+        for path in ["/api/{draft}/blogs", "/api/%7Bdraft%7D/blogs"] {
+            let request = parse(&api, json!({ "method": "GET", "path": path })).unwrap();
+            assert_eq!(
+                request.url.as_str(),
+                "https://example.microcms.io/api/%7Bdraft%7D/blogs"
+            );
+        }
+        assert!(parse(&api, json!({ "method": "GET", "path": "/api/draft/blogs" })).is_err());
     }
 
     #[test]
