@@ -21,6 +21,11 @@ use crate::mcp::{
 /// ツールの引数で、サイトを選ぶ名前
 pub const SITE_ARGUMENT: &str = "site";
 
+/// 記事を写す呼び出しを、動いているものと待っているものを合わせて、いくつまで
+/// 受け付けるか。超えたら断る（待つものが増え続けないように。PR #900の
+/// レビュー）
+const MAX_PENDING_COPIES: usize = 4;
+
 /// 複数のWordPressのサイト。最初のサイトが既定
 pub struct WordPressSites {
     sites: Vec<(String, Arc<dyn McpHandler>)>,
@@ -31,6 +36,8 @@ pub struct WordPressSites {
     /// 作るまでの間に、ほかの呼び出しが同じ記事を作らないように（PR #900の
     /// レビュー）
     copy_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 受け付けた、記事を写す呼び出しの枠（`MAX_PENDING_COPIES`）
+    copy_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl WordPressSites {
@@ -42,6 +49,7 @@ impl WordPressSites {
             sites,
             wordpress: None,
             copy_lock: Arc::default(),
+            copy_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_COPIES)),
         }
     }
 
@@ -57,6 +65,7 @@ impl WordPressSites {
                 .collect(),
             wordpress: Some(wordpress),
             copy_lock: Arc::default(),
+            copy_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_COPIES)),
         }
     }
 
@@ -107,11 +116,23 @@ impl WordPressSites {
                 "from_site and to_site must be different sites".to_string(),
             ));
         }
-        let source_id = args.get("post_id").map(|v| v.to_string());
+        // 監査ログには、正しい投稿のIDだけを書く（誤って渡された値を
+        // 残さないように。PR #900のレビュー）
+        let source_id = args
+            .get("post_id")
+            .and_then(|v| v.as_u64())
+            .filter(|id| *id > 0)
+            .map(|id| id.to_string());
         let arguments: std::collections::HashMap<String, serde_json::Value> =
             args.into_iter().collect();
+        let slot = Arc::clone(&self.copy_slots).try_acquire_owned().map_err(|_| {
+            McpError::Other(format!(
+                "{MAX_PENDING_COPIES} copies are already running or waiting; try again after they finish"
+            ))
+        })?;
         let lock = Arc::clone(&self.copy_lock);
         let task = async move {
+            let _slot = slot;
             let _one_at_a_time = lock.lock().await;
             let mut new_id = None;
             let result = async {
@@ -742,9 +763,13 @@ password = \"p\"
     }
 
     fn wordpress_handler() -> Arc<WordPressHandler> {
+        wordpress_handler_at("https://example.invalid")
+    }
+
+    /// どのテストも、このホストへは送らない（`.invalid`を使う）
+    fn wordpress_handler_at(url: &str) -> Arc<WordPressHandler> {
         let config = crate::config::WordPressConfig {
-            // どのテストも、このホストへは送らない
-            url: "https://example.invalid".to_string(),
+            url: url.to_string(),
             username: "test".to_string(),
             password: "test".to_string(),
             enabled: Some(true),
@@ -790,6 +815,41 @@ password = \"p\"
         )]);
         assert!(copy_tool(one.list_tools().await.unwrap()).is_none());
         assert!(copy_tool(sites().list_tools().await.unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_copy_is_refused_when_too_many_are_pending() {
+        let sites = WordPressSites::from_wordpress_handlers(vec![
+            (
+                "staging".to_string(),
+                wordpress_handler_at("https://staging.invalid"),
+            ),
+            (
+                "production".to_string(),
+                wordpress_handler_at("https://production.invalid"),
+            ),
+        ]);
+        let _all = Arc::clone(&sites.copy_slots)
+            .try_acquire_many_owned(MAX_PENDING_COPIES as u32)
+            .unwrap();
+        let error = sites
+            .call_tool(ToolCallParams {
+                name: COPY_TOOL_NAME.to_string(),
+                arguments: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "from_site": "staging", "to_site": "production", "post_id": 1
+                    }))
+                    .unwrap(),
+                ),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("copies are already running or waiting"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

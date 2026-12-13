@@ -130,23 +130,27 @@ pub(crate) struct CopyReport {
     pub lines: Vec<String>,
 }
 
-/// 上げ直したメディア（写す元のURL → 写す先のID・URL）
-type Rehosted = HashMap<String, (u64, String)>;
+/// 上げ直したメディア（写す元のURL → 写す先のID・URL）。URLは、応答に
+/// 無ければ`None`（本文は書き換えず、アイキャッチにはIDを使う。PR #900の
+/// レビュー）
+type Rehosted = HashMap<String, (u64, Option<String>)>;
 
 /// この呼び出しで、写す先に作ったもの。途中で失敗したとき、エラーに添えて
 /// 知らせる（PR #900のレビュー）
 #[derive(Debug, Default)]
 struct Created {
-    /// 作ったカテゴリー・タグ（種類と名前、分かればID）
+    /// 作ったカテゴリー・タグ（種類と名前とID）
     terms: Vec<String>,
+    /// 作ったかもしれないが、IDが返らず確かめられないカテゴリー・タグ
+    unconfirmed_terms: Vec<String>,
     /// 上げたメディアのID
     media: Vec<u64>,
 }
 
 impl Created {
     /// 失敗のエラーに、作ったものと、確かめ方を添える
-    fn error(&self, error: McpError, to_name: &str) -> McpError {
-        if self.terms.is_empty() && self.media.is_empty() {
+    fn error(&self, error: McpError, to_name: &str, options: &CopyOptions) -> McpError {
+        if self.terms.is_empty() && self.unconfirmed_terms.is_empty() && self.media.is_empty() {
             return error;
         }
         let mut text = error.to_string();
@@ -156,14 +160,32 @@ impl Created {
                 self.terms.join(", ")
             ));
         }
+        if !self.unconfirmed_terms.is_empty() {
+            text.push_str(&format!(
+                ". '{to_name}' answered without an ID for {}, so they may have been created: check with get_terms on '{to_name}'",
+                self.unconfirmed_terms.join(", ")
+            ));
+        }
         if !self.media.is_empty() {
             text.push_str(&format!(
-                ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_media, check on '{to_name}' whether a post was created and uses them (get_posts with site '{to_name}')",
-                join_ids(&self.media)
+                ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_media, {}",
+                join_ids(&self.media),
+                check_for_copy(to_name, options)
             ));
         }
         McpError::ExternalApi(text)
     }
+}
+
+/// 写す先に記事ができたかの確かめ方。既定の写しは下書きで、`get_posts`は
+/// `status`が無ければ公開済みだけを返すので、写したときの`post_type`・
+/// `status`を添える（PR #900のレビュー）
+fn check_for_copy(to_name: &str, options: &CopyOptions) -> String {
+    format!(
+        "check whether the {kind} was created on '{to_name}' and which media it uses: get_posts with site '{to_name}', post_type '{kind}' and status '{status}', then get_post on a match",
+        kind = options.post_type,
+        status = options.status
+    )
 }
 
 impl WordPressHandler {
@@ -265,7 +287,7 @@ impl WordPressHandler {
                     &mut created,
                 )
                 .await
-                .map_err(|e| created.error(e, to_name))?;
+                .map_err(|e| created.error(e, to_name, options))?;
             let tags = self
                 .copy_terms(
                     target,
@@ -277,7 +299,7 @@ impl WordPressHandler {
                     &mut created,
                 )
                 .await
-                .map_err(|e| created.error(e, to_name))?;
+                .map_err(|e| created.error(e, to_name, options))?;
             (categories, tags)
         } else {
             (None, None)
@@ -312,16 +334,18 @@ impl WordPressHandler {
                 ..Default::default()
             })
             .await
-            .map_err(|e| created.error(e, to_name))?;
+            .map_err(|e| created.error(e, to_name, options))?;
 
         // IDの無い応答は、作られたかどうかが分からない（PR #900のレビュー）
         let Some(new_id) = post_created.id.filter(|id| *id > 0) else {
             return Err(created.error(
                 McpError::ExternalApi(format!(
-                    "'{to_name}' answered without the ID of the new {}, so mcp-rs cannot tell whether it was created. Check on '{to_name}' (get_posts with site '{to_name}') before copying again",
-                    options.post_type
+                    "'{to_name}' answered without the ID of the new {}, so mcp-rs cannot tell whether it was created. Before copying again, {}",
+                    options.post_type,
+                    check_for_copy(to_name, options)
                 )),
                 to_name,
+                options,
             ));
         };
         report.new_post_id = Some(new_id);
@@ -412,8 +436,8 @@ impl WordPressHandler {
                     }
                     None => {
                         created
-                            .terms
-                            .push(format!("{} '{name}' (ID unknown)", kind.singular()));
+                            .unconfirmed_terms
+                            .push(format!("{} '{name}'", kind.singular()));
                         unassigned.push(name);
                     }
                 }
@@ -497,14 +521,18 @@ impl WordPressHandler {
                 skipped += 1;
                 continue;
             }
-            if let Err(e) = self.rehost_one(target, url, rehosted, created).await {
-                failed.push(format!("{url} ({e})"));
+            match self.rehost_one(target, url, rehosted, created).await {
+                Ok(id) if rehosted.get(*url).is_some_and(|(_, u)| u.is_none()) => failed.push(
+                    format!("{url} (the target site answered without the file URL of media {id})"),
+                ),
+                Ok(_) => {}
+                Err(e) => failed.push(format!("{url} ({e})")),
             }
         }
-        if !rehosted.is_empty() {
+        let uploaded = rehosted.values().filter(|(_, u)| u.is_some()).count();
+        if uploaded > 0 {
             report.lines.push(format!(
-                "Images uploaded again to the target site: {}",
-                rehosted.len()
+                "Images uploaded again to the target site: {uploaded}"
             ));
         }
         if !failed.is_empty() {
@@ -525,10 +553,11 @@ impl WordPressHandler {
         let mut by_id: HashMap<u64, Vec<Option<u64>>> = HashMap::new();
         for image in &ours {
             if let Some(old) = image.media_id {
-                by_id
-                    .entry(old)
-                    .or_default()
-                    .push(rehosted.get(&image.url).map(|(new, _)| *new));
+                by_id.entry(old).or_default().push(
+                    rehosted
+                        .get(&image.url)
+                        .and_then(|(new, url)| url.as_ref().map(|_| *new)),
+                );
             }
         }
         let ids: HashMap<u64, u64> = by_id
@@ -542,7 +571,7 @@ impl WordPressHandler {
             .collect();
         let urls: HashMap<String, String> = rehosted
             .iter()
-            .map(|(old, (_, new))| (old.clone(), new.clone()))
+            .filter_map(|(old, (_, new))| Some((old.clone(), new.clone()?)))
             .collect();
         rewrite_images(content, &urls, &ids)
     }
@@ -613,8 +642,8 @@ impl WordPressHandler {
         }
         let (bytes, filename, mime_type) = self.download_site_file(url).await?;
         let media = target.upload_media(&bytes, &filename, mime_type).await?;
-        // IDとファイルのURLの両方が分かったときだけ、上げ直せたとする
-        // （PR #900のレビュー）。IDだけ分かれば、後で消せるよう知らせる
+        // IDが無ければ、上げ直せたとしない（PR #900のレビュー）。URLが無ければ
+        // IDだけを覚え、本文は書き換えない（アイキャッチには、そのIDを使う）
         let Some(id) = media.id.filter(|id| *id > 0) else {
             return Err(McpError::ExternalApi(
                 "the target site answered without the media ID; it may have been uploaded"
@@ -622,11 +651,7 @@ impl WordPressHandler {
             ));
         };
         created.media.push(id);
-        let Some(new_url) = media.source_url.filter(|u| !u.is_empty()) else {
-            return Err(McpError::ExternalApi(format!(
-                "the target site answered without the file URL of media {id}"
-            )));
-        };
+        let new_url = media.source_url.filter(|u| !u.is_empty());
         rehosted.insert(url.to_string(), (id, new_url));
         Ok(id)
     }
@@ -721,6 +746,16 @@ pub(super) fn content_images(content: &str) -> Vec<ContentImage> {
         .collect()
 }
 
+/// HTMLの属性値に入れる文字列をエスケープする
+fn escape_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// 本文の画像のURLとメディアのIDを書き換える。URLは、`src`・`href`の値が
 /// 上げ直したURLと同じものだけを、1回で書き換える（一部が同じURL・書き換えた
 /// 後の値は、書き換えない。PR #900のレビュー）。IDは、`wp-image-N`と、
@@ -741,7 +776,8 @@ pub(super) fn rewrite_images(
             _ => return c[0].to_string(),
         };
         match urls.get(&value.replace("&amp;", "&")) {
-            Some(new) => format!("{}{quote}{}{quote}", &c[1], new.replace('&', "&amp;")),
+            // 属性値として、引用符もエスケープする（PR #900のレビュー）
+            Some(new) => format!("{}{quote}{}{quote}", &c[1], escape_attribute(new)),
             None => c[0].to_string(),
         }
     });
@@ -1153,9 +1189,95 @@ mod tests {
             error.contains("Media uploaded to 'production' for this copy were kept: IDs 50"),
             "{error}"
         );
+        // 下書きも見つかるよう、写したときのpost_type・statusを添える
         assert!(
-            error.contains("check on 'production' whether a post was created"),
+            error.contains("get_posts with site 'production', post_type 'post' and status 'draft'"),
             "{error}"
+        );
+    }
+
+    /// 写す先の応答にファイルのURLが無いメディアは、本文は書き換えないが、
+    /// アイキャッチにはそのIDを使い、同じファイルを2回上げない（PR #900の
+    /// レビュー）
+    #[tokio::test]
+    async fn test_upload_without_a_url_is_still_used_as_the_featured_image() {
+        let source = source_site_with("<img src=\"{base_url}/wp-content/uploads/feat.gif\">").await;
+        let mut routes = target_routes("[]");
+        routes[5].1 = r#"{"id":50,"status":"inherit"}"#.to_string();
+        let (target_base, captured) = spawn_routing_capturing_server(routes).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let report = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap();
+        let text = report.lines.join("\n");
+        assert!(text.contains("without the file URL of media 50"), "{text}");
+        assert!(
+            text.contains("Featured image: uploaded again as media 50"),
+            "{text}"
+        );
+        let requests = captured.lock().await;
+        let uploads = requests
+            .iter()
+            .filter(|(request, _)| request == "POST /wp-json/wp/v2/media")
+            .count();
+        assert_eq!(uploads, 1);
+        let (_, body) = requests
+            .iter()
+            .find(|(request, _)| request == "POST /wp-json/wp/v2/posts")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["featured_media"], 50);
+        let content = body["content"].as_str().unwrap();
+        assert!(
+            content.contains("/wp-content/uploads/feat.gif"),
+            "{content}"
+        );
+        assert!(!content.contains("target.example"), "{content}");
+    }
+
+    /// IDが返らなかったタームは、作ったものと分けて、確かめ方を添える
+    #[test]
+    fn test_error_separates_unconfirmed_terms() {
+        let created = Created {
+            terms: vec!["category 'News' (ID 3)".to_string()],
+            unconfirmed_terms: vec!["tag 'rust'".to_string()],
+            media: Vec::new(),
+        };
+        let error = created
+            .error(
+                McpError::ExternalApi("boom".to_string()),
+                "production",
+                &options(),
+            )
+            .to_string();
+        assert!(
+            error.contains("were kept: category 'News' (ID 3)."),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "without an ID for tag 'rust', so they may have been created: check with get_terms"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_rewritten_url_is_escaped_for_the_attribute() {
+        let urls = HashMap::from([(
+            "https://a.example/cat.jpg".to_string(),
+            "https://b.example/O'Neil&cat.jpg".to_string(),
+        )]);
+        let rewritten = rewrite_images(
+            "<img src='https://a.example/cat.jpg'>",
+            &urls,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            rewritten,
+            "<img src='https://b.example/O&#39;Neil&amp;cat.jpg'>"
         );
     }
 
