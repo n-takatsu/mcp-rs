@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ツールはエラーを返し、`mcp_rs_status`に出す。`mcp-rs check`は、無い・
     ほかのURLやヘッダーのためのキーを知らせる（`--offline`でも）。
     `mcp-rs uninstall`は、この項目も消すかを聞く
+  - 改善の候補は、Lighthouse 12までの`opportunity`（`overallSavingsMs`）と、
+    Lighthouse 13の`*-insight`（指標ごとの`metricSavings`）の両方を読む
+  - `api-site-keyring set`の問いと、保存した後の案内に、PageSpeed Insightsの
+    URL・ヘッダーと`[pagespeed]`を出す。文書に、Google CloudでのAPIキーの
+    作り方を書いた
   - キーが無いときの、全員で分け合う回数の枠を超えた（429）ときは、キーの
     入れ方を案内する。Googleに届かないときは、そう知らせる（WordPressの
     ツールには影響しない。Googleへは、ツールを呼んだときだけつなぐ）

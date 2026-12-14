@@ -646,7 +646,7 @@ The result has:
 - **Performance score**: 0 to 100
 - **Lab data**: Largest Contentful Paint (LCP), Cumulative Layout Shift (CLS), Total Blocking Time (TBT), First Contentful Paint (FCP) and Speed Index, from one page load by Google
 - **Field data**: LCP, Interaction to Next Paint (INP), CLS and FCP from real Chrome users over the last 28 days (the 75th percentile, rated `FAST`, `AVERAGE` or `SLOW`), when the page (or, failing that, the whole site) has enough visits. Otherwise the result says there is no field data. INP is measured only from real users, so it is not in the lab data
-- **Opportunities**: up to 5 improvements with the largest estimated savings
+- **Opportunities**: up to 5 improvements with the largest estimated savings. From Lighthouse 13, Google reports most of them as insights with the savings for each metric (such as `LCP 1.5 s, FCP 300 ms`); they are ordered by the largest of these
 
 ```
 PageSpeed Insights for https://example.com/hello/ (mobile)
@@ -666,13 +666,20 @@ Opportunities (estimated savings):
 - Serve images in next-gen formats: 650 ms
 ```
 
-**API key.** Without an API key, Google allows only a small number of requests, shared by everyone who calls the API without a key, so a measurement may fail with "too many requests (429)". To use your own quota, create an API key for the PageSpeed Insights API in the [Google Cloud console](https://console.cloud.google.com/apis/library/pagespeedonline.googleapis.com), and store it in the OS credential store with the same command as the [API keys of plugins](../plugins/#using-another-sites-api-without-giving-the-plugin-its-key):
+**API key.** Without an API key, Google allows only a small number of requests, shared by everyone who calls the API without a key, so a measurement often fails with "too many requests (429)". The API is free with a key (25,000 requests a day for each project, without a billing account). To create one in the [Google Cloud console](https://console.cloud.google.com/):
+
+1. Choose or create a project at the top of the page
+2. Open **APIs & Services** > **Library**, search for **PageSpeed Insights API**, and choose **Enable**
+3. Open **APIs & Services** > **Credentials** in the left menu, choose **+ Create credentials** at the top, and choose **API key** from the list. If a page asks which kind of data you access ("User data" or "Application data"), you are in the wizard instead: cancel it, since both choices create an OAuth client or a service account, not an API key
+4. Give the key a name (such as `mcp-rs PageSpeed`). Under **API restrictions**, choose only **PageSpeed Insights API** (if it is not in the list, enable it first, step 2). Leave **Application restrictions** at **None**: mcp-rs sends the requests from your computer, so website restrictions do not apply, and an IP address restriction stops working when your address changes. Choose **Create** and copy the key
+
+Store it in the OS credential store with the same command as the [API keys of plugins](../plugins/#using-another-sites-api-without-giving-the-plugin-its-key). It asks three questions in this order; type the URL and the header name, since pressing Enter alone at the header name uses `Authorization`, which Google does not accept:
 
 ```sh
 mcp-rs api-site-keyring set pagespeed
-# URL:    https://www.googleapis.com
-# Header: X-Goog-Api-Key
-# Value:  the API key (not shown while typing)
+# API URL:      https://www.googleapis.com
+# Header name:  X-Goog-Api-Key
+# Header value: the API key (not shown while typing)
 ```
 
 Then name the entry in the config file, and restart mcp-rs:

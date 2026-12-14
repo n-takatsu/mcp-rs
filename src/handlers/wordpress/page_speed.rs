@@ -109,10 +109,11 @@ pub fn load_page_speed_key(store: &dyn SecretStore, name: &str) -> Result<Secret
         .header
         .eq_ignore_ascii_case(PAGESPEED_KEY_HEADER)
     {
+        // ヘッダー名の行にキーを貼ったかもしれないので、知らない名前は出さない
         return Err(format!(
-            "the keyring entry '{}' is for the header {}, not {PAGESPEED_KEY_HEADER}. Store the PageSpeed Insights API key again with `mcp-rs api-site-keyring set {}` (URL {PAGESPEED_API_ORIGIN}, header {PAGESPEED_KEY_HEADER})",
+            "the keyring entry '{}' is for {}, not the {PAGESPEED_KEY_HEADER} header. Store the PageSpeed Insights API key again with `mcp-rs api-site-keyring set {}` (URL {PAGESPEED_API_ORIGIN}, header {PAGESPEED_KEY_HEADER})",
             name.trim(),
-            credentials.header,
+            crate::security::api_site_keyring_tool::shown_header(&credentials.header),
             name.trim()
         ));
     }
@@ -406,27 +407,52 @@ fn summarize(page: &url::Url, strategy: &str, result: &serde_json::Value) -> Str
     // 改善の候補（見込みの短縮の大きい順）
     let mut opportunities: Vec<(f64, String)> = audits
         .as_object()
-        .map(|audits| {
-            audits
-                .values()
-                .filter(|audit| audit["details"]["type"].as_str() == Some("opportunity"))
-                .filter_map(|audit| {
-                    let savings = audit["details"]["overallSavingsMs"].as_f64()?;
-                    let title = audit["title"].as_str()?;
-                    (savings > 0.0).then(|| (savings, squeeze(title)))
-                })
-                .collect()
-        })
+        .map(|audits| audits.values().filter_map(opportunity).collect())
         .unwrap_or_default();
     opportunities.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     if !opportunities.is_empty() {
         lines.push(String::new());
         lines.push("Opportunities (estimated savings):".to_string());
-        for (savings, title) in opportunities.into_iter().take(MAX_OPPORTUNITIES) {
-            lines.push(format!("- {title}: {}", format_ms(savings)));
+        for (_, line) in opportunities.into_iter().take(MAX_OPPORTUNITIES) {
+            lines.push(format!("- {line}"));
         }
     }
     lines.join("\n")
+}
+
+/// 1つの監査が改善の候補なら、（並べる順に使う短縮のミリ秒, 表示の行）。
+/// Lighthouse 12までの`opportunity`は`details.overallSavingsMs`で、
+/// Lighthouse 13の`*-insight`は、指標ごとの`metricSavings`で短縮の見込みを
+/// 示す（PR #905のレビュー）。満点（`score`が1）の監査は候補にしない
+fn opportunity(audit: &serde_json::Value) -> Option<(f64, String)> {
+    if audit["score"].as_f64().is_some_and(|score| score >= 1.0) {
+        return None;
+    }
+    let title = squeeze(audit["title"].as_str()?);
+    if audit["details"]["type"].as_str() == Some("opportunity") {
+        if let Some(savings) = audit["details"]["overallSavingsMs"]
+            .as_f64()
+            .filter(|s| *s > 0.0)
+        {
+            return Some((savings, format!("{title}: {}", format_ms(savings))));
+        }
+    }
+    // 時間の指標（ミリ秒）だけを読む。CLSは単位が違うので、並べる順には使わない
+    let metrics = audit["metricSavings"].as_object()?;
+    let savings: Vec<(&str, f64)> = ["LCP", "FCP", "TBT", "INP"]
+        .into_iter()
+        .filter_map(|key| Some((key, metrics.get(key)?.as_f64().filter(|s| *s > 0.0)?)))
+        .collect();
+    let largest = savings.iter().map(|(_, s)| *s).fold(0.0, f64::max);
+    if largest <= 0.0 {
+        return None;
+    }
+    let shown = savings
+        .iter()
+        .map(|(key, s)| format!("{key} {}", format_ms(*s)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((largest, format!("{title}: {shown}")))
 }
 
 /// 続く空白（改行・ノーブレークスペースを含む）を1つにまとめる
@@ -569,6 +595,59 @@ mod tests {
              - Enable text compression: 300 ms\n\
              - Defer offscreen images: 200 ms\n\
              - Minify CSS: 100 ms"
+        );
+    }
+
+    /// Lighthouse 13の`*-insight`は、`metricSavings`で短縮の見込みを示す
+    /// （PR #905のレビュー）
+    #[test]
+    fn test_summarize_reads_lighthouse_13_insights() {
+        let result = serde_json::json!({
+            "lighthouseResult": {
+                "categories": {"performance": {"score": 0.5}},
+                "audits": {
+                    "image-delivery-insight": {
+                        "title": "Improve image delivery",
+                        "score": 0,
+                        "metricSavings": {"LCP": 1500, "FCP": 0},
+                        "details": {"type": "table"}
+                    },
+                    "cache-insight": {
+                        "title": "Use efficient cache lifetimes",
+                        "score": 0.5,
+                        "metricSavings": {"LCP": 300, "FCP": 250},
+                        "details": {"type": "table"}
+                    },
+                    // CLSだけの候補は、並べる時間が無いので出さない
+                    "cls-culprits-insight": {
+                        "title": "Layout shift culprits",
+                        "score": 0,
+                        "metricSavings": {"CLS": 0.2}
+                    },
+                    // 満点の監査は候補にしない
+                    "document-latency-insight": {
+                        "title": "Document request latency",
+                        "score": 1,
+                        "metricSavings": {"LCP": 50}
+                    },
+                    // Lighthouse 12までの形も読む
+                    "unused-javascript": {
+                        "title": "Reduce unused JavaScript",
+                        "details": {"type": "opportunity", "overallSavingsMs": 600}
+                    }
+                }
+            }
+        });
+        let text = summarize(&page(), "mobile", &result);
+        let opportunities = text
+            .split("Opportunities (estimated savings):\n")
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            opportunities,
+            "- Improve image delivery: LCP 1.5 s\n\
+             - Reduce unused JavaScript: 600 ms\n\
+             - Use efficient cache lifetimes: LCP 300 ms, FCP 250 ms"
         );
     }
 
@@ -731,8 +810,18 @@ mod tests {
         // ほかのヘッダーのための項目
         let store = store_with("pagespeed", "https://www.googleapis.com", "Authorization");
         let error = load_page_speed_key(&store, "pagespeed").unwrap_err();
-        assert!(error.contains("not X-Goog-Api-Key"), "{error}");
+        assert!(
+            error.contains("the Authorization header, not the X-Goog-Api-Key header"),
+            "{error}"
+        );
         assert!(!error.contains("test-psi-key"), "{error}");
+
+        // ヘッダー名の行にキーを貼った項目。その名前は出さない
+        let pasted = "AIzaSyExampleKeyPastedAsHeader";
+        let store = store_with("pagespeed", "https://www.googleapis.com", pasted);
+        let error = load_page_speed_key(&store, "pagespeed").unwrap_err();
+        assert!(!error.contains(pasted), "{error}");
+        assert!(error.contains("custom header"), "{error}");
 
         // 項目が無い
         let error = load_page_speed_key(&MemoryStore::default(), "pagespeed").unwrap_err();
