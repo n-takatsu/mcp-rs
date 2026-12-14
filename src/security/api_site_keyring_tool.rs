@@ -163,6 +163,8 @@ const KNOWN_HEADERS: &[&str] = &[
     "API-KEY",
     "X-AUTH-TOKEN",
     "X-ACCESS-TOKEN",
+    // PageSpeed InsightsのAPIキー（#838）
+    "X-Goog-Api-Key",
 ];
 
 /// 表示するヘッダーの名前。よく使われる名前でなければ、名前を出さない

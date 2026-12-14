@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ツール`measure_page_speed`で、設定したWordPressのサイトの公開したページの
+  表示の速さを、Google PageSpeed Insights（API v5）で測り、要点だけを返す
+  （#838）。性能の点数（0〜100）、ラボの指標（LCP・CLS・TBT・FCP・Speed
+  Index）、実際の利用者のデータ（LCP・INP・CLS・FCPと、FAST・AVERAGE・SLOWの
+  評価。無ければ、そう書く）、見込みの短縮の大きい改善の候補を5つまで
+  - `url`（完全なURLか、サイトのURLからの相対のパス。省けばトップページ）と
+    `strategy`（`mobile`（既定）・`desktop`）。サイトのURLと同じスキーム・
+    ホスト・ポートで、パスがサイトのパスの下のURLだけを測る。ほかは、送る前に
+    断る。ページのURLはGoogleへ送り、Googleはログインせずにページを読むので、
+    下書きは測れない
+  - APIキーは任意。`mcp-rs api-site-keyring set pagespeed`（URL
+    `https://www.googleapis.com`、ヘッダー`X-Goog-Api-Key`）で入れ、設定
+    ファイルの新しい`[pagespeed]`の`keyring`で名前を書く。キーはヘッダーで
+    送り、URLには入れない。起動のときに読めなければ、キー無しには切り替えず、
+    ツールはエラーを返し、`mcp_rs_status`に出す。`mcp-rs check`は、無い・
+    ほかのURLやヘッダーのためのキーを知らせる（`--offline`でも）。
+    `mcp-rs uninstall`は、この項目も消すかを聞く
+  - キーが無いときの、全員で分け合う回数の枠を超えた（429）ときは、キーの
+    入れ方を案内する。Googleに届かないときは、そう知らせる（WordPressの
+    ツールには影響しない。Googleへは、ツールを呼んだときだけつなぐ）
 - microCMSのプラグインを足した（#841。`plugins/microcms`、本体とは別の
   パッケージ）。上の`api_sites`の仕組みを使い、APIキーを持たずに、本体を
   通してmicroCMSのAPIを使う

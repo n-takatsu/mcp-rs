@@ -159,7 +159,7 @@ mcp-rs api-site-keyring set blog
 # Header value: (hidden)
 ```
 
-For a bearer token, use the header `Authorization` and write the value as `Bearer <token>`. `mcp-rs api-site-keyring show blog` prints the URL and the header (not the value), and `delete` removes the entry. `set` and `show` print the header name only for common names (`Authorization`, `X-MICROCMS-API-KEY`, `X-API-KEY`, `API-KEY`, `X-AUTH-TOKEN`, `X-ACCESS-TOKEN`); for another name they print only its length, in case a key was entered on the header-name line by mistake. Headers that mcp-rs sets itself or that change how the request is sent (such as `Host`, `Content-Type`, `Content-Length`, `Accept` or `Proxy-Authorization`) cannot be stored. Then write the site in the config file, and name it in the plugin's `api_sites`:
+For a bearer token, use the header `Authorization` and write the value as `Bearer <token>`. `mcp-rs api-site-keyring show blog` prints the URL and the header (not the value), and `delete` removes the entry. `set` and `show` print the header name only for common names (`Authorization`, `X-MICROCMS-API-KEY`, `X-API-KEY`, `API-KEY`, `X-AUTH-TOKEN`, `X-ACCESS-TOKEN`, `X-Goog-Api-Key`); for another name they print only its length, in case a key was entered on the header-name line by mistake. Headers that mcp-rs sets itself or that change how the request is sent (such as `Host`, `Content-Type`, `Content-Length`, `Accept` or `Proxy-Authorization`) cannot be stored. Then write the site in the config file, and name it in the plugin's `api_sites`:
 
 ```toml
 [api_sites.blog]
@@ -199,6 +199,7 @@ What mcp-rs enforces is the same as for WordPress sites:
 - **Audit log and rate limit**: each request is recorded in the audit log (plugin, site, method, the status, and who called the tool) and limited by the site's `rate_limit`, counted for each plugin. Of the path, the part after `path_prefix` is recorded with its first three parts as they are (such as `api/v1/blogs` when `path_prefix` is `/`), and of the parts after them, only the ones that are digits only; other parts become `*`
 - **Otherwise, what the plugin can do is limited only by the key**: it can do anything the key allows, including changing and deleting content. Use a key with only the permissions the plugin needs (microCMS lets you choose the methods and the APIs for each key)
 - Changes to `[api_sites]` and to the stored key take effect when mcp-rs restarts
+- The same command also stores the Google PageSpeed Insights API key of the WordPress tool `measure_page_speed` (`[pagespeed]`, not `[api_sites]`; see [Measuring page speed](../wordpress/#page-speed))
 
 ### The microCMS plugin
 

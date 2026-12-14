@@ -552,6 +552,13 @@ fn keyring_entries(path: &Path) -> Vec<(String, EntryKind)> {
             }
         }
     }
+    // PageSpeed InsightsのAPIキー（#838）。`api-site-keyring`で入れる
+    if let Some(name) = keyring(table.get("pagespeed")) {
+        let entry = (name, EntryKind::ApiSite);
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
     entries
 }
 
@@ -806,6 +813,26 @@ name = \"c\"
         assert_eq!(
             keyring_entries(&config),
             vec![("cms".to_string(), EntryKind::ApiSite)]
+        );
+    }
+
+    /// PageSpeed InsightsのAPIキーの項目も、消すかを聞く（#838）
+    #[test]
+    fn test_keyring_entries_include_pagespeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[api_sites.blog]\nurl = \"https://example.microcms.io\"\nkeyring = \"cms\"\n\n\
+             [pagespeed]\nkeyring = \"pagespeed\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            keyring_entries(&config),
+            vec![
+                ("cms".to_string(), EntryKind::ApiSite),
+                ("pagespeed".to_string(), EntryKind::ApiSite)
+            ]
         );
     }
 

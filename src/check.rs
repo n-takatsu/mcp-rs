@@ -257,6 +257,12 @@ pub async fn check_file(config_path: Option<&str>, offline: bool) -> Report {
     check_database(&config, offline, &mut report).await;
     let sites = crate::plugin_proxy::PluginSites::from_config(&config);
     check_plugins(&config.plugins, &sites, offline, &mut report).await;
+    // 資格情報ストアだけを見るので、`--offline`でも確かめる
+    check_pagespeed(
+        &config,
+        &crate::security::keyring_store::OsKeyring,
+        &mut report,
+    );
     check_logs(&config, &mut report);
     check_audit_log(&config, &mut report).await;
     note_unchecked(&config, &mut report);
@@ -768,6 +774,32 @@ async fn check_plugins(
     }
     if !offline {
         wait_for_plugin_cleanups(report).await;
+    }
+}
+
+/// `[pagespeed]`のAPIキー（#838）。`keyring`を書いたときだけ、資格情報
+/// ストアにあり、`https://www.googleapis.com`・`X-Goog-Api-Key`のための
+/// 項目かを確かめる
+fn check_pagespeed(
+    config: &McpConfig,
+    store: &dyn crate::security::keyring_store::SecretStore,
+    report: &mut Report,
+) {
+    const ITEM: &str = "PageSpeed Insights API key";
+    let Some(name) = config.pagespeed.as_ref().and_then(|p| p.keyring.as_deref()) else {
+        return;
+    };
+    match crate::handlers::wordpress::load_page_speed_key(store, name) {
+        Ok(_) => report.push(
+            Status::Ok,
+            ITEM,
+            format!("found in the OS credential store ('{}')", name.trim()),
+        ),
+        Err(e) => report.push(
+            Status::Error,
+            ITEM,
+            format!("{e}. measure_page_speed returns an error until it is fixed"),
+        ),
     }
 }
 
@@ -1432,5 +1464,56 @@ mod tests {
             shown.contains("with the --context and --namespace of the plugin"),
             "{shown}"
         );
+    }
+
+    /// `[pagespeed]`のAPIキーが無い・ほかのサイトのためのものなら、エラー
+    /// （#838）。書いていなければ何も出さない
+    #[test]
+    fn test_check_pagespeed() {
+        use crate::security::keyring_store::{
+            store_api_site_credentials, ApiSiteKeyringCredentials, MemoryStore,
+        };
+        let store = |url: &str| {
+            let store = MemoryStore::default();
+            store_api_site_credentials(
+                &store,
+                "pagespeed",
+                &ApiSiteKeyringCredentials {
+                    site_url: url.to_string(),
+                    header: "X-Goog-Api-Key".to_string(),
+                    value: zeroize::Zeroizing::new("test-psi-key".to_string()),
+                },
+            )
+            .unwrap();
+            store
+        };
+        let item = "PageSpeed Insights API key";
+        let mut report = Report::default();
+        check_pagespeed(&config_with(""), &MemoryStore::default(), &mut report);
+        assert!(report.find(item).is_none());
+
+        let config = config_with("[pagespeed]\nkeyring = \"pagespeed\"\n");
+        let mut report = Report::default();
+        check_pagespeed(&config, &store("https://www.googleapis.com"), &mut report);
+        assert_eq!(report.find(item).unwrap().0, Status::Ok);
+
+        let mut report = Report::default();
+        check_pagespeed(&config, &MemoryStore::default(), &mut report);
+        let (status, detail) = report.find(item).unwrap();
+        assert_eq!(status, Status::Error);
+        assert!(
+            detail.contains("api-site-keyring set pagespeed"),
+            "{detail}"
+        );
+
+        let mut report = Report::default();
+        check_pagespeed(&config, &store("https://example.microcms.io"), &mut report);
+        let (status, detail) = report.find(item).unwrap();
+        assert_eq!(status, Status::Error);
+        assert!(
+            detail.contains("not for https://www.googleapis.com"),
+            "{detail}"
+        );
+        assert!(!detail.contains("test-psi-key"), "{detail}");
     }
 }

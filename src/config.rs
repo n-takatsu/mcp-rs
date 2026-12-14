@@ -62,6 +62,10 @@ pub struct McpConfig {
     /// #841）。APIキーは資格情報ストアに置き、本体が付けて送る
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub api_sites: BTreeMap<String, ApiSiteConfig>,
+    /// ページの表示の速さを測るツール`measure_page_speed`の設定
+    /// （`[pagespeed]`、#838）。省略時は、APIキー無しで測る
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagespeed: Option<PageSpeedConfig>,
     /// 読み込んだ設定ファイルのパス（絶対パス）。監査ログの既定の書き込み先や、
     /// 相対パスの基準に使う。設定ファイルには書かない
     #[serde(skip)]
@@ -1457,6 +1461,18 @@ pub struct ApiSiteConfig {
     pub rate_limit: Option<RateLimitConfig>,
 }
 
+/// Google PageSpeed Insightsの設定（`[pagespeed]`、#838）
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageSpeedConfig {
+    /// APIキーの、資格情報ストアの項目の名前（`mcp-rs api-site-keyring set
+    /// <名前>`で、URL `https://www.googleapis.com`、ヘッダー
+    /// `X-Goog-Api-Key`として入れる）。省けば、APIキー無しで送る（Googleが
+    /// APIキー無しの呼び出しに共有する回数の枠を使う）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring: Option<String>,
+}
+
 /// 汎用のRESTツールで使ってよい、1つの名前空間（#788）
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1906,6 +1922,7 @@ impl Default for McpConfig {
             audit: None,
             database: None,
             api_sites: BTreeMap::new(),
+            pagespeed: None,
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
@@ -2811,6 +2828,7 @@ impl McpConfig {
             audit: None,
             database: None,
             api_sites: BTreeMap::new(),
+            pagespeed: None,
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
@@ -5916,5 +5934,25 @@ context = \"prod\"
         let wordpress = config.handlers.wordpress.unwrap();
         assert_eq!(wordpress.enabled, Some(true));
         assert_eq!(wordpress.url, "${WORDPRESS_URL}");
+    }
+
+    /// `[pagespeed]`を読む。知らない項目は断る（#838）
+    #[test]
+    fn test_pagespeed_config() {
+        let base = "[transport]\n[server]\n[handlers]\n";
+        let config: McpConfig = toml::from_str(base).unwrap();
+        assert!(config.pagespeed.is_none());
+        let config: McpConfig =
+            toml::from_str(&format!("{base}[pagespeed]\nkeyring = \"pagespeed\"\n")).unwrap();
+        assert_eq!(
+            config.pagespeed.unwrap().keyring.as_deref(),
+            Some("pagespeed")
+        );
+        let config: McpConfig = toml::from_str(&format!("{base}[pagespeed]\n")).unwrap();
+        assert!(config.pagespeed.unwrap().keyring.is_none());
+        let error = toml::from_str::<McpConfig>(&format!("{base}[pagespeed]\napi_key = \"x\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field"), "{error}");
     }
 }

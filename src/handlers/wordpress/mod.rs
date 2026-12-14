@@ -4,7 +4,7 @@
 //! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧
 //! - `client`: REST APIとのやりとり。`types`: REST APIの型とツールの引数の型
 //! - `posts`・`blocks`・`terms`・`comments`・`media`・`revisions`・`settings`・
-//!   `embeds`・`health`・`social_preview`: 機能ごとのツールの処理
+//!   `embeds`・`health`・`social_preview`・`page_speed`: 機能ごとのツールの処理
 //! - `listing`・`format`・`markdown`・`slug`・`upload`・`resources`: ツールが共有する道具
 
 use async_trait::async_trait;
@@ -42,6 +42,7 @@ mod listing;
 mod markdown;
 mod media;
 mod menus;
+mod page_speed;
 mod patterns;
 mod post_structure;
 mod posts;
@@ -74,6 +75,7 @@ use self::image_prep::*;
 use self::listing::*;
 use self::markdown::*;
 use self::menus::*;
+pub use self::page_speed::{load_page_speed_key, PageSpeed};
 pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
 use self::posts::*;
 use self::replace::*;
@@ -106,10 +108,10 @@ const RATE_LIMIT_CLIENT_ID: &str = "wordpress-tool-calls";
 ///   繰り返しても、追加の影響は無い
 ///
 /// どのツールも、設定したWordPressサイトとだけやり取りする（開かれた世界では
-/// ない）。
+/// ない）。ただし`measure_page_speed`は、Google PageSpeed Insightsに送る（#838）
 fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
     let base = ToolAnnotations {
-        open_world_hint: Some(false),
+        open_world_hint: Some(name == "measure_page_speed"),
         ..Default::default()
     };
     if !is_mutating_tool(name) {
@@ -462,6 +464,8 @@ pub struct WordPressHandler {
     menu_lock: Arc<tokio::sync::Mutex<()>>,
     /// カスタム投稿タイプのREST APIの場所（`rest_base`）。サイトに1回だけ聞く
     type_endpoints: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+    /// ページの表示の速さを測るツール（#838）の設定。すべてのサイトで共有する
+    page_speed: Arc<PageSpeed>,
 }
 
 // Debugトレイトでパスワードを露出しないようにカスタム実装
@@ -478,6 +482,7 @@ impl std::fmt::Debug for WordPressHandler {
             .field("audit_logger", &self.audit_logger)
             .field("upload_allowed_dirs", &self.upload_allowed_dirs)
             .field("show_upload_dirs", &self.show_upload_dirs)
+            .field("page_speed", &self.page_speed)
             .finish()
     }
 }
@@ -520,6 +525,14 @@ impl WordPressHandler {
     /// 見せることになる
     pub fn with_upload_dirs_in_errors(mut self, show: bool) -> Self {
         self.show_upload_dirs = show;
+        self
+    }
+
+    /// ページの表示の速さを測るツール（#838）の設定を差し替える。本体は、
+    /// `[pagespeed]`から作り、すべてのサイトで共有するものを渡す（既定は
+    /// APIキー無し）
+    pub fn with_page_speed(mut self, page_speed: Arc<PageSpeed>) -> Self {
+        self.page_speed = page_speed;
         self
     }
 
@@ -629,6 +642,7 @@ impl WordPressHandler {
             rest_namespaces: Arc::new(rest_namespaces),
             menu_lock: Default::default(),
             type_endpoints: Default::default(),
+            page_speed: Default::default(),
         })
     }
 
@@ -1276,7 +1290,13 @@ mod tests {
         };
         for tool in &tools {
             let a = annotations(&tool.name);
-            assert_eq!(a.open_world_hint, Some(false), "{}", tool.name);
+            // Google PageSpeed Insightsに送るツールだけ、開かれた世界（#838）
+            assert_eq!(
+                a.open_world_hint,
+                Some(tool.name == "measure_page_speed"),
+                "{}",
+                tool.name
+            );
             assert_eq!(
                 a.read_only_hint,
                 Some(!is_mutating_tool(&tool.name)),
