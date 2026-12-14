@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- microCMSのプラグインを足した（#841。`plugins/microcms`、本体とは別の
+  パッケージ）。上の`api_sites`の仕組みを使い、APIキーを持たずに、本体を
+  通してmicroCMSのAPIを使う
+  - ツールは、WordPressのツールと同じ名前にした。`get_posts`（一覧。1ページ
+    ずつ、合計付き。検索・`filters`・並べ方）、`get_post`（1つを全フィールド
+    で読む。`draft_key`で下書き）、`create_post`（いつも下書きで作る）、
+    `update_post`（与えたフィールドだけ変え、下書きとして保存する。公開中の
+    コンテンツは、公開されている内容のまま変わらない。公開終了のコンテンツは
+    microCMSが変えないが成功と答えるので、結果にそう書く）
+  - 名前は同じでも、引数はWordPressと同じではない（`post_id`は文字列等）。
+    文書に違いを書いた
+  - 変える要求が、microCMSに届いた後に失敗したかもしれないとき（成功の答えの
+    本文を読めなかった、5xx、答えを待つ間の失敗）は、作り直す前に管理画面で
+    確かめるよう、エラーに書く。ツールの呼び出しが`call_timeout_seconds`に
+    届いたときは本体のエラーになり、この案内は無い（文書に書いた）
+  - 公開と削除はしない（管理画面で確かめてから公開する）
+  - 既定のAPI・タイトルと本文のフィールドIDは、環境変数
+    （`MICROCMS_ENDPOINT`・`MICROCMS_TITLE_FIELD`・`MICROCMS_CONTENT_FIELD`）で
+    変えられる。既定は、microCMSのブログのテンプレートに合わせた
+  - CIで、`plugins/`のパッケージのfmt・clippy・テストと、`cargo audit`も行う
 - プラグインに、WordPress以外のサイトのAPI（microCMS等のヘッドレスCMS）を、
   APIキーを渡さずに使わせる仕組みを足した（#841の1つ目）。WordPressの
   `wordpress_sites`（#787）と同じ形

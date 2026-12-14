@@ -1,0 +1,16 @@
+[package]
+name = "mcp-rs-microcms"
+version = "0.1.0"
+edition = "2021"
+# mcp-rs本体と同じMSRV
+rust-version = "1.98"
+description = "An mcp-rs plugin that lists, reads, drafts and edits microCMS content through mcp-rs, without holding the API key"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/n-takatsu/mcp-rs"
+publish = false
+
+# mcp-rs本体とは別のパッケージ（本体のワークスペースには入れない）
+[workspace]
+
+[dependencies]
+serde_json = "1.0.157"
