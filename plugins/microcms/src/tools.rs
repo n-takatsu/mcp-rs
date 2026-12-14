@@ -458,16 +458,18 @@ impl Tool<'_> {
         if let Some(body) = body {
             params["body"] = body;
         }
+        let changes = method != "GET";
         let reply = self.relay.request(params).map_err(|e| {
             ToolError::Failed(match e.status {
-                // microCMSは答えた（作った・変えた）が、その本文を読めなかった
+                // microCMSは答えたが、その本文を読めなかった。実行されたかは状態による
                 Some(status) => format!(
                     "microCMS answered {status}, but mcp-rs could not read the rest of the answer: {}. {}",
                     e.message,
-                    if method == "GET" {
-                        "Try again."
-                    } else {
-                        "The request was carried out: check in microCMS's admin screen before trying again."
+                    match status {
+                        _ if !changes => "Try again.",
+                        200..=299 => "The request was carried out: check in microCMS's admin screen before trying again.",
+                        500..=599 => "It may have been carried out: check in microCMS's admin screen before trying again.",
+                        _ => "microCMS refused the request, so nothing was changed.",
                     }
                 ),
                 None if method == "GET" => {
@@ -493,6 +495,10 @@ impl Tool<'_> {
                     other => other.to_string(),
                 });
             let hint = match status {
+                // 5xxでは、microCMSが処理を終えたかは答えだけでは分からない
+                500..=599 if changes => {
+                    " The request may have been carried out: check in microCMS's admin screen before trying again."
+                }
                 401 => " Check the API key stored with `mcp-rs api-site-keyring set`.",
                 403 => " The API key may not have the permission for this in microCMS.",
                 404 => " Check post_id and endpoint (get_posts lists the IDs). A draft needs its draft_key, unless the API key may read all drafts.",
@@ -1003,6 +1009,12 @@ mod tests {
             }),
             Err("could not reach the API site 'blog'".to_string().into()),
             ok(201, json!({})),
+            // 拒まれた答えの本文を読めなかった、5xx
+            Err(RelayError {
+                message: "could not read the response".to_string(),
+                status: Some(403),
+            }),
+            ok(503, json!({ "message": "Service Unavailable" })),
         ]);
         let settings = settings();
         let e = failed(call(
@@ -1037,6 +1049,16 @@ mod tests {
         assert!(e.contains("may have been carried out"), "{e}");
         let e = failed(call("create_post", &create, &settings, &mut relay));
         assert!(e.contains("without the ID") && e.contains("admin"), "{e}");
+        let e = failed(call("create_post", &create, &settings, &mut relay));
+        assert!(
+            e.contains("403") && e.contains("nothing was changed"),
+            "{e}"
+        );
+        let e = failed(call("create_post", &create, &settings, &mut relay));
+        assert!(
+            e.contains("503") && e.contains("may have been carried out"),
+            "{e}"
+        );
     }
 
     #[test]
