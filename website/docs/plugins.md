@@ -202,16 +202,18 @@ What mcp-rs enforces is the same as for WordPress sites:
 
 ### The microCMS plugin
 
-From v0.33.0, the mcp-rs repository has a plugin for [microCMS](https://microcms.io/) that uses this: [`plugins/microcms`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/microcms). Its tools have the names of the WordPress tools of mcp-rs, so the same instructions work for both:
+From v0.33.0, the mcp-rs repository has a plugin for [microCMS](https://microcms.io/) that uses this: [`plugins/microcms`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/microcms). Its tools have the names of the WordPress tools of mcp-rs. Like every plugin tool, mcp-rs offers them as `<plugin name>__<tool>`: with the config below, `microcms__get_posts`, `microcms__get_post`, `microcms__create_post` and `microcms__update_post`.
 
-| Tool | What it does | Request to microCMS |
+| Tool (offered as `microcms__<tool>`) | What it does | Request to microCMS |
 |---|---|---|
 | `get_posts` | Lists the content of an API, one page at a time (`per_page` up to 100, `page`), with the total. `search`, `filters` (microCMS's filters, such as `category[equals]news`), `orderby` (`date`, `modified`, `created` or `title`) and `order` narrow and sort it. Each item has its ID, title and dates | `GET /api/v1/<endpoint>` |
 | `get_post` | Reads one item (`post_id`) with all of its fields. `draft_key` reads a draft | `GET /api/v1/<endpoint>/<post_id>` |
-| `create_post` | Creates an item from `title`, `content` and other `fields`, always as a draft | `POST /api/v1/<endpoint>?status=draft` |
-| `update_post` | Changes the fields given, saved as a draft: a published item stays as it is on the site until the change is published | `PATCH /api/v1/<endpoint>/<post_id>?status=draft` |
+| `create_post` | Creates an item from `title`, `content` and other `fields`, always as a draft (`status` may be given, but only as `draft`) | `POST /api/v1/<endpoint>?status=draft` |
+| `update_post` | Changes the fields given, saved as a draft: a published item stays as it is on the site until the change is published. microCMS does not change an item whose publication has ended (closed), but answers that it succeeded, so the tool's result says so | `PATCH /api/v1/<endpoint>/<post_id>?status=draft` |
 
 The plugin never publishes or deletes content: publish it in microCMS's admin screen after checking it. Every tool also takes `site` (one of the plugin's `api_sites`, optional when there is only one) and `endpoint` (the API).
+
+The names are the same as the WordPress tools, but the arguments are not all the same, so a call written for WordPress may need changes. For example, `post_id` is a string (microCMS's content ID), not a number; `get_posts` does not take `status` (which items are listed depends on the API key); and `fields` takes microCMS's field IDs. An argument a tool does not take is refused, not ignored.
 
 Build it from a clone of the repository (Rust is needed, as for mcp-rs itself):
 
@@ -227,6 +229,7 @@ Store the API key with `mcp-rs api-site-keyring set blog` (URL `https://<service
 url = "https://<service ID>.microcms.io"
 keyring = "blog"
 path_prefix = "/api/v1/"
+timeout_seconds = 20     # shorter than the plugin's call_timeout_seconds (30 by default)
 
 [[plugins]]
 name = "microcms"
@@ -239,6 +242,9 @@ api_sites = ["blog"]
 - `MICROCMS_ENDPOINT` is the API used when a tool is called without `endpoint`. `MICROCMS_TITLE_FIELD` and `MICROCMS_CONTENT_FIELD` are the field IDs of the title and the body in your API's schema (the tools' `title` and `content`). Other fields go in `fields`, by field ID
 - Give the API key in microCMS only the permissions you want the plugin to have: `GET` to list and read, `POST` to create drafts, and `PATCH` to change content. To list and read drafts without their draft keys, also allow getting all drafts. The plugin does not need `PUT` or `DELETE`
 - `get_posts` and `get_post` are marked read-only, so mcp-rs lets them send only `GET`
+- Keep the site's `timeout_seconds` shorter than the plugin's `call_timeout_seconds`, as above. If microCMS answers so slowly that the tool call reaches `call_timeout_seconds` first, mcp-rs stops the plugin, which is waiting for the answer (see [What mcp-rs enforces](#what-mcp-rs-enforces)), and the plugin's tools fail until mcp-rs restarts. With a shorter `timeout_seconds`, the slow request fails instead, and the plugin keeps running
+- A tool's result is limited by the plugin's `max_response_bytes` (1 MiB by default). An item with a very long body may exceed it in `get_post`; raise `max_response_bytes` in `[[plugins]]` if it does
+- When a request that changes content fails after it may have reached microCMS (for example, microCMS answered but the rest of the answer could not be read), the error says so: check in microCMS's admin screen before trying again, so that the draft is not created twice
 - The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
 
 ## Managing plugins from the command line

@@ -16,7 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ずつ、合計付き。検索・`filters`・並べ方）、`get_post`（1つを全フィールド
     で読む。`draft_key`で下書き）、`create_post`（いつも下書きで作る）、
     `update_post`（与えたフィールドだけ変え、下書きとして保存する。公開中の
-    コンテンツは、公開されている内容のまま変わらない）
+    コンテンツは、公開されている内容のまま変わらない。公開終了のコンテンツは
+    microCMSが変えないが成功と答えるので、結果にそう書く）
+  - 名前は同じでも、引数はWordPressと同じではない（`post_id`は文字列等）。
+    文書に違いを書いた
+  - 変える要求が、microCMSに届いた後に失敗したかもしれないときは、作り直す
+    前に管理画面で確かめるよう、エラーに書く
   - 公開と削除はしない（管理画面で確かめてから公開する）
   - 既定のAPI・タイトルと本文のフィールドIDは、環境変数
     （`MICROCMS_ENDPOINT`・`MICROCMS_TITLE_FIELD`・`MICROCMS_CONTENT_FIELD`）で

@@ -32,7 +32,26 @@ const MAX_MESSAGE_CHARS: usize = 300;
 /// Sends one request to mcp-rs (`mcp-rs/api/request`) and returns its answer
 /// (`{"status": ..., "headers": ..., "body": ...}`), or why it failed.
 pub trait Relay {
-    fn request(&mut self, params: Value) -> Result<Value, String>;
+    fn request(&mut self, params: Value) -> Result<Value, RelayError>;
+}
+
+/// Why a request through mcp-rs failed
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayError {
+    pub message: String,
+    /// The status the site answered, when mcp-rs got one but could not read
+    /// the rest of the answer (`data.status` of the error): the request was
+    /// carried out
+    pub status: Option<u64>,
+}
+
+impl From<String> for RelayError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            status: None,
+        }
+    }
 }
 
 /// The plugin's settings, from its environment (`env` of `[[plugins]]`)
@@ -237,6 +256,11 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
                         "description": format!("The body (the '{}' field), as HTML for a rich editor field", settings.content_field)
                     },
                     "fields": fields.clone(),
+                    "status": {
+                        "type": "string",
+                        "enum": ["draft"],
+                        "description": "Always 'draft' (optional): the plugin never publishes"
+                    },
                     "site": site.clone(),
                     "endpoint": endpoint.clone()
                 },
@@ -253,7 +277,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
         json!({
             "name": "update_post",
             "title": "Edit microCMS content",
-            "description": "Change fields of an existing item of a microCMS API. Only the fields given are changed. The change is saved as a draft: a published item stays as it is on the site, with the change waiting as its draft, until it is published in microCMS's admin screen. Returns the content ID and the fields changed.",
+            "description": "Change fields of an existing item of a microCMS API. Only the fields given are changed. The change is saved as a draft: a published item stays as it is on the site, with the change waiting as its draft, until it is published in microCMS's admin screen. microCMS does not change an item whose publication has ended (closed), but still answers that it succeeded. Returns the content ID and the fields given.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -434,10 +458,28 @@ impl Tool<'_> {
         if let Some(body) = body {
             params["body"] = body;
         }
-        let reply = self
-            .relay
-            .request(params)
-            .map_err(|e| ToolError::Failed(format!("mcp-rs did not send the request: {e}")))?;
+        let reply = self.relay.request(params).map_err(|e| {
+            ToolError::Failed(match e.status {
+                // microCMSは答えた（作った・変えた）が、その本文を読めなかった
+                Some(status) => format!(
+                    "microCMS answered {status}, but mcp-rs could not read the rest of the answer: {}. {}",
+                    e.message,
+                    if method == "GET" {
+                        "Try again."
+                    } else {
+                        "The request was carried out: check in microCMS's admin screen before trying again."
+                    }
+                ),
+                None if method == "GET" => {
+                    format!("The request through mcp-rs failed: {}", e.message)
+                }
+                // 送った後（応答を待つ間）に失敗したのかもしれない
+                None => format!(
+                    "The request through mcp-rs failed: {}. If it reached microCMS, it may have been carried out: check in microCMS's admin screen before trying again.",
+                    e.message
+                ),
+            })
+        })?;
         let status = reply.get("status").and_then(Value::as_u64).unwrap_or(0);
         let body = reply.get("body").cloned().unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
@@ -565,7 +607,17 @@ impl Tool<'_> {
     }
 
     fn create_post(mut self) -> Result<Value, ToolError> {
-        self.only(&["title", "content", "fields", "site", "endpoint"])?;
+        self.only(&["title", "content", "fields", "status", "site", "endpoint"])?;
+        // WordPressのcreate_postと同じ`status: "draft"`も受け取る。いつも下書き
+        if self
+            .string("status")?
+            .is_some_and(|status| status != "draft")
+        {
+            return Err(ToolError::Failed(
+                "status can only be draft: publish the content in microCMS's admin screen"
+                    .to_string(),
+            ));
+        }
         let endpoint = self.endpoint()?;
         if self.string("title")?.is_none() || self.string("content")?.is_none() {
             return Err(ToolError::Failed(
@@ -580,7 +632,16 @@ impl Tool<'_> {
             Some(json!({ "status": "draft" })),
             Some(Value::Object(body)),
         )?;
-        let id = created.get("id").cloned().unwrap_or(Value::Null);
+        // IDが無ければ、確かめられない。作ったかもしれないので、作り直す前に見てもらう
+        let Some(id) = created
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| check_name(id).is_ok())
+        else {
+            return Err(ToolError::Failed(
+                "microCMS answered that it succeeded, but without the ID of the new content. The draft may have been created: check in microCMS's admin screen before trying again.".to_string(),
+            ));
+        };
         Ok(json!({
             "id": id,
             "endpoint": endpoint,
@@ -614,6 +675,8 @@ impl Tool<'_> {
             "changed": changed,
             "status": "draft",
             "next": "Publish the change in microCMS's admin screen after checking it",
+            // microCMSは、公開終了のコンテンツを変えないが、成功と答える
+            "note": "microCMS does not change an item whose publication has ended (closed), and answers the same: if this item is closed, the change was not saved",
         }))
     }
 }
@@ -632,11 +695,11 @@ mod tests {
     /// Records the requests and answers each with the next reply
     struct FakeRelay {
         sent: Vec<Value>,
-        replies: Vec<Result<Value, String>>,
+        replies: Vec<Result<Value, RelayError>>,
     }
 
     impl FakeRelay {
-        fn new(replies: Vec<Result<Value, String>>) -> Self {
+        fn new(replies: Vec<Result<Value, RelayError>>) -> Self {
             Self {
                 sent: Vec::new(),
                 replies,
@@ -645,7 +708,7 @@ mod tests {
     }
 
     impl Relay for FakeRelay {
-        fn request(&mut self, params: Value) -> Result<Value, String> {
+        fn request(&mut self, params: Value) -> Result<Value, RelayError> {
             self.sent.push(params);
             self.replies.remove(0)
         }
@@ -655,7 +718,7 @@ mod tests {
         Settings::from_env(|name| (name == SITES_ENV_VAR).then(|| "blog".to_string())).unwrap()
     }
 
-    fn ok(status: u64, body: Value) -> Result<Value, String> {
+    fn ok(status: u64, body: Value) -> Result<Value, RelayError> {
         Ok(json!({ "status": status, "headers": {}, "body": body }))
     }
 
@@ -839,6 +902,18 @@ mod tests {
         );
         assert_eq!(result["id"], "new1");
         assert_eq!(result["status"], "draft");
+
+        // WordPressと同じ`status: "draft"`も受け取り、送るのは同じ
+        let mut relay = FakeRelay::new(vec![ok(201, json!({ "id": "new2" }))]);
+        call(
+            "create_post",
+            &json!({ "title": "T", "content": "c", "status": "draft" }),
+            &settings(),
+            &mut relay,
+        )
+        .unwrap();
+        assert_eq!(relay.sent[0]["query"], json!({ "status": "draft" }));
+        assert!(relay.sent[0]["body"].get("status").is_none());
     }
 
     #[test]
@@ -887,6 +962,10 @@ mod tests {
                 "create_post",
                 json!({ "title": "T", "content": "c", "fields": [] }),
             ),
+            (
+                "create_post",
+                json!({ "title": "T", "content": "c", "status": "publish" }),
+            ),
             ("update_post", json!({ "post_id": "abc" })),
             (
                 "update_post",
@@ -913,8 +992,17 @@ mod tests {
                 401,
                 json!({ "message": "X-MICROCMS-API-KEY header is invalid." }),
             ),
-            Err("api: the site 'shop' is not one of this plugin's api_sites".to_string()),
+            Err("api: the site 'shop' is not one of this plugin's api_sites"
+                .to_string()
+                .into()),
             ok(200, json!({ "id": "abc" })),
+            // 作った後に本文を読めなかった、送った後に失敗した、IDが無い
+            Err(RelayError {
+                message: "could not read the response".to_string(),
+                status: Some(201),
+            }),
+            Err("could not reach the API site 'blog'".to_string().into()),
+            ok(201, json!({})),
         ]);
         let settings = settings();
         let e = failed(call(
@@ -935,10 +1023,20 @@ mod tests {
             &settings,
             &mut relay,
         ));
-        assert!(e.contains("mcp-rs did not send the request"), "{e}");
+        assert!(
+            e.contains("through mcp-rs failed") && !e.contains("admin"),
+            "{e}"
+        );
         // 一覧でない答え（オブジェクト形式のAPI）
         let e = failed(call("get_posts", &json!({}), &settings, &mut relay));
         assert!(e.contains("list-format"), "{e}");
+        let create = json!({ "title": "T", "content": "c" });
+        let e = failed(call("create_post", &create, &settings, &mut relay));
+        assert!(e.contains("201") && e.contains("was carried out"), "{e}");
+        let e = failed(call("create_post", &create, &settings, &mut relay));
+        assert!(e.contains("may have been carried out"), "{e}");
+        let e = failed(call("create_post", &create, &settings, &mut relay));
+        assert!(e.contains("without the ID") && e.contains("admin"), "{e}");
     }
 
     #[test]

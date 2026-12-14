@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Write};
 
 use serde_json::{json, Value};
 
-use crate::tools::{self, Relay, Settings, ToolError};
+use crate::tools::{self, Relay, RelayError, Settings, ToolError};
 
 /// The method of the requests to mcp-rs (#841)
 const REQUEST_METHOD: &str = "mcp-rs/api/request";
@@ -135,13 +135,14 @@ impl<R: BufRead, W: Write> Server<R, W> {
         if let Some(e) = relay.io_error {
             return Err(e);
         }
+        // 結果は文字列だけで返す（`structuredContent`にも入れると、同じ内容が
+        // 2回入り、mcp-rsの`max_response_bytes`に早く届くため）
         Ok(match outcome {
             Ok(result) => Ok(json!({
                 "content": [{
                     "type": "text",
                     "text": serde_json::to_string_pretty(&result).unwrap_or_default()
                 }],
-                "structuredContent": if result.is_object() { result.clone() } else { json!({ "result": result }) },
                 "isError": false
             })),
             Err(ToolError::Failed(message)) => Ok(json!({
@@ -164,22 +165,22 @@ struct ServerRelay<'a, R, W> {
 }
 
 impl<R: BufRead, W: Write> Relay for ServerRelay<'_, R, W> {
-    fn request(&mut self, mut params: Value) -> Result<Value, String> {
+    fn request(&mut self, mut params: Value) -> Result<Value, RelayError> {
         if self.io_error.is_some() {
-            return Err("the connection to mcp-rs failed".to_string());
+            return Err("the connection to mcp-rs failed".to_string().into());
         }
         match self.exchange(&mut params) {
             Ok(reply) => reply,
             Err(e) => {
                 self.io_error = Some(e);
-                Err("the connection to mcp-rs failed".to_string())
+                Err("the connection to mcp-rs failed".to_string().into())
             }
         }
     }
 }
 
 impl<R: BufRead, W: Write> ServerRelay<'_, R, W> {
-    fn exchange(&mut self, params: &mut Value) -> io::Result<Result<Value, String>> {
+    fn exchange(&mut self, params: &mut Value) -> io::Result<Result<Value, RelayError>> {
         params["requestId"] = self.call_id.clone();
         let id = format!("api-{}", self.server.next_request_id);
         self.server.next_request_id += 1;
@@ -222,7 +223,15 @@ impl<R: BufRead, W: Write> ServerRelay<'_, R, W> {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown error")
                     .to_string();
-                return Ok(Err(text));
+                // サイトの答えの状態（受け取った後に本文を読めなかったとき）
+                let status = error
+                    .get("data")
+                    .and_then(|data| data.get("status"))
+                    .and_then(Value::as_u64);
+                return Ok(Err(RelayError {
+                    message: text,
+                    status,
+                }));
             }
             return Ok(Ok(message.get("result").cloned().unwrap_or(Value::Null)));
         }
@@ -307,7 +316,9 @@ mod tests {
         assert!(out[2].get("error").is_some());
         assert_eq!(out[3]["id"], 7);
         assert_eq!(out[3]["result"]["isError"], false);
-        assert_eq!(out[3]["result"]["structuredContent"]["title"], "T");
+        assert!(out[3]["result"].get("structuredContent").is_none());
+        let text = out[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["title"], "T");
     }
 
     #[test]
@@ -324,6 +335,26 @@ mod tests {
         let text = out[1]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("read-only tool can only send GET"), "{text}");
         assert_eq!(out[2]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn test_status_of_an_unread_answer_is_kept() {
+        let out = run(&[
+            json!({ "jsonrpc": "2.0", "id": "c1", "method": "tools/call", "params": {
+                "name": "create_post", "arguments": { "title": "T", "content": "c" }
+            }}),
+            json!({ "jsonrpc": "2.0", "id": "api-1", "error": {
+                "code": -32603,
+                "message": "could not read the response of the API site 'blog'",
+                "data": { "status": 201 }
+            }}),
+        ]);
+        assert_eq!(out[1]["result"]["isError"], true);
+        let text = out[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("201") && text.contains("was carried out"),
+            "{text}"
+        );
     }
 
     #[test]
