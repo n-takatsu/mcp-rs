@@ -234,11 +234,22 @@ impl WordPressHandler {
         // パスワードで保護した記事は写さない。パスワードは写せないので、
         // 写しは誰でも読めてしまう。編集の文脈で読めなければ、本文も空になる
         // （#909）
-        // 本文の無い投稿タイプでも、抜粋で保護が分かる（PR #911のレビュー）
-        if [&post.content, &post.excerpt]
+        // 本文の無い投稿タイプでも、抜粋で保護が分かる。本文も抜粋も無い
+        // 投稿タイプは、編集の文脈で返る`password`で見る。それも無ければ
+        // （編集の文脈で読めなければ）、保護されているかが分からないので
+        // 写さない（PR #911のレビュー）
+        let password = post.extra.get("password").and_then(|p| p.as_str());
+        let protected = [&post.content, &post.excerpt]
             .iter()
             .any(|part| part.as_ref().is_some_and(|c| c.protected))
-        {
+            || password.is_some_and(|p| !p.is_empty());
+        if post.content.is_none() && post.excerpt.is_none() && password.is_none() {
+            return Err(McpError::InvalidParams(format!(
+                "{} {} on '{from_name}' was not copied: it has no content or excerpt, and whether it is password-protected could not be checked (that needs reading it with edit rights on '{from_name}')",
+                options.post_type, options.post_id
+            )));
+        }
+        if protected {
             return Err(McpError::InvalidParams(format!(
                 "{} {} on '{from_name}' is password-protected, so it was not copied: the password cannot be copied, and the copy would be readable without it. Remove the password on '{from_name}' first if the copy may be read by anyone",
                 options.post_type, options.post_id
@@ -1259,6 +1270,40 @@ mod tests {
                 .any(|(request, _)| request.starts_with("POST")),
             "{requests:?}"
         );
+    }
+
+    /// 本文も抜粋も無い投稿タイプは、`password`で保護を見る。`password`も
+    /// 無ければ、分からないので写さない（PR #911のレビュー）
+    #[tokio::test]
+    async fn test_post_without_content_or_excerpt_needs_password_field() {
+        for post in [
+            serde_json::json!({ "id": 5, "slug": "s", "status": "publish", "type": "post",
+                "title": { "rendered": "S", "raw": "S" }, "password": "pw" }),
+            serde_json::json!({ "id": 5, "slug": "s", "status": "publish", "type": "post",
+                "title": { "rendered": "S", "raw": "S" } }),
+        ] {
+            let source = source_site_from(post.clone()).await;
+            let (target_base, captured) = spawn_routing_capturing_server(target_routes("[]")).await;
+            let target = with_credentials(handler_for_local_server(target_base));
+            let error = source
+                .copy_post_to(&target, "staging", "production", &options())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("is password-protected")
+                    || error.contains("whether it is password-protected could not be checked"),
+                "{post}: {error}"
+            );
+            assert!(
+                !captured
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|(request, _)| request.starts_with("POST")),
+                "{post}"
+            );
+        }
     }
 
     /// 写す元で見つからないカテゴリー・タグのIDは、結果に書く（#909）
