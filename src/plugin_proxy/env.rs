@@ -266,25 +266,43 @@ pub(super) fn docker_cli_env() -> Vec<(String, String)> {
 }
 
 /// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
-/// 関係の無い文字まで伏せるので除く。本体が作るサイトの名前の変数
-/// （`MCP_RS_WORDPRESS_SITES`・`MCP_RS_API_SITES`）は秘密ではないので、それを
-/// 足す前の`env`を渡す（変数の名前だけでは除かない。`env`や資格情報ストアで
-/// 同じ名前に入れた値は伏せる。PR #902のレビュー）。長い順（重なる値の、長い方を
-/// 先に伏せる）
-pub(super) fn secrets_to_redact(env: &[(String, String)]) -> Arc<Vec<String>> {
+/// 関係の無い文字まで伏せるので除く。ただし、資格情報ストアの項目から読んだ値
+/// （`from_keyring`が真を返す名前の値）は、短くても伏せる（秘密として預けた値の
+/// ため。空の値は除く。#909）。`args`の値（`--token=...`は`=`の後ろも）も、
+/// 短い値を除いて伏せる（`args`にトークンを書く使い方もあるため。#909）。
+/// 本体が作るサイトの名前の変数（`MCP_RS_WORDPRESS_SITES`・`MCP_RS_API_SITES`）は
+/// 秘密ではないので、それを足す前の`env`を渡す（変数の名前だけでは除かない。
+/// `env`や資格情報ストアで同じ名前に入れた値は伏せる。PR #902のレビュー）。
+/// 長い順（重なる値の、長い方を先に伏せる）
+pub(super) fn secrets_to_redact(
+    env: &[(String, String)],
+    from_keyring: impl Fn(&str) -> bool,
+    args: &[String],
+) -> Arc<Vec<String>> {
+    let long_enough = |value: &String| value.chars().count() >= MIN_REDACTED_SECRET_CHARS;
     let mut secrets: Vec<String> = env
         .iter()
         // 改行のある値は、行ごとにも伏せる（標準エラーは1行ずつ読むため。
-        // PR #864のレビュー）
-        .flat_map(|(_, value)| {
-            std::iter::once(value.clone()).chain(
+        // PR #864のレビュー）。行は、資格情報ストアの値でも短ければ除く
+        .flat_map(|(key, value)| {
+            let whole = (!value.is_empty() && (from_keyring(key) || long_enough(value)))
+                .then(|| value.clone());
+            whole.into_iter().chain(
                 value
                     .lines()
                     .filter(|line| line.len() < value.len())
-                    .map(|line| line.trim_end_matches('\r').to_string()),
+                    .map(|line| line.trim_end_matches('\r').to_string())
+                    .filter(long_enough),
             )
         })
-        .filter(|value| value.chars().count() >= MIN_REDACTED_SECRET_CHARS)
+        .chain(
+            args.iter()
+                .flat_map(|arg| {
+                    std::iter::once(arg.clone())
+                        .chain(arg.split_once('=').map(|(_, value)| value.to_string()))
+                })
+                .filter(long_enough),
+        )
         .collect();
     secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
     secrets.dedup();
@@ -544,14 +562,17 @@ mod tests {
             ("TOKEN".to_string(), "sk-secret-123456".to_string()),
             ("REGION".to_string(), "eu".to_string()),
         ];
-        let secrets = secrets_to_redact(&env);
+        let secrets = secrets_to_redact(&env, |_| false, &[]);
         assert_eq!(
             *secrets,
             vec!["sk-secret-123456".to_string(), "sk-secret-123".to_string()]
         );
         // サイトの名前の変数と同じ名前でも、本体が作った値でなければ伏せる
-        let user_set =
-            secrets_to_redact(&[("MCP_RS_API_SITES".to_string(), "sk-secret-789".to_string())]);
+        let user_set = secrets_to_redact(
+            &[("MCP_RS_API_SITES".to_string(), "sk-secret-789".to_string())],
+            |_| false,
+            &[],
+        );
         assert_eq!(*user_set, vec!["sk-secret-789".to_string()]);
         assert_eq!(
             redact_secrets(
@@ -559,6 +580,36 @@ mod tests {
                 &secrets
             ),
             "bad key *** and *** in eu for blogsite"
+        );
+    }
+
+    /// 資格情報ストアの値は、短くても伏せる。`env`の短い値は伏せない。`args`の
+    /// 値（`=`の後ろも）も伏せる（#909）
+    #[test]
+    fn test_short_keyring_values_and_args_are_redacted() {
+        let env = vec![
+            ("PASSWORD".to_string(), "pw123".to_string()),
+            ("EMPTY".to_string(), String::new()),
+            ("REGION".to_string(), "eu".to_string()),
+        ];
+        let args = vec![
+            "--token=abcdefgh".to_string(),
+            "-v".to_string(),
+            "--a=b".to_string(),
+        ];
+        let from_keyring = |name: &str| name == "PASSWORD" || name == "EMPTY";
+        let secrets = secrets_to_redact(&env, from_keyring, &args);
+        assert_eq!(
+            *secrets,
+            vec![
+                "--token=abcdefgh".to_string(),
+                "abcdefgh".to_string(),
+                "pw123".to_string(),
+            ]
+        );
+        assert_eq!(
+            redact_secrets("login pw123 failed in eu with token abcdefgh", &secrets),
+            "login *** failed in eu with token ***"
         );
     }
 

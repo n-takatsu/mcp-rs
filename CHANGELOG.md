@@ -412,6 +412,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `set_front_page`の`show: "posts"`と、古い`set_front_page_to_posts`で、
     `posts_page_id: 0`（投稿の一覧のページの割り当てを外す）を受け付ける
     （v0.32.0と同じ）
+  - プラグインの`api_sites`の中継の監査ログで、`path_prefix`があると、その
+    後ろの3つの区切りをそのまま残していた（`/api/v1/users/<メールアドレス>`
+    等）。`path_prefix`の区切りも数に入れて残す区切りを数え、`@`を含む区切りは
+    残さない
+  - プラグインの標準エラーで、資格情報ストアから渡した値は、短くても伏せる
+    （以前は6文字未満の値を伏せず、止まった理由・ツールのエラー・
+    `mcp_rs_status`・監査ログに出えた）。`args`の値（`--token=...`の`=`の
+    後ろも）も伏せる
+  - `api_sites`の中継の答えを待つ間にツールの呼び出しが終わったとき、
+    止まった理由に、WordPressではなく、APIサイトへの要求と書く
+  - microCMSのプラグインは、APIの要求の答えを待つ間に、その呼び出しの
+    `notifications/cancelled`が届けば、待つのをやめる（以前はmcp-rsに
+    止められるまで待っていた）。遅れて届いた答えは読み捨てる
+  - `mcp-rs plugin add`で`${...}`のある値を足さなかったときの案内に、
+    `mcp-rs plugin keyring set`へ渡すプラグインの名前を書く
 - プラグインが止まったとき、なぜ止まったかを知らせる（#897）。以前は
   ログに「the plugin process exited」としか出ず、プラグインの標準エラーは
   infoでしか書かれないため、`log_level = "warn"`では原因が分からなかった

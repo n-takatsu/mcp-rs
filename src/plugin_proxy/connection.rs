@@ -164,22 +164,24 @@ pub(super) struct Connection {
     pub(super) stderr_tail: StderrTail,
 }
 
-/// プラグインが、WordPressへの要求の答えを待っている間（#787）。答えを
+/// プラグインが、WordPress・APIサイトへの要求の答えを待っている間（#787）。答えを
 /// 返す前にツールの呼び出しが終わった（期限切れ・mcp-rsの終了で、待つのを
 /// やめた）ら、接続を止める。プラグインは答えを待ったままになり、次の
 /// 呼び出しにも答えられないため（PR #856のレビュー）
 pub(super) struct RelayInProgress<'a> {
     pub(super) connection: &'a mut Connection,
     pub(super) finished: bool,
+    /// 要求の送り先（`WordPress`・`the API site`）。止まった理由に書く（#909）
+    pub(super) target: &'static str,
 }
 
 impl Drop for RelayInProgress<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.connection.stop(
-                "the tool call ended while the plugin was waiting for the answer to its WordPress request"
-                    .to_string(),
-            );
+            self.connection.stop(format!(
+                "the tool call ended while the plugin was waiting for the answer to its request to {}",
+                self.target
+            ));
         }
     }
 }
@@ -580,6 +582,7 @@ impl Connection {
                                 let mut waiting = RelayInProgress {
                                     connection: self,
                                     finished: false,
+                                    target,
                                 };
                                 let outcome = match cancel.as_deref_mut() {
                                     Some(cancel) => tokio::select! {
@@ -829,17 +832,25 @@ mod tests {
         );
         assert_eq!(lines.next(b"   \n"), None);
         // 改行のある値は、行ごとにも伏せる
-        let secrets = secrets_to_redact(&[(
-            "KEY".to_string(),
-            "-----BEGIN KEY-----\nsecretline1\n-----END KEY-----".to_string(),
-        )]);
+        let secrets = secrets_to_redact(
+            &[(
+                "KEY".to_string(),
+                "-----BEGIN KEY-----\nsecretline1\n-----END KEY-----".to_string(),
+            )],
+            |_| false,
+            &[],
+        );
         assert_eq!(
             redact_secrets("got secretline1 here", &secrets),
             "got *** here"
         );
         // 改行のある値でも、6文字未満の行は伏せない（値全体は伏せる。PR #864の
         // レビュー）
-        let secrets = secrets_to_redact(&[("KEY".to_string(), "abc\ndef".to_string())]);
+        let secrets = secrets_to_redact(
+            &[("KEY".to_string(), "abc\ndef".to_string())],
+            |_| false,
+            &[],
+        );
         assert_eq!(*secrets, vec!["abc\ndef".to_string()]);
         assert_eq!(redact_secrets("abc def", &secrets), "abc def");
     }
