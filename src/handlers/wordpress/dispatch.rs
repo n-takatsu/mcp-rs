@@ -662,6 +662,33 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "measure_page_speed" => {
+                let args = params.arguments.unwrap_or_default();
+                let url = match args.get("url") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(url)) => Some(url.as_str()),
+                    Some(_) => {
+                        return Err(McpError::InvalidParams("url must be a string".to_string()))
+                    }
+                };
+                let strategy = match args.get("strategy") {
+                    None | Some(serde_json::Value::Null) => "mobile",
+                    Some(value) => match value.as_str() {
+                        Some("mobile") => "mobile",
+                        Some("desktop") => "desktop",
+                        _ => {
+                            return Err(McpError::InvalidParams(
+                                "strategy must be 'mobile' or 'desktop'".to_string(),
+                            ))
+                        }
+                    },
+                };
+                let text = self.measure_page_speed(url, strategy).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "create_post" => {
                 let args = params.arguments.unwrap_or_default();
                 let title = args

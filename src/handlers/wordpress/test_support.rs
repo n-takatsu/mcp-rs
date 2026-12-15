@@ -263,6 +263,7 @@ pub(super) fn handler_for_local_server(base_url: String) -> WordPressHandler {
         rest_namespaces: Arc::new(Vec::new()),
         menu_lock: Default::default(),
         type_endpoints: Default::default(),
+        page_speed: Default::default(),
     }
 }
 
@@ -385,6 +386,55 @@ pub(super) async fn spawn_body_capturing_server(
                 );
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{}", addr), captured)
+}
+
+/// 決まった応答を返し、届いた要求の要求行とヘッダーを記録するHTTPサーバー
+/// （ヘッダーで送る値を確かめる。#838）
+pub(super) async fn spawn_header_capturing_server(
+    status_line: &'static str,
+    body: String,
+) -> (String, Arc<tokio::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let server_captured = captured.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let body = body.clone();
+            let captured = server_captured.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                captured
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..header_end]).to_string());
+                let response = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
                     body.len(),
                     body
                 );

@@ -582,6 +582,27 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "measure_page_speed".to_string(),
+            title: Some("Measure how fast a page loads".to_string()),
+            description: "Measure how fast a public page of this WordPress site loads, with Google PageSpeed Insights (Lighthouse). Changes nothing. The page URL is sent to Google, which loads the page without signing in, so only published pages can be measured (not drafts or private posts), and only pages of this site. Takes about 10 to 60 seconds. Returns the performance score (0-100), the lab metrics (LCP, CLS, TBT, FCP, Speed Index), the field data from real Chrome users over the last 28 days if the page has enough visits (LCP, INP, CLS, FCP, rated FAST, AVERAGE or SLOW), and up to 5 opportunities with their estimated savings. Without an API key in [pagespeed] of the config file, Google allows only a small quota shared by all users.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The page to measure: a full URL of a page of this site (such as a post's link from get_post), or a path relative to the site URL such as /about/. Defaults to the site's home page"
+                    },
+                    "strategy": {
+                        "type": "string",
+                        "enum": ["mobile", "desktop"],
+                        "description": "Measure as a mobile phone or as a desktop computer. Defaults to 'mobile' (what Google uses for search)",
+                        "default": "mobile"
+                    }
+                }
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "create_post".to_string(),
             title: Some("Create a post or page".to_string()),
             description: "Create a WordPress post, page or custom post type item. Only title and content are required. Optionally set categories, tags, terms of custom taxonomies, a featured image (a media ID from upload_media or get_media), SEO meta fields, slug, excerpt, a publish date for scheduling (status 'future'), and YouTube or social media URLs to embed after the content. It is a draft unless status says otherwise, so nothing is published by accident. Returns the new item's ID, status, slug and link (a preview URL for a draft), and lists any URL that was not embedded.".to_string(),

@@ -49,6 +49,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Site maintenance**: Run the Site Health checks (`get_site_health`), find media that no post uses (`get_unused_media`), list the authors (`get_users`), and export a post as Markdown (`get_post_markdown`) (v0.33.0 and later). See [Site maintenance](#maintenance)
 - **Navigation menus**: List the menus and their items, and add, change, move and remove items (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`) (v0.33.0 and later). See [Navigation menus](#menus)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
+- **Page speed**: Measure how fast a published page of the site loads with Google PageSpeed Insights, and get the performance score, Core Web Vitals and the largest opportunities (`measure_page_speed`) (v0.33.0 and later). See [Measuring page speed](#page-speed)
 
 ## 🖼️ Media Management
 
@@ -630,6 +631,68 @@ Warnings:
 ```
 
 **Images without alt text in the media library.** `get_media` with `missing_alt: true` lists the images whose alt text is empty. Set it with `update_media` (`alt_text`). This does not change images already in posts: the block editor copies the alt text into the post when the image is inserted, so fix those in the post (`check_post_structure` lists them).
+
+### Measuring page speed {#page-speed}
+
+**`measure_page_speed`** (v0.33.0 and later). Measures how fast a page of the site loads, with [Google PageSpeed Insights](https://pagespeed.web.dev/) (Lighthouse), and returns only the key points. It changes nothing on the site.
+
+- `url` (string, optional): the page to measure. A full URL of a page of this site (such as the `Link:` of `get_post`), or a path relative to the site URL, such as `/about/` (for a site at `https://example.com/blog`, `/about/` is `https://example.com/blog/about/`). Defaults to the site's home page
+- `strategy` (string, optional): `mobile` (default; what Google uses for search) or `desktop`
+
+Only pages of the configured WordPress sites can be measured: the URL must have the same scheme, host and port as the site's `url`, and be under its path (such as `/blog/`). mcp-rs refuses any other URL before sending anything. **The page URL is sent to Google**, which loads the page itself, without signing in: only published pages can be measured, not drafts, scheduled or private posts (Google sees what a visitor sees). A measurement takes about 10 to 60 seconds.
+
+The result has:
+
+- **Performance score**: 0 to 100
+- **Lab data**: Largest Contentful Paint (LCP), Cumulative Layout Shift (CLS), Total Blocking Time (TBT), First Contentful Paint (FCP) and Speed Index, from one page load by Google
+- **Field data**: LCP, Interaction to Next Paint (INP), CLS and FCP from real Chrome users over the last 28 days (the 75th percentile, rated `FAST`, `AVERAGE` or `SLOW`), when the page (or, failing that, the whole site) has enough visits. Otherwise the result says there is no field data. INP is measured only from real users, so it is not in the lab data
+- **Opportunities**: up to 5 improvements with the largest estimated savings. From Lighthouse 13, Google reports most of them as insights with the savings for each metric (such as `LCP 1.5 s, FCP 300 ms`); they are ordered by the largest of these
+
+```
+PageSpeed Insights for https://example.com/hello/ (mobile)
+Performance score: 72/100
+
+Lab data (one page load measured by Google):
+- Largest Contentful Paint (LCP): 3.4 s
+- Cumulative Layout Shift (CLS): 0.02
+- Total Blocking Time (TBT): 210 ms
+- First Contentful Paint (FCP): 1.8 s
+- Speed Index: 3.9 s
+
+Field data: none (the page does not have enough visits from real Chrome users). INP is measured only from real users, so it is not available.
+
+Opportunities (estimated savings):
+- Reduce unused JavaScript: 1.1 s
+- Serve images in next-gen formats: 650 ms
+```
+
+**API key.** Without an API key, Google allows only a small number of requests, shared by everyone who calls the API without a key, so a measurement often fails with "too many requests (429)". The API is free with a key (25,000 requests a day for each project, without a billing account). To create one in the [Google Cloud console](https://console.cloud.google.com/):
+
+1. Choose or create a project at the top of the page
+2. Open **APIs & Services** > **Library**, search for **PageSpeed Insights API**, and choose **Enable**
+3. Open **APIs & Services** > **Credentials** in the left menu, choose **+ Create credentials** at the top, and choose **API key** from the list. If a page asks which kind of data you access ("User data" or "Application data"), you are in the wizard instead: cancel it, since both choices create an OAuth client or a service account, not an API key
+4. Give the key a name (such as `mcp-rs PageSpeed`). Under **API restrictions**, choose only **PageSpeed Insights API** (if it is not in the list, enable it first, step 2). Leave **Application restrictions** at **None**: mcp-rs sends the requests from your computer, so website restrictions do not apply, and an IP address restriction stops working when your address changes. Choose **Create** and copy the key
+
+Store it in the OS credential store with the same command as the [API keys of plugins](../plugins/#using-another-sites-api-without-giving-the-plugin-its-key). It asks three questions in this order; type the URL and the header name, since pressing Enter alone at the header name uses `Authorization`, which Google does not accept:
+
+```sh
+mcp-rs api-site-keyring set pagespeed
+# API URL:      https://www.googleapis.com
+# Header name:  X-Goog-Api-Key
+# Header value: the API key (not shown while typing)
+```
+
+Then name the entry in the config file, and restart mcp-rs:
+
+```toml
+[pagespeed]
+keyring = "pagespeed"   # optional; without it, requests are sent without a key
+```
+
+- mcp-rs sends the key only to `https://www.googleapis.com`, in the `X-Goog-Api-Key` header, never in the URL. The entry must have been stored for that URL and that header; otherwise mcp-rs does not send it
+- If the key cannot be read when mcp-rs starts (no entry, or one for another URL or header), mcp-rs does not fall back to sending without a key: `measure_page_speed` returns an error that says why, and `mcp_rs_status` shows it. `mcp-rs check` reports a missing or mismatched key, also with `--offline`
+- One `[pagespeed]` is shared by all the sites. `mcp-rs uninstall` offers to delete the entry
+- mcp-rs connects to Google only when the tool is called, and the WordPress tools work the same when Google cannot be reached
 
 ### Abilities API {#abilities}
 

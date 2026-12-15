@@ -54,7 +54,11 @@ Refer to it from the config file:
 
 The key is used only when url has the same scheme, host and port as the URL
 stored with it, so it is not sent to another site. Secrets are never
-accepted as command-line arguments.";
+accepted as command-line arguments.
+
+The same command stores the API key of measure_page_speed (Google PageSpeed
+Insights): URL https://www.googleapis.com, header X-Goog-Api-Key. Refer to
+it with keyring = \"<name>\" under [pagespeed] in the config file.";
 
 /// What the arguments ask for.
 #[derive(Debug, PartialEq, Eq)]
@@ -127,7 +131,15 @@ fn run_with(
                 shown_header(&stored.header),
                 stored.site_url
             );
-            eprintln!("In the config file, write this in the site's [api_sites.<site>]:");
+            // PageSpeed InsightsのAPIキー（#838）は、`[api_sites]`でなく`[pagespeed]`に書く
+            if stored.site_url == PAGESPEED_URL
+                && stored.header.eq_ignore_ascii_case(PAGESPEED_HEADER)
+            {
+                eprintln!("In the config file, write this to use it for measure_page_speed:");
+                eprintln!("  [pagespeed]");
+            } else {
+                eprintln!("In the config file, write this in the site's [api_sites.<site>]:");
+            }
             eprintln!("  keyring = {}", toml_string(&name));
         }
         Action::Show(name) => {
@@ -154,6 +166,10 @@ fn run_with(
     Ok(())
 }
 
+/// PageSpeed InsightsのAPIキー（#838）のURLとヘッダー
+const PAGESPEED_URL: &str = "https://www.googleapis.com";
+const PAGESPEED_HEADER: &str = "X-Goog-Api-Key";
+
 /// よく使われるヘッダーの名前。ほかの名前は表示しない（ヘッダー名の行に、
 /// 誤ってキーを貼ったかもしれないので。PR #902のレビュー）
 const KNOWN_HEADERS: &[&str] = &[
@@ -163,10 +179,12 @@ const KNOWN_HEADERS: &[&str] = &[
     "API-KEY",
     "X-AUTH-TOKEN",
     "X-ACCESS-TOKEN",
+    // PageSpeed InsightsのAPIキー（#838）
+    "X-Goog-Api-Key",
 ];
 
 /// 表示するヘッダーの名前。よく使われる名前でなければ、名前を出さない
-fn shown_header(header: &str) -> String {
+pub(crate) fn shown_header(header: &str) -> String {
     match KNOWN_HEADERS
         .iter()
         .find(|known| known.eq_ignore_ascii_case(header))
@@ -213,11 +231,11 @@ fn read_lines(
 fn read_interactive() -> Result<ApiSiteKeyringCredentials, Box<dyn std::error::Error>> {
     eprintln!("The header value (the API key) is not shown while typing.");
     eprintln!();
-    eprint!("API URL (as in url of the config file, e.g. https://example.microcms.io): ");
+    eprint!("API URL (as in url of the config file, e.g. https://example.microcms.io; {PAGESPEED_URL} for PageSpeed Insights): ");
     io::stderr().flush()?;
     let mut site_url = String::new();
     io::stdin().lock().read_line(&mut site_url)?;
-    eprint!("Header name (X-MICROCMS-API-KEY for microCMS) [{DEFAULT_HEADER}]: ");
+    eprint!("Header name (X-MICROCMS-API-KEY for microCMS, {PAGESPEED_HEADER} for PageSpeed Insights; Enter alone uses {DEFAULT_HEADER}) [{DEFAULT_HEADER}]: ");
     io::stderr().flush()?;
     let mut header = String::new();
     io::stdin().lock().read_line(&mut header)?;
