@@ -157,14 +157,16 @@ impl Replacement {
     /// WordPressの検索（`search`）で、読む記事を絞る語。探す文字列を、
     /// WordPressと同じく、タブ・空白・`"`・`,`・`+`（と改行等の空白）で
     /// 分けた中の、一番長い語。WordPressは`-`で始まる語を除外に使うので、
-    /// そうした語は使わない（#909）。使える語が無ければ絞らない。本文に
+    /// そうした語は使わない（#909）。`\`のある語も使わない（WordPressは`\`を
+    /// 外してから除外の語かを見るので、`\-x`が`x`の除外になる。PR #911の
+    /// レビュー）。使える語が無ければ絞らない。本文に
     /// 探す文字列があれば、この語もあるので、記事を取りこぼさない
     fn search_hint(&self) -> Option<String> {
         self.find
             .split(|c: char| matches!(c, '\t' | ' ' | '"' | ',' | '+') || c.is_whitespace())
             // WordPressは語の両端の`'`を外してから、除外の語かを見る
             .map(|word| word.trim_matches('\''))
-            .filter(|word| !word.is_empty() && !word.starts_with('-'))
+            .filter(|word| !word.is_empty() && !word.starts_with('-') && !word.contains('\\'))
             .max_by_key(|word| word.chars().count())
             .map(str::to_string)
     }
@@ -622,6 +624,9 @@ mod tests {
             ("-only", None),
             ("'-quoted' ab", Some("ab")),
             ("x\t\"quoted words\"", Some("quoted")),
+            // `\`のある語は使わない（PR #911のレビュー）
+            ("\"\\-needle\"", None),
+            ("ab \\-needlelong", Some("ab")),
         ] {
             let r = Replacement::parse(&args(serde_json::json!({"find": find, "replace": "z"})))
                 .unwrap();

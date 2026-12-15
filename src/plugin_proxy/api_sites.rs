@@ -440,7 +440,7 @@ fn audit_path(path: &str, site: &ResolvedSite) -> String {
         .map(|(i, segment)| {
             if segment.is_empty()
                 || segment.bytes().all(|b| b.is_ascii_digit())
-                || (prefix_segments + i < KEPT_SEGMENTS && !segment.contains('@'))
+                || (prefix_segments + i < KEPT_SEGMENTS && !has_at_sign(segment))
             {
                 segment
             } else {
@@ -449,6 +449,12 @@ fn audit_path(path: &str, site: &ResolvedSite) -> String {
         })
         .collect();
     format!("{}{}", site.path_prefix, segments.join("/"))
+}
+
+/// パスの区切りに`@`があるか。パスはエンコードした形なので、`%40`も見る
+/// （PR #911のレビュー）
+fn has_at_sign(segment: &str) -> bool {
+    segment.contains('@') || segment.to_ascii_lowercase().contains("%40")
 }
 
 /// 確かめたプラグインの要求
@@ -814,6 +820,10 @@ pub(crate) mod tests {
         );
         assert_eq!(audit_path("/users/alice@example.com/7", site), "/users/*/7");
         assert_eq!(audit_path("/a@b/c", site), "/*/c");
+        assert_eq!(
+            audit_path("/users/alice%40example.com/7", site),
+            "/users/*/7"
+        );
         // `path_prefix`の区切りも数に入れるので、`path_prefix`を長くしても、
         // 残す区切りは増えない
         let api = microcms(Some("/api/v1/"));

@@ -213,7 +213,11 @@ impl<R: BufRead, W: Write> ServerRelay<'_, R, W> {
                     "standard input ended while waiting for mcp-rs",
                 ));
             };
+            // 通知（`jsonrpc`が"2.0"で`id`の無いもの）だけを取り消しとみなす
+            // （PR #911のレビュー）
             if message.get("method") == Some(&json!("notifications/cancelled"))
+                && message.get("jsonrpc") == Some(&json!("2.0"))
+                && message.get("id").is_none()
                 && message
                     .get("params")
                     .and_then(|params| params.get("requestId"))
@@ -361,6 +365,10 @@ mod tests {
             json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 6 } }),
             json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": {} }),
             json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" }),
+            // 通知の形でないもの（`id`がある・`jsonrpc`が無い）は、取り消しと
+            // みなさない（PR #911のレビュー）
+            json!({ "jsonrpc": "2.0", "id": 99, "method": "notifications/cancelled", "params": { "requestId": 7 } }),
+            json!({ "method": "notifications/cancelled", "params": { "requestId": 7 } }),
             json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 7, "reason": "user" } }),
             // 遅れて届いた答え
             json!({ "jsonrpc": "2.0", "id": "api-1", "result": {
@@ -368,10 +376,12 @@ mod tests {
             }}),
             json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" }),
         ]);
-        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out.len(), 4, "{out:?}");
         assert_eq!(out[0]["method"], REQUEST_METHOD);
         assert_eq!(out[1], json!({ "jsonrpc": "2.0", "id": 8, "result": {} }));
-        assert_eq!(out[2], json!({ "jsonrpc": "2.0", "id": 9, "result": {} }));
+        assert_eq!(out[2]["id"], 99);
+        assert!(out[2]["error"].is_object(), "{out:?}");
+        assert_eq!(out[3], json!({ "jsonrpc": "2.0", "id": 9, "result": {} }));
     }
 
     #[test]

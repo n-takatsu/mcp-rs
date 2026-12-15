@@ -234,7 +234,11 @@ impl WordPressHandler {
         // パスワードで保護した記事は写さない。パスワードは写せないので、
         // 写しは誰でも読めてしまう。編集の文脈で読めなければ、本文も空になる
         // （#909）
-        if post.content.as_ref().is_some_and(|c| c.protected) {
+        // 本文の無い投稿タイプでも、抜粋で保護が分かる（PR #911のレビュー）
+        if [&post.content, &post.excerpt]
+            .iter()
+            .any(|part| part.as_ref().is_some_and(|c| c.protected))
+        {
             return Err(McpError::InvalidParams(format!(
                 "{} {} on '{from_name}' is password-protected, so it was not copied: the password cannot be copied, and the copy would be readable without it. Remove the password on '{from_name}' first if the copy may be read by anyone",
                 options.post_type, options.post_id
@@ -1217,6 +1221,37 @@ mod tests {
             error.contains("post 5 on 'staging' is password-protected, so it was not copied"),
             "{error}"
         );
+        let requests = captured.lock().await;
+        assert!(
+            !requests
+                .iter()
+                .any(|(request, _)| request.starts_with("POST")),
+            "{requests:?}"
+        );
+    }
+
+    /// 本文の無い投稿タイプでも、抜粋が保護されていれば写さない（PR #911の
+    /// レビュー）
+    #[tokio::test]
+    async fn test_post_with_protected_excerpt_is_not_copied() {
+        let source = source_site_from(serde_json::json!({
+            "id": 5,
+            "slug": "secret",
+            "status": "publish",
+            "type": "post",
+            "title": { "rendered": "Secret", "raw": "Secret" },
+            "excerpt": { "rendered": "", "protected": true }
+        }))
+        .await;
+        let (target_base, captured) = spawn_routing_capturing_server(target_routes("[]")).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let error = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is password-protected"), "{error}");
         let requests = captured.lock().await;
         assert!(
             !requests

@@ -286,12 +286,25 @@ fn args_to_redact(args: &[String]) -> impl Iterator<Item = String> + '_ {
             .iter()
             .any(|word| name.contains(word))
     };
-    args.iter().enumerate().filter_map(move |(i, arg)| {
-        if let Some((_, value)) = arg.split_once('=') {
-            return Some(value.to_string());
-        }
-        (i > 0 && secret_flag(&args[i - 1])).then(|| arg.clone())
-    })
+    args.iter()
+        .enumerate()
+        .filter_map(move |(i, arg)| {
+            // 秘密らしいオプションの次なら、`=`があっても引数のすべて
+            // （`--token abc=`の`abc=`。PR #911のレビュー）
+            if i > 0 && secret_flag(&args[i - 1]) {
+                return Some(arg.clone());
+            }
+            arg.split_once('=').map(|(_, value)| value.to_string())
+        })
+        // 改行のある値は、`env`と同じく行ごとにも伏せる（PR #911のレビュー）
+        .flat_map(|value| {
+            let lines: Vec<String> = value
+                .lines()
+                .filter(|line| line.len() < value.len())
+                .map(|line| line.trim_end_matches('\r').to_string())
+                .collect();
+            std::iter::once(value).chain(lines)
+        })
 }
 
 /// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
@@ -621,6 +634,10 @@ mod tests {
             "/home/me/data".to_string(),
             "--api-key".to_string(),
             "secretvalue1".to_string(),
+            "--token".to_string(),
+            "tokenvalue=".to_string(),
+            "--password".to_string(),
+            "line-one\nline-two".to_string(),
         ];
         let from_keyring = |name: &str| name == "PASSWORD" || name == "EMPTY";
         let secrets = secrets_to_redact(&env, from_keyring, &args);
@@ -628,8 +645,12 @@ mod tests {
         assert_eq!(
             *secrets,
             vec![
+                "line-one\nline-two".to_string(),
                 "secretvalue1".to_string(),
+                "tokenvalue=".to_string(),
                 "abcdefgh".to_string(),
+                "line-one".to_string(),
+                "line-two".to_string(),
                 "pw123".to_string(),
             ]
         );

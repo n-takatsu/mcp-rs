@@ -264,8 +264,17 @@ impl WordPressHandler {
             }
             // 1つも検査できなければ、成功としない。認証ヘッダーが届くとも
             // 言わない（#909）
+            // 無い検査の名前も書く（PR #911のレビュー）
+            let unavailable = if unavailable.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ". Not offered by this WordPress: {}",
+                    unavailable.join(", ")
+                )
+            };
             return Err(McpError::ExternalApi(format!(
-                "No Site Health check could be run: {}",
+                "No Site Health check could be run: {}{unavailable}",
                 failed.join("; ")
             )));
         }
