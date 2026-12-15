@@ -265,10 +265,39 @@ pub(super) fn docker_cli_env() -> Vec<(String, String)> {
         .collect()
 }
 
+/// `args`のうち伏せるもの（#909）。`--token=...`の`=`の後ろと、名前が秘密らしい
+/// オプション（`--token`・`--api-key`等）の次の引数だけ。ほかの引数（フォルダ・
+/// パッケージの名前）は伏せない（止まった理由の標準エラーで、どのフォルダ等が
+/// 無いのかを読めるように。#897）
+fn args_to_redact(args: &[String]) -> impl Iterator<Item = String> + '_ {
+    let secret_flag = |arg: &str| {
+        let name = arg.trim_start_matches('-').to_ascii_lowercase();
+        arg.starts_with('-')
+            && !arg.contains('=')
+            && [
+                "token",
+                "key",
+                "secret",
+                "password",
+                "passwd",
+                "auth",
+                "credential",
+            ]
+            .iter()
+            .any(|word| name.contains(word))
+    };
+    args.iter().enumerate().filter_map(move |(i, arg)| {
+        if let Some((_, value)) = arg.split_once('=') {
+            return Some(value.to_string());
+        }
+        (i > 0 && secret_flag(&args[i - 1])).then(|| arg.clone())
+    })
+}
+
 /// プラグインに渡した値のうち、ログで伏せるもの（#861）。短い値（`eu`・`1`等）は、
 /// 関係の無い文字まで伏せるので除く。ただし、資格情報ストアの項目から読んだ値
 /// （`from_keyring`が真を返す名前の値）は、短くても伏せる（秘密として預けた値の
-/// ため。空の値は除く。#909）。`args`の値（`--token=...`は`=`の後ろも）も、
+/// ため。空の値は除く。#909）。`args`の値も、`args_to_redact`が選ぶものを、
 /// 短い値を除いて伏せる（`args`にトークンを書く使い方もあるため。#909）。
 /// 本体が作るサイトの名前の変数（`MCP_RS_WORDPRESS_SITES`・`MCP_RS_API_SITES`）は
 /// 秘密ではないので、それを足す前の`env`を渡す（変数の名前だけでは除かない。
@@ -295,14 +324,7 @@ pub(super) fn secrets_to_redact(
                     .filter(long_enough),
             )
         })
-        .chain(
-            args.iter()
-                .flat_map(|arg| {
-                    std::iter::once(arg.clone())
-                        .chain(arg.split_once('=').map(|(_, value)| value.to_string()))
-                })
-                .filter(long_enough),
-        )
+        .chain(args_to_redact(args).filter(long_enough))
         .collect();
     secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
     secrets.dedup();
@@ -596,20 +618,27 @@ mod tests {
             "--token=abcdefgh".to_string(),
             "-v".to_string(),
             "--a=b".to_string(),
+            "/home/me/data".to_string(),
+            "--api-key".to_string(),
+            "secretvalue1".to_string(),
         ];
         let from_keyring = |name: &str| name == "PASSWORD" || name == "EMPTY";
         let secrets = secrets_to_redact(&env, from_keyring, &args);
+        // フォルダの名前等、ほかの引数は伏せない
         assert_eq!(
             *secrets,
             vec![
-                "--token=abcdefgh".to_string(),
+                "secretvalue1".to_string(),
                 "abcdefgh".to_string(),
                 "pw123".to_string(),
             ]
         );
         assert_eq!(
-            redact_secrets("login pw123 failed in eu with token abcdefgh", &secrets),
-            "login *** failed in eu with token ***"
+            redact_secrets(
+                "login pw123 failed in eu with token abcdefgh in /home/me/data (secretvalue1)",
+                &secrets
+            ),
+            "login *** failed in eu with token *** in /home/me/data (***)"
         );
     }
 
