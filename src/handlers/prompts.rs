@@ -89,14 +89,17 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
                 argument("topic", "What the post is about", true),
                 argument("notes", "Points to include, audience, tone or length", false),
             ],
-            &["get_categories", "get_tags", "create_advanced_post"],
+            &["get_terms", "create_post"],
         ),
         spec(
             "review_post_seo",
             "Review a post's SEO",
             "Check a post's title, slug, excerpt, headings and links, and suggest improvements. The post is changed only after you approve",
             vec![argument("post_id", "ID of the post to review", true)],
-            &["get_post"],
+            // abilityのツールは、使えるときだけ使う手順なので、ここには入れない。
+            // 入れると、それを許されていない呼び出し元に、基本のレビューまで
+            // 出なくなる（PR #886のレビュー）
+            &["get_post", "check_post_structure"],
         ),
         spec(
             "moderate_comments",
@@ -108,6 +111,21 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
                 false,
             )],
             &["get_comments"],
+        ),
+        spec(
+            "announce_post",
+            "Draft social media posts for a post",
+            "Write posts announcing a blog post on social media, fitted to each platform's length limit and style. Nothing is posted",
+            vec![
+                argument("post_id", "ID of the post to announce", true),
+                argument(
+                    "platforms",
+                    "Platforms to write for, e.g. \"X, Bluesky\" (optional; X, Bluesky, Threads and Facebook by default)",
+                    false,
+                ),
+                argument("notes", "Points to stress, audience or tone (optional)", false),
+            ],
+            &["get_post", "check_social_preview"],
         ),
     ]
 }
@@ -131,9 +149,9 @@ pub fn wordpress_prompt(
                 .unwrap_or_default();
             format!(
                 "Write a draft post for my WordPress site.\n\nTopic: {topic}\n{notes}\n\
-                 1. Read the existing categories and tags with get_categories and get_tags, and choose from them. If none fits, suggest new ones and ask me before creating any.\n\
+                 1. Read the existing categories and tags with get_terms (taxonomy \"category\", then \"post_tag\"), and choose from them. If none fits, suggest new ones and ask me before creating any.\n\
                  2. Write a title, the content and a short excerpt.\n\
-                 3. Create the post with create_advanced_post and status \"draft\". Do not publish or schedule it.\n\
+                 3. Create the post with create_post and status \"draft\". Do not publish or schedule it.\n\
                  4. Tell me the draft's ID, title, slug, categories and tags, and suggest a featured image. Do not upload images unless I give them to you.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
             )
@@ -143,10 +161,10 @@ pub fn wordpress_prompt(
                 .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
             format!(
                 "Review the SEO of post {post_id} on my WordPress site.\n\n\
-                 1. Read it with get_post (format \"raw\").\n\
-                 2. Check the title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the excerpt used as the meta description (about 120 characters), the heading structure, internal links, image alt text and readability.\n\
-                 3. List concrete improvements, with a proposed title, slug and excerpt.\n\n\
-                 Do not change the post. If I approve changes, make them with update_post and keep its status as it is.\n\n\
+                 1. Read it with get_post (format \"raw\"), and check its headings, links and images with check_post_structure. If the site has an SEO plugin and you can use get_abilities and get_ability_result, also read the post's SEO title, meta description and robots with the plugin's ability (get_abilities lists them; run read-only ones such as yoast-seo/get-post-seo-data or rank-math/get-post-seo-meta with get_ability_result).\n\
+                 2. Check the title and SEO title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the meta description or the excerpt used as one (about 120 characters), the heading structure, internal links (broken or redirected ones, and other posts worth linking to), image alt text and readability.\n\
+                 3. List concrete improvements, with a proposed title, slug, excerpt and meta description.\n\n\
+                 Do not change the post. If I approve changes, make them with update_post and keep its status as it is; change SEO plugin values with run_ability if you can use it and the mcp-rs config allows it.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
             )
         }
@@ -159,8 +177,26 @@ pub fn wordpress_prompt(
                 "Go through the comments awaiting moderation{on_post} on my WordPress site.\n\n\
                  1. Read them with get_comments (status \"hold\"{filter}).\n\
                  2. For each comment, suggest one of: approve, mark as spam, move to trash, or reply (with a draft reply), and say briefly why.\n\
-                 3. Wait for my decision. Then change the comments with update_comment and write replies with create_comment (replies are held for moderation by default).\n\n\
+                 3. Wait for my decision. Then change the comments with update_comments (many at once) or update_comment, and write replies with create_comment (replies are held for moderation by default).\n\n\
                  Never approve, reply to or delete a comment without my confirmation.\n\n\
+                 {REPLY_IN_USER_LANGUAGE}"
+            )
+        }
+        // 告知文の下書き（#836）。投稿はしない（SNSへの投稿は#840）
+        "announce_post" => {
+            let post_id = id_arg(arguments, "post_id")?
+                .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
+            let platforms =
+                text_arg(arguments, "platforms")?.unwrap_or("X, Bluesky, Threads and Facebook");
+            let notes = text_arg(arguments, "notes")?
+                .map(|notes| format!("Notes: {notes}\n"))
+                .unwrap_or_default();
+            format!(
+                "Write social media posts announcing post {post_id} on my WordPress site.\n\nPlatforms: {platforms}\n{notes}\n\
+                 1. Read the post with get_post (format \"text\"): its title, excerpt, content, status and link. If it is not published, its URL will change when it is published: write the posts with a placeholder such as [URL] and tell me.\n\
+                 2. Check how it will look when shared with check_social_preview, and tell me about any warnings.\n\
+                 3. For each platform, write one post in the language of the article that fits the platform's limit and style: X 280 (a URL counts as 23 and a CJK character as 2), Bluesky 300 characters including the URL, Threads 500 characters, Mastodon 500 (a URL counts as 23), Facebook and LinkedIn a few short paragraphs. Say what the reader gets from the article, include the URL once, and add a few hashtags only where the platform uses them. Show each post's length as the platform counts it.\n\n\
+                 Do not post anything and do not change the post.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
             )
         }
@@ -240,6 +276,8 @@ mod tests {
     fn test_review_post_seo_needs_a_post_id() {
         let result = wordpress_prompt("review_post_seo", &args(&[("post_id", "483")])).unwrap();
         assert!(text(&result).starts_with("Review the SEO of post 483"));
+        // 見出し・リンク・画像は、check_post_structureで確かめる（#783）
+        assert!(text(&result).contains("check_post_structure"));
         for value in ["abc", "0", "-1"] {
             let err =
                 wordpress_prompt("review_post_seo", &args(&[("post_id", value)])).unwrap_err();
@@ -259,6 +297,35 @@ mod tests {
         assert!(text(&one).contains("Never approve"));
     }
 
+    /// 告知文の下書き（#836）。投稿はせず、SNSを選べる
+    #[test]
+    fn test_announce_post_does_not_post() {
+        let result = wordpress_prompt("announce_post", &args(&[("post_id", "12")])).unwrap();
+        let text = text(&result);
+        assert!(
+            text.starts_with("Write social media posts announcing post 12"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Platforms: X, Bluesky, Threads and Facebook"),
+            "{text}"
+        );
+        assert!(text.contains("check_social_preview"), "{text}");
+        assert!(text.contains("Do not post anything"), "{text}");
+        let result = wordpress_prompt(
+            "announce_post",
+            &args(&[
+                ("post_id", "12"),
+                ("platforms", "X"),
+                ("notes", "初心者向け"),
+            ]),
+        )
+        .unwrap();
+        let text = super::tests::text(&result);
+        assert!(text.contains("Platforms: X\nNotes: 初心者向け\n"), "{text}");
+        assert!(wordpress_prompt("announce_post", &args(&[])).is_err());
+    }
+
     #[test]
     fn test_summarize_table_reads_only() {
         let result = database_prompt("summarize_table", &args(&[("table", "orders")])).unwrap();
@@ -273,6 +340,23 @@ mod tests {
         let long = "a".repeat(MAX_ARGUMENT_CHARS + 1);
         let err = wordpress_prompt("draft_post", &args(&[("topic", &long)])).unwrap_err();
         assert!(err.to_string().contains("longer than"));
+    }
+
+    /// SEOの見直しは、abilityのツールを許されていなくても出す（PR #886の
+    /// レビュー）。abilityの手順は、使えるときだけ
+    #[test]
+    fn test_review_post_seo_does_not_need_abilities() {
+        let spec = wordpress_prompts()
+            .into_iter()
+            .find(|spec| spec.prompt.name == "review_post_seo")
+            .unwrap();
+        assert_eq!(spec.tools, ["get_post", "check_post_structure"]);
+        let result = wordpress_prompt("review_post_seo", &args(&[("post_id", "483")])).unwrap();
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(
+            text.contains("you can use get_abilities and get_ability_result"),
+            "{text}"
+        );
     }
 
     /// プロンプトの名前は重ならず、使うツールは実在する名前

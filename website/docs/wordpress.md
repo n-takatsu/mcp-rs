@@ -37,7 +37,19 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **SEO Integration**: Meta fields for Yoast SEO and other plugins
 - **Post Retrieval**: Get all published posts with metadata
 - **Complete CRUD**: Create, read, update, and delete operations
-- **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later)
+- **Blocks and Markdown**: Read a post as editor blocks and change one block (`get_post_blocks`, `update_post_block`); write the body in Markdown (`content_format`) (v0.33.0 and later)
+- **Bulk Replace**: Replace a text in the content of many posts at once, after a dry run (`replace_in_posts`; v0.33.0 and later)
+- **Copying between sites**: Copy a post or page with its images, categories and tags from one registered site to another, as a draft (`copy_post_between_sites`; v0.33.0 and later). See [Copying a post to another site](#copy-between-sites)
+- **Comment Management**: List comments by status, approve, mark as spam, reply, and delete (v0.30.0 and later), and sort many comments at once (`update_comments`; v0.33.0 and later)
+- **Checking before publishing**: Get a preview URL for a draft, check the title, description and image that social media will show (`check_social_preview`), and draft posts announcing it (`announce_post`) (v0.33.0 and later). See [Checking a post before publishing](#before-publishing)
+- **Abilities API**: List and run the abilities that WordPress and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as SEO plugin values (v0.33.0 and later). See [Abilities API](#abilities)
+- **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), only in the namespaces allowed in the config (v0.33.0 and later). See [Plugin REST APIs](#plugin-rest-api)
+- **Site search, plugins and themes**: Search the published content across post types (`search_site`), and list the plugins and themes (`get_plugins`, `get_themes`) (v0.33.0 and later). See [Site search, plugins and themes](#site-info)
+- **Reusable blocks and patterns**: List, read and create reusable blocks (`get_reusable_blocks`, `create_reusable_block`), and read the block patterns that the theme and plugins offer (`get_block_patterns`) (v0.33.0 and later). See [Reusable blocks and patterns](#patterns)
+- **Site maintenance**: Run the Site Health checks (`get_site_health`), find media that no post uses (`get_unused_media`), list the authors (`get_users`), and export a post as Markdown (`get_post_markdown`) (v0.33.0 and later). See [Site maintenance](#maintenance)
+- **Navigation menus**: List the menus and their items, and add, change, move and remove items (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`) (v0.33.0 and later). See [Navigation menus](#menus)
+- **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
+- **Page speed**: Measure how fast a published page of the site loads with Google PageSpeed Insights, and get the performance score, Core Web Vitals and the largest opportunities (`measure_page_speed`) (v0.33.0 and later). See [Measuring page speed](#page-speed)
 
 ## 🖼️ Media Management
 
@@ -45,6 +57,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Featured Images**: Set and manage post featured images
 - **Multiple Formats**: Support for JPEG, PNG, GIF, PDF, and more
 - **Base64 or Local Files**: Upload base64-encoded data, or a local file from an allowed folder (`upload_allowed_dirs`)
+- **Shrinking and WebP**: Shrink a JPEG, PNG or WebP image and convert it to WebP before it is sent (`max_width`, `max_height`, `convert_to`, `quality`; v0.33.0 and later)
 
 ## 🔐 Security
 
@@ -55,10 +68,8 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 
 ## 🏷️ Category & Tag Management
 
-- **Category Operations**: Create, read, update, and delete categories
-- **Tag Operations**: Create, read, update, and delete tags
+- **Term Operations**: Create, read, update, and delete categories, tags and the terms of custom taxonomies with one set of tools (`get_terms`, `create_term`, `update_term`, `delete_term`; v0.33.0 and later)
 - **Hierarchical Categories**: Support for parent-child category relationships
-- **Bulk Operations**: Efficient management of multiple categories and tags
 
 ## ⚙️ Advanced Features
 
@@ -116,9 +127,9 @@ post_types = ["product"]
 
 - `post` and `page` are always allowed. With `sites`, a site without its own `post_types` uses the one in `[handlers.wordpress]`, and a site with `post_types = []` uses only `post` and `page`. The `post_type` argument of the tools lists the types allowed on any of the sites; each site accepts only its own
 - `get_post_types` lists the site's post types and taxonomies, and shows which ones mcp-rs may use
-- A listed type can be passed as `post_type` to `get_posts`, `get_post`, `create_advanced_post`, `update_post`, `delete_post` and the revision tools. The tools show only the allowed types in `post_type`
+- A listed type can be passed as `post_type` to `get_posts`, `get_post`, `create_post`, `update_post`, `delete_post` and the revision tools. The tools show only the allowed types in `post_type`
 - The post type must be in the REST API under `/wp/v2` (the type's `show_in_rest`). Types with their own API, such as WooCommerce products in `wc/v3` on some sites, are refused with the reason
-- `get_taxonomies` lists the taxonomies with their `rest_base`, and `get_terms` lists the terms of one. `create_advanced_post` and `update_post` take `terms`, such as `{"product_cat": [12, 15]}`, to set the terms of the listed taxonomies. A taxonomy that is not registered for the post type is refused with the valid ones (WordPress would ignore it). A term ID that is not in the taxonomy is refused too, before the post is changed: WordPress would skip it and still remove the other terms (v0.30.0 and later). `get_post` shows them for a custom post type. `get_terms` takes the taxonomy's name or `rest_base`; if a name of one taxonomy is the `rest_base` of another, the one with that `rest_base` is read. Creating and changing terms of custom taxonomies is not supported yet
+- `get_taxonomies` lists the taxonomies with their `rest_base`, and `get_terms` lists the terms of one. `create_post` and `update_post` take `terms`, such as `{"product_cat": [12, 15]}`, to set the terms of the listed taxonomies. A taxonomy that is not registered for the post type is refused with the valid ones (WordPress would ignore it). A term ID that is not in the taxonomy is refused too, before the post is changed: WordPress would skip it and still remove the other terms (v0.30.0 and later). `get_post` shows them for a custom post type. `get_terms` takes the taxonomy's name or `rest_base`; if a name of one taxonomy is the `rest_base` of another, the one with that `rest_base` is read. `create_term`, `update_term` and `delete_term` create, change and delete the terms of custom taxonomies too (v0.33.0 and later; see [Categories, tags and other terms](#terms))
 - A post type without the editor (no `content`) can be used too. `get_post` then says that the type has no content field instead of showing empty content
 - The WordPress user's capabilities still apply: the Application Password user must be allowed to edit the post type
 
@@ -141,9 +152,9 @@ url = "https://shop.example.com"
 keyring = "shop"
 ```
 
-- **Tools**: the tools stay the same (the number of tools does not grow). Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default
-- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs` and `post_types` apply to every site that does not set its own. A site with `upload_allowed_dirs = []` or `post_types = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
-- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs` and `post_types`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
+- **Tools**: the tools stay the same. Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default. One tool is added: `copy_post_between_sites` (v0.33.0 and later; see [Copying a post to another site](#copy-between-sites))
+- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []`, `abilities = []` or `rest_namespaces = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
+- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
 - **Credentials**: each site has its own, preferably a dedicated user with an Application Password on that site. Store them with `mcp-rs wordpress-keyring set <name>` for each site
 - **Rate limit and audit log**: each site has its own rate limit. The audit log records the site's URL with each tool call
 - `mcp-rs check` checks each site, and `mcp_rs_status` lists them. `mcp-rs uninstall` offers to delete each site's entry in the OS credential store
@@ -154,13 +165,35 @@ keyring = "shop"
 
 With one site, `url` and the credentials can still be written directly in `[handlers.wordpress]`, as in the examples above. That site is named `default`, and the tools get no `site` argument.
 
+#### Copying a post to another site {#copy-between-sites}
+
+`copy_post_between_sites` copies a post or page from one site to another, for example a post written on staging to production (v0.33.0 and later; only when two or more sites are used). Name the sites with `from_site` and `to_site`, and the post with `post_id` (and `post_type`: `post` by default, or `page`):
+
+```json
+{
+  "tool": "copy_post_between_sites",
+  "arguments": { "from_site": "staging", "to_site": "production", "post_id": 123 }
+}
+```
+
+- **What is copied**: the title, content, excerpt and slug (the original text, as the editor has it, when the source site's credentials can edit the post), and the featured image with its alt text. Categories and tags are copied for posts: they are matched by name on the target site
+- **Draft by default**: the copy is a draft. Pass `status` (`pending`, `private` or `publish`) to change it. Scheduling is not available: schedule the copy afterwards with `update_post`
+- **Copying the same post twice**: the copy is refused when the target site already has a post (in any status but trash) with the same slug, and the error names it. Pass `allow_duplicate: true` to copy anyway. A draft without a slug cannot be checked: the result says so. One mcp-rs runs copies one at a time, so two copies of the same post at once do not both pass the check. It accepts up to 4 copies at once (running and waiting together) and refuses more until they finish. `from_site` and `to_site` must be different sites: two site names with the same `url` are refused too
+- **Categories and tags the target site does not have** are not created: they are left out, and the result lists them. Pass `create_missing_terms: true` to create them (they are visible on the target site as soon as they are created, even while the copy is a draft). Parent categories are not copied
+- **Images in the content**: images stored on the source site (the same scheme, host and port as its `url`) are uploaded again to the target site, and the `src` and `href` values that are exactly those URLs are changed to the new ones. The media ID in the content (`wp-image-N`, and `"id"` in the image block) is changed only when every image with that ID was uploaded again as the same new media; otherwise it is kept. Up to 20 images per call; the others keep the source URL. When the target site answers an upload without the file URL, the content keeps the source URL, but the media is still used as the featured image when it is the same file. Images stored elsewhere (a CDN, another site) are kept as they are. Pass `rehost_images: false` to keep every URL as it is. An image that cannot be uploaded (not a type `upload_media` accepts, larger than 10 MB, or not found) keeps the source URL, and the result lists it
+- **Credentials**: the source site is read with its own credentials, and the target site is written with its own. Images are downloaded with the source site's credentials only from the source site's own address, and redirects are not followed, so the credentials are not sent elsewhere
+- **Permissions**: the tool changes the target site, so it is not in `@read_only`. In HTTP mode, allow `copy_post_between_sites` by name in an API key's or access token's `tools`. As with the other tools, the limit applies to every site
+- **Rate limit and audit log**: the call counts against the rate limit of both sites, and is recorded in the audit log with each site's URL (the source post's ID, and the new post's ID)
+- **When something fails partway**: the error lists the categories, tags and media created on the target site for this copy, and, separately, the categories and tags that may have been created (the target site answered without their IDs: check them with `get_terms`). The post may have been created even when the answer did not arrive. Before copying again or deleting the media with `delete_media`, look for it on the target site with `get_posts`, giving its `site` and the same `post_type` and `status` as the copy (`draft` by default: without `status`, `get_posts` lists only published posts). If you find it, read it with `get_post` to see which media its content and featured image use, and delete only the media it does not use. The copy keeps running to the end, and is recorded in the audit log, even when the MCP client stops waiting (for example, when an HTTP request times out)
+
 ## Prompts {#prompts}
 
 From v0.30.0, mcp-rs offers prompts: ready-made requests that you pick in the client (for example from the "+" menu in Claude Desktop) instead of typing them. They ask the AI to confirm with you before changing anything.
 
 - **Draft a blog post** (`draft_post`): give a topic and optional notes. The AI picks categories and tags from the site and creates a draft, without publishing it
-- **Review a post's SEO** (`review_post_seo`): give a post ID. The AI checks the title, slug, excerpt, headings and links and suggests changes, and changes the post only after you approve
+- **Review a post's SEO** (`review_post_seo`): give a post ID. The AI checks the title, slug, excerpt, headings and links (with `check_post_structure` from v0.33.0) and suggests changes, and changes the post only after you approve
 - **Moderate comments** (`moderate_comments`): optionally a post ID. The AI goes through the comments awaiting moderation and suggests what to do with each
+- **Draft social media posts for a post** (`announce_post`): give a post ID, and optionally the platforms (X, Bluesky, Threads and Facebook by default) and notes. The AI reads the post, checks it with `check_social_preview`, and writes one post for each platform within its length limit. It does not post anything (v0.33.0 and later)
 
 With more than one site, each prompt also takes `site`. The prompts are in English; the AI answers in the language you use.
 
@@ -184,18 +217,51 @@ The content the AI client writes comes partly from what it reads: a web page, a 
 
 ## Available Tools
 
+### Tools renamed in v0.33.0
+
+v0.33.0 merged tools that do the same thing, so that the AI client does not have to choose between them. The WordPress tools went from 41 in v0.32.0 to 31:
+
+| Up to v0.32.0 | From v0.33.0 |
+|---------------|--------------|
+| `create_advanced_post` | `create_post` (same parameters) |
+| `create_post_with_categories_tags` | `create_post` |
+| `create_post_with_featured_image` | `create_post` with `featured_media_id` |
+| `create_post_with_embeds` | `create_post` with `youtube_urls` and `social_urls` |
+| `update_post_categories_tags` | `update_post` |
+| `get_categories`, `get_tags` | `get_terms` with `taxonomy` `category` or `post_tag` |
+| `create_category`, `create_tag` | `create_term` with `taxonomy` |
+| `update_category`, `update_tag` | `update_term` with `taxonomy`, and `term_id` in place of `category_id` or `tag_id` |
+| `delete_category`, `delete_tag` | `delete_term` with `taxonomy`, and `term_id` in place of `category_id` or `tag_id` |
+| `get_pages` | `get_posts` with `post_type` `page` |
+| `get_all_content` | `get_posts` with `post_type` `all` |
+| `set_front_page_to_posts` | `set_front_page` with `show` `posts` |
+
+The old names are no longer listed, but v0.33.0 still accepts them with the same arguments, and the result ends with a note to use the new name. Arguments that the old tool did not take are ignored, as before (for example, `update_post_categories_tags` still changes only the categories and tags). An old name still works on what the old tool worked on: for example, `create_tag` creates a tag even when `taxonomy` is given. They will be removed in the next version, so change prompts, scripts and API key `tools` lists that name them. An API key or access token whose `tools` lists only the new names cannot use the old ones. One that lists only the old names can still call them, but can no longer read the resources `wordpress://categories` and `wordpress://tags`, which now belong to `get_terms` (see [Security](../security/)). An API key or access token that lists a new tool can do all of what it does: `get_terms` and the other term tools work on every taxonomy, and `get_posts` lists pages too. An API key or access token that lists `create_post` can now also do what `create_advanced_post` did: create pages and allowed custom post types, schedule posts with `date`, and set `meta`. mcp-rs cannot limit a key to creating posts with a title and content only. To keep the AI client from publishing, scheduling or creating pages, give the WordPress user the Contributor role: WordPress then refuses them, since a Contributor has neither `publish_posts` nor `edit_pages`. An Author can publish and schedule posts (see [Setting up Application Passwords](#setting-up-application-passwords)). After the old names are removed, changing only the categories and tags needs `update_post`, which can also change the content and the status.
+
 ## Core Content Management
 
 ### `create_post`
 
-Create a new WordPress post (basic version).
+Create a WordPress post, page or custom post type item. Only `title` and `content` are required; the other parameters are optional.
+
+From v0.33.0, this one tool replaces `create_advanced_post`, `create_post_with_categories_tags` and `create_post_with_featured_image`, with the parameters of `create_advanced_post`. See [Tools renamed in v0.33.0](#tools-renamed-in-v0330).
 
 **Parameters:**
-- `title` (string): Post title
-- `content` (string): Post content (HTML supported)
+- `title` (string): Post/page title
+- `content` (string): Post/page content (HTML or Gutenberg block markup, or Markdown with `content_format`)
+- `content_format` (string, optional): `html` (the default) sends `content` as it is. `markdown` converts Markdown to editor blocks first. See [Markdown](#markdown) (v0.33.0 and later)
+- `youtube_urls`, `social_urls` (arrays of strings, optional): Videos and social media posts to embed after the content. See [Embedding videos and social media posts](#embeds) (v0.33.0 and later)
+- `post_type` (string, optional): "post" (投稿) or "page" (固定ページ), or a type listed in [`post_types`](#custom-post-types) [default: "post"]
+- `status` (string, optional): "publish" (公開), "draft" (下書き), "pending" (レビュー待ち), "private" (非公開), "future" (予約投稿、`date`が必須), or a custom status registered on the site (for example by a plugin) [default: "draft"]
+- `date` (string, optional): Publication date (ISO8601 format, required for "future" status)
+- `categories` (array of IDs, optional): Category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
+- `tags` (array of IDs, optional): Tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
+- `featured_media_id` (number, optional): Featured image media ID, from `upload_media` or `get_media`. If WordPress does not set it (for example, the ID does not exist), the item is still created: the result says so and gives the ID. Do not create it again; check the media ID and use `set_featured_image`
+- `meta` (object, optional): Meta fields to set. WordPress saves only meta registered in its REST API and silently drops the rest; from v0.33.0 the result lists the meta that are not in the response, which may not have been saved, and says so when the response has no meta to check. Yoast SEO 29 registers its fields (`_yoast_wpseo_metadesc` and others), but older versions and other plugins may not. For SEO plugin values, use the plugin's abilities (see [Abilities API](#abilities))
 - `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
+- `excerpt` (string, optional): A short summary of the post, shown in post lists and often used as the meta description. If omitted, WordPress makes one from the content (v0.30.0 and later). Posts and pages keep it. Custom post types without excerpt support do not: WordPress ignores it, and the result says that the excerpt was not saved. The item is still created, so do not create it again
 
-**Example Usage:**
+**Example Usage:** a draft post with only a title and content:
 
 ```json
 {
@@ -208,28 +274,11 @@ Create a new WordPress post (basic version).
 
 ```
 
-### `create_advanced_post`
-
-Create a new WordPress post or page with advanced options.
-
-**Parameters:**
-- `title` (string): Post/page title
-- `content` (string): Post/page content
-- `post_type` (string): "post" (投稿) or "page" (固定ページ) [default: "post"]
-- `status` (string, optional): "publish" (公開), "draft" (下書き), "pending" (レビュー待ち), "private" (非公開), "future" (予約投稿、`date`が必須), or a custom status registered on the site (for example by a plugin) [default: "draft"]
-- `date` (string, optional): Publication date (ISO8601 format, required for "future" status)
-- `categories` (array of IDs, optional): Category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `tags` (array of IDs, optional): Tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `featured_media_id` (number, optional): Featured image media ID
-- `meta` (object, optional): Meta fields for SEO (e.g., Yoast SEO fields)
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
-- `excerpt` (string, optional): A short summary of the post, shown in post lists and often used as the meta description. If omitted, WordPress makes one from the content (v0.30.0 and later). Posts and pages keep it. Custom post types without excerpt support do not: WordPress ignores it, and the result says that the excerpt was not saved. The item is still created, so do not create it again
-
-**Example Usage:**
+With categories, tags, a featured image and SEO fields:
 
 ```json
 {
-  "tool": "create_advanced_post",
+  "tool": "create_post",
   "arguments": {
     "title": "SEO-Optimized Post",
     "content": "<p>Content with SEO optimization</p>",
@@ -247,28 +296,20 @@ Create a new WordPress post or page with advanced options.
 
 ```
 
-### `create_post_with_embeds`
+### Embedding videos and social media posts {#embeds}
 
-Create a post or page with embedded YouTube videos and social media content appended to the base content.
+`create_post` adds embedded YouTube videos and social media posts after the content (up to v0.32.0, `create_post_with_embeds`):
 
-**Parameters:**
-- `title` (string): Post title
-- `content` (string): Base post content (embeds are added after it)
 - `youtube_urls` (array of strings, optional): YouTube video URLs to embed as video players: `youtube.com/watch?v=…`, `youtu.be/…`, `youtube.com/embed/…`, `youtube.com/shorts/…`, `youtube.com/live/…` or `youtube-nocookie.com/embed/…` (Shorts, live and nocookie URLs from v0.30.0). A `youtube-nocookie.com` URL is embedded with `www.youtube-nocookie.com` (privacy-enhanced mode); the others with `www.youtube.com`. URLs in other forms are not added; the result lists them after `Not embedded (unsupported URL):` (v0.30.0 and later)
 - `social_urls` (array of strings, optional): Social media URLs to embed: X/Twitter, Instagram posts (`instagram.com/p/…`), Facebook or TikTok. Other URLs are not added and are listed in the result in the same way. Both lists accept only URLs on the services' own hosts (for example `www.youtube.com` or `x.com`, not a URL on another site that contains these names)
-- `post_type` (string, optional): `post` or `page`
-- `status` (string, optional): `publish`, `draft`, `pending`, `private`, or a custom status registered on the site (for example by a plugin). Defaults to `draft`. `future` (scheduled) is not available because this tool has no date parameter
-- `categories` (array of IDs, optional): Category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `tags` (array of IDs, optional): Tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
 
-mcp-rs adds each social media URL to the post on its own line, and WordPress decides how to show it. WordPress itself has not embedded Instagram or Facebook since 5.5.2, because Meta requires a developer app and an access token: those URLs stay plain links unless the site has a plugin that embeds them (for example one that takes the app ID and token). The result `Created … with embedded content` means that the URLs were added to the post, not that WordPress shows them as embeds. Check the post's preview to see how they look.
+With `content_format` `markdown`, the embeds are added after the converted content. mcp-rs adds each social media URL to the post on its own line, and WordPress decides how to show it. WordPress itself has not embedded Instagram or Facebook since 5.5.2, because Meta requires a developer app and an access token: those URLs stay plain links unless the site has a plugin that embeds them (for example one that takes the app ID and token). A successful result means that the URLs were added to the post, not that WordPress shows them as embeds. Check the post's preview to see how they look.
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "create_post_with_embeds",
+  "tool": "create_post",
   "arguments": {
     "title": "Rust Conference Highlights",
     "content": "<p>Here are the talks we enjoyed most.</p>",
@@ -286,7 +327,8 @@ Update an existing WordPress post.
 - `post_id` (number): ID of the post to update
 - `post_type` (string, optional): `post` (default) or `page`, or a type listed in [`post_types`](#custom-post-types). A page needs `"post_type": "page"`
 - `title` (string, optional): New post title
-- `content` (string, optional): New post content
+- `content` (string, optional): New post content, replacing the whole body. To change one part of a long post, use [`update_post_block`](#blocks)
+- `content_format` (string, optional): `html` (the default) sends `content` as it is. `markdown` converts Markdown to editor blocks first. See [Markdown](#markdown) (v0.33.0 and later)
 - `excerpt` (string, optional): New excerpt, the short summary shown in post lists and often used as the meta description. `""` lets WordPress make one from the content again. `get_post` shows the current one. A custom post type without excerpt support does not keep it, and the result says so (v0.30.0 and later)
 - `status` (string, optional): New post status: `publish`, `draft`, `pending`, `private`, or `future` (scheduled). `future` needs `date`, unless the post is already scheduled
 - `date` (string, optional): Publication date, ISO8601 in the site's time zone (for example `2030-01-01T10:00:00`). See [Scheduling an existing post](#scheduling-an-existing-post) (v0.29.0 and later)
@@ -333,12 +375,84 @@ To check a draft first and schedule it afterwards, update it with `status: "futu
 - To change the time of a scheduled post, send only `date`
 - `get_posts` with `status: "future"` lists the scheduled posts
 
+### Blocks {#blocks}
+
+The body of a post written in the block editor is a list of blocks, separated by comments such as `<!-- wp:paragraph -->` and `<!-- /wp:paragraph -->`. These tools read the body block by block and change one block, so a long post does not have to be sent again in full, and the rest of the body is sent unchanged (v0.33.0 and later). They need credentials with permission to edit the post. Posts written in the classic editor have no blocks: use `get_post` and `update_post` for them.
+
+- `get_post_blocks`: the blocks of a post or page, in order: block number (nested blocks, such as the items of a list, as `3.1`, `3.2`), block name, attributes and the start of the block's own text, and the post's `version` (its `modified` time and a hash of the content). With `block`, one block's full source. Parameters: `post_id` (required), `post_type`, `block`
+- `update_post_block`: replace, insert before or after, or delete one block. Parameters: `post_id`, `block`, `version` (required), `action` (`replace`, the default, `insert_before`, `insert_after` or `delete`), `content` (the new blocks, not needed for `delete`), `content_format`, `post_type`
+
+`update_post_block` changes nothing if the post was changed after `get_post_blocks` read it (its `version` differs): read it again. The check is not atomic: WordPress has no save that checks the version, so a save made by someone else between the check and this save can still be overwritten. For the same reason, the save is not sent again after an error, even after a 429 (Too Many Requests). `content` must be block markup (text outside block comments is refused, as the editor would show it as a classic block), or Markdown with `content_format: "markdown"`. It may hold several blocks. Inside a list, give `list-item` blocks, or a Markdown list (its items are put in); list items are refused outside a list. Block numbers after the changed block can shift, so read them again before the next change. The change is saved at once, so on a published post it is shown on the site.
+
+WordPress may adjust the HTML when it saves the post, for example removing HTML the account may not use (`unfiltered_html`). Then the result says that the saved content differs from what was sent: check it with `get_post_blocks`.
+
+The block comments are read the same way as WordPress (`parse_blocks`). If they are not balanced (a block opened and not closed, or closed by another name), or blocks are nested more than 64 deep, the block tools refuse the post.
+
+### Markdown {#markdown}
+
+`create_post`, `update_post` and `update_post_block` take `content_format: "markdown"`: `content` is then Markdown, and mcp-rs converts it to the blocks the block editor saves, so that the editor opens it without "This block contains unexpected or invalid content" (v0.33.0 and later).
+
+| Markdown | Block |
+|----------|-------|
+| Paragraph | `core/paragraph` |
+| A paragraph with only an image (`![alt](url)`) | `core/image` (with the media ID if the image is in the media library, see below) |
+| `#` to `######` headings | `core/heading` (`level`, except for `##`) |
+| `-` and `1.` lists, nested lists | `core/list` and `core/list-item` (`ordered`, `start`) |
+| `>` quote | `core/quote`, with the blocks inside |
+| Fenced or indented code | `core/code` |
+| Table (GitHub style, with a header row) | `core/table` (column alignment as `has-text-align-*`) |
+| `---` | `core/separator` |
+| An HTML block | `core/html`, as it is |
+
+Within text, `*em*`, `**strong**`, `` `code` ``, `~~strike~~`, links, images and line breaks become the same HTML. HTML within text, and HTML in a list item, is kept as it is. HTML with a comment that looks like a block comment (`<!-- wp:... -->`) is refused, as it would break the blocks. Text after a nested list in the same list item is refused too, as the item cannot keep that order: put the text before the nested list, or in a new item. Quotes and lists nested more than 64 deep are refused.
+
+An image in a paragraph of its own is linked to the media library when its URL is on the site's host: mcp-rs searches the media library for the words of its file name (without the size suffix such as `-300x200`), and if a media item's file, or one of its sizes, has exactly that URL, the block gets the media ID and size (`{"id":N,"sizeSlug":"medium"}`, `wp-image-N`), as when the image is picked from the media library in the editor. Then the editor can change its size or replace it. An image on another host, one that is not found, and one that cannot be looked up (for example, the account cannot read the media library) keeps its URL without a media ID. Up to 20 images are looked up for one content, four at a time, without resending a failed lookup. The lookups stop after 10 seconds in all, and the images not looked up by then keep their URLs. An image within text keeps its URL.
+
+### Replacing text in many posts {#replace}
+
+`replace_in_posts` replaces a text in the content of many posts or pages at once, such as an old URL, a product name or an affiliate link (v0.33.0 and later). It works in two steps:
+
+1. **Dry run** (the default, `apply` false): nothing is changed. It reads the posts with their editable source and returns the ones whose content contains `find`, with up to three places each (the text around them, as `[old → new]`), a `plan`, and `targets` (each post's ID and version). Show the places to the user
+2. **Apply** (`apply` true): pass the same `find`, `replace`, `case_sensitive` and `post_type`, the `plan`, and the `targets` (remove the posts that should not be changed). Only those posts are changed. A post that was changed after the dry run (its version differs) is skipped and listed, as is a post that could not be read or saved
+
+```json
+{
+  "tool": "replace_in_posts",
+  "arguments": {
+    "find": "https://old-shop.example/",
+    "replace": "https://shop.example/",
+    "status": "any"
+  }
+}
+```
+
+**Parameters:**
+- `find` (string): The text to find, at most 200 characters. It is plain text, not a regular expression
+- `replace` (string): The new text. An empty string removes `find`
+- `case_sensitive` (boolean, optional): Match upper and lower case exactly [default: true]
+- `post_type` (string, optional): `post` (the default), `page`, or a type listed in [`post_types`](#custom-post-types)
+- `status`, `categories`, `tags`, `author`, `after`, `before` (optional, dry run only): Which posts to search, as in [`get_posts`](#get_posts). Without `status`, only published posts
+- `apply` (boolean, optional): `true` to replace [default: false]
+- `plan`, `targets` (with `apply` true): From the dry run
+
+Notes:
+
+- Only the content is changed, not the title or the excerpt
+- One call changes at most 50 posts. When more posts contain `find`, the dry run lists the first 50: apply them, then run the dry run again for the rest. If `replace` contains `find` (such as `x` to `xx`), the changed posts still contain `find`, so the next dry run lists them again, and applying them again would replace the new text again (`xxxx`). Then narrow each dry run (for example with `after` and `before`) to the posts not yet replaced; the dry run warns about this
+- A post whose content would become larger than 8 MB is not changed
+- A change that would break the editor blocks is not made: for example, replacing text inside a block's settings (the JSON in `<!-- wp:image {...} -->`) so that WordPress could no longer read them. The dry run lists those posts; change them with `get_post_blocks` and `update_post_block`
+- Each post is saved at once, one after another, so a published post changes on the site. If saving fails in the middle, the posts before it stay changed; the result lists each post. The check of the version is not atomic: a save made by someone else between the check and the save can still be overwritten
+- To undo a post, restore its previous revision with `get_revisions` and `restore_revision` (see [Revisions](#revisions)), if the site keeps revisions
+- The dry run asks WordPress to search for the longest word of `find`, then checks each post's source itself, so it reads only the posts that may contain it
+- The tool changes posts, so it is not in `@read_only`: allow `replace_in_posts` by name in an API key's or access token's `tools`. The dry run needs that permission too
+
 ### Revisions {#revisions}
 
 WordPress keeps earlier versions (revisions) of posts and pages when they are saved. If the AI changed a post in a way you do not want, go back to an earlier version (v0.30.0 and later). These tools need credentials with permission to edit the post.
 
 - `get_revisions`: the revisions of a post or page, newest first, with the revision ID, date, author, title, length and the start of the content. Parameters: `post_id` (required), `post_type` (`post`, the default, or `page`)
 - `get_revision`: one revision's title, excerpt and content. Parameters: `post_id`, `revision_id` (required), `post_type`, `format` (`raw`, the default, `rendered` or `text`, as in `get_post`)
+- `compare_revisions`: what changed between two versions, as a unified diff of the title, content and excerpt (v0.33.0 and later). The content is compared line by line as editable source (HTML with block comments). Fields that did not change are only named. If WordPress does not return the source of one version, that field is compared as rendered HTML on both sides, and the result says so. A field only one version has (for example, a post type without excerpts in an old revision) is not compared (the result names it). A diff longer than 400 lines or 32 KB is cut, and the result says so; read the full versions with `get_revision` and `get_post`. Use it to see the differences before `restore_revision`; the restore itself writes the revision's source as it is then, so a field compared as rendered HTML or not compared may still change. Parameters: `post_id`, `from_revision_id` (required, the older version), `to_revision_id` (the newer version; omit it to compare with the current content), `post_type`
 - `restore_revision`: replace the title, content and excerpt of the post with those of the revision. For a post type without some of them (such as no editor), only the ones the revision has are replaced, and the result lists them. The status, publish date, slug, categories and tags are not changed, so a published post stays published with the restored content. Parameters: `post_id`, `revision_id` (required), `post_type`
 
 When revisions are enabled on the site, WordPress saves the content before the restore as a revision, so a restore can usually be undone the same way. The site may turn revisions off or limit how many it keeps (`WP_POST_REVISIONS`); then the content before the restore may not be kept, so read it with `get_post` first if you must keep it. A revision of another post is refused.
@@ -389,19 +503,21 @@ Notes:
 
 ### `get_posts`
 
-Retrieve WordPress posts. By default, only published posts.
+Retrieve WordPress posts, pages or custom post type items. By default, only published posts.
 
 **Parameters:**
+- `post_type` (string, optional): `post` (default), `page`, a type listed in [`post_types`](#custom-post-types), or `all` (v0.33.0 and later). `page` lists pages (up to v0.32.0, `get_pages`): pages have no `categories` and `tags`, and `orderby` also takes `menu_order`. `all` lists every published post and page (up to v0.32.0, `get_all_content`) and takes no other parameters
 - `status` (string, optional): Which posts to list: `publish` (default), `future` (scheduled), `draft`, `pending`, `private`, or `any`. Several can be given with commas, for example `future,draft` (v0.29.0 and later). Other than `publish`, the credentials must be allowed to edit posts
 - `search` (string, optional): Keyword to search for in the title and content
-- `categories`, `tags` (arrays of IDs, optional): Only posts in any of these categories, or with any of these tags (`get_categories` and `get_tags` list the IDs). Refused for a custom post type without categories or tags on the site, because WordPress would ignore the filter and return the unfiltered list (v0.30.0 and later)
+- `categories`, `tags` (arrays of IDs, optional): Only posts in any of these categories, or with any of these tags (`get_terms` lists the IDs). Refused for a custom post type without categories or tags on the site, because WordPress would ignore the filter and return the unfiltered list (v0.30.0 and later)
 - `author` (number, optional): Author user ID
 - `after`, `before` (string, optional): Only posts published after or before this date or date-time, in the site's time zone (`2026-11-01` or `2026-11-01T09:00:00`)
+- `modified_after`, `modified_before` (string, optional): Only posts last modified after or before this date or date-time, in the same form (v0.33.0 and later). Each item of the list also has its `modified` date-time
 - `orderby` (optional): `date` (default), `modified`, `title`, `id`, `slug`, `author`, or `relevance` (with `search`)
 - `order` (optional): `desc` (default) or `asc`
 - `per_page` (1-100), `page` (from 1) (optional)
 
-Without any of `search`, `categories`, `tags`, `author`, `after`, `before`, `orderby`, `order`, `per_page`, and `page`, `get_posts` returns all posts, up to 100 pages of 100 (10,000 posts). With more, it returns an error instead of a list that is missing posts: read them one page at a time with `per_page` and `page`, or narrow them down (v0.30.0 and later; up to v0.29.0, it returned the first 10,000 as if they were all). The full list is read 100 posts at a time, not as one snapshot: if posts are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or a post appears twice, but a post can still be missed in rare cases. With any of them (v0.29.0 and later), it reads only one page (20 posts unless `per_page` is given), and the first line shows the page and the total, for example `Found 3 posts (page 1 of 3, 3 per page; 8 in total)`. Use `page` for the next ones:
+Without any of `search`, `categories`, `tags`, `author`, `after`, `before`, `modified_after`, `modified_before`, `orderby`, `order`, `per_page`, and `page`, `get_posts` returns all posts, up to 100 pages of 100 (10,000 posts). With more, it returns an error instead of a list that is missing posts: read them one page at a time with `per_page` and `page`, or narrow them down (v0.30.0 and later; up to v0.29.0, it returned the first 10,000 as if they were all). The full list is read 100 posts at a time, not as one snapshot: if posts are added, removed or re-dated while it is read, mcp-rs reads it again when the total changes or a post appears twice, but a post can still be missed in rare cases. With any of them (v0.29.0 and later), it reads only one page (20 posts unless `per_page` is given), and the first line shows the page and the total, for example `Found 3 posts (page 1 of 3, 3 per page; 8 in total)`. Use `page` for the next ones:
 
 ```json
 {
@@ -410,13 +526,14 @@ Without any of `search`, `categories`, `tags`, `author`, `after`, `before`, `ord
 }
 ```
 
-### `get_pages`
+To find posts not updated for a long time, list the posts last modified before a date, the oldest first:
 
-Retrieve WordPress pages. It takes the same `status`, `search`, `author`, `after`, `before`, `orderby` (also `menu_order`), `order`, `per_page`, and `page` as `get_posts` (v0.29.0 and later), but not `categories` and `tags`, which pages do not have.
-
-### `get_all_content`
-
-Retrieve both WordPress posts and pages.
+```json
+{
+  "tool": "get_posts",
+  "arguments": { "modified_before": "2025-12-01", "orderby": "modified", "order": "asc", "per_page": 50 }
+}
+```
 
 ### `get_post`
 
@@ -440,6 +557,311 @@ The output has an `Excerpt:` line with the post's excerpt, in the same format as
 
 The output also has a `Featured Media:` line with the featured image's media ID and URL, for example `Featured Media: 123 (https://example.com/wp-content/uploads/photo.png)`. It shows `none` when no featured image is set. If the media item cannot be fetched, only the ID is shown.
 
+The output has a `Link:` line with the post's URL, or, for a post that is not published, a `Preview:` line (v0.33.0 and later; see [Checking a post before publishing](#before-publishing)).
+
+### Checking a post before publishing {#before-publishing}
+
+From v0.33.0, mcp-rs helps you check a post that the AI wrote, for example on your phone, before you tell it to publish the post.
+
+**Preview URL.** `get_post`, `create_post` and `update_post` return the post's URL. For a post that is not published (a draft, a scheduled or pending post, or a private one), they return WordPress's preview URL instead, for example `Preview: https://example.com/?p=123&preview=true`. Open it in a browser that is signed in to WordPress: a draft cannot be seen without signing in. Its URL changes when it is published. To share a draft with someone who cannot sign in, use a plugin such as Public Post Preview, which makes a link in the editor; mcp-rs cannot make that link, because the plugin makes its key on the server.
+
+**`check_social_preview`.** Checks the title, description and image that social media (X, Facebook and others) will show when the post is shared, before it is published. It changes nothing.
+
+- `post_id` (number): ID of the post or page
+- `post_type` (string, optional): `post` (default), `page`, or an allowed custom post type
+
+The values come from Yoast SEO (`yoast_head_json`) if it is installed. Otherwise they come from the post's title, excerpt and featured image, which themes and SEO plugins usually use. WordPress itself does not output these tags (OGP), so the theme or plugin may use other values; after publishing, check the page with each service's own preview tool. The result warns when:
+
+- the title or the description (excerpt) is empty
+- there is no featured image, even when an SEO plugin shows a default image instead
+- the image is smaller than 1200x630 pixels, or taller than it is wide (social media crop it to about 1.91:1)
+
+```
+Social preview of post 123 (Status: draft), from the post's title, excerpt and featured image:
+Title: Building an MCP server in Rust (30 characters)
+Description: (empty)
+Image: https://example.com/wp-content/uploads/cover.jpg (800x600)
+Preview: https://example.com/?p=123&preview=true (open it in a browser signed in to WordPress; ...)
+Warnings:
+- The description is empty: write an excerpt (excerpt in update_post). ...
+- The image is 800x600, smaller than 1200x630: social media may show it small or blurred.
+```
+
+**Announcements.** The prompt `announce_post` asks the AI to write posts announcing the post on social media, fitted to each platform's length limit (see [Prompts](#prompts)). It does not post them.
+
+### Checking headings, links and images {#post-structure}
+
+**`check_post_structure`** (v0.33.0 and later). Checks the structure of a post, page or custom post type item for SEO, in the HTML that the site shows. It changes nothing.
+
+- `post_id` (number): ID of the post or page
+- `post_type` (string, optional): `post` (default), `page`, or an allowed custom post type
+- `check_links` (boolean, optional): Request each link to this site (default `true`). `false` only lists the links
+
+The result has:
+
+- **Headings**: the `h1` to `h6` of the content, indented as an outline
+- **Internal links**: each link to this site (the site in `url`; `www.` or not, and `http://` or `https://`, count as the same site), with its text and status. mcp-rs requests each page once with `HEAD` (`GET` if the server refuses `HEAD`), without signing in, so a link to a draft shows as broken, as it does for readers. The status is `OK` with the post it goes to (from the `Link` header that WordPress sends, for example `posts 12`), `BROKEN` (404 or 410), a redirect, or another status. A redirect to another site is not followed. At most 50 different links are checked, 4 at a time, each for up to 10 seconds and 60 seconds in all
+- **External links**: links to other sites. They are only listed: mcp-rs sends no request to other sites
+- **Images**: the images without alt text (no `alt`, or an empty one)
+
+It warns about:
+
+- an `h1` in the content (the theme usually shows the title as the page's `h1`), a first heading below `h2`, a skipped level (`h2` followed by `h4`), and empty headings
+- broken links, redirected links, and links to this site with `http://` on an `https://` site
+- links without text, and images without alt text
+
+```
+Structure of post 123 (Status: publish): Building an MCP server in Rust
+Link: https://example.com/mcp-server/
+Headings (3):
+- h2 Setup
+- h2 Writing a tool
+    - h4 Testing
+Internal links (2):
+- https://example.com/rust-intro/ "Rust intro": OK (200), posts 45
+- https://example.com/old-page/ "the old guide": BROKEN (404)
+External links (1, not checked):
+- https://modelcontextprotocol.io/ "MCP"
+Images (2, 1 without alt text):
+- https://example.com/wp-content/uploads/diagram.png: no alt attribute
+Warnings:
+- h2 "Writing a tool" is followed by h4 "Testing", skipping a level: use h3 instead, so that the outline has no gaps.
+- 1 internal link(s) are broken: fix or remove them (update_post, or replace_in_posts for links in many posts).
+- 1 image(s) have no alt text: ...
+```
+
+**Images without alt text in the media library.** `get_media` with `missing_alt: true` lists the images whose alt text is empty. Set it with `update_media` (`alt_text`). This does not change images already in posts: the block editor copies the alt text into the post when the image is inserted, so fix those in the post (`check_post_structure` lists them).
+
+### Measuring page speed {#page-speed}
+
+**`measure_page_speed`** (v0.33.0 and later). Measures how fast a page of the site loads, with [Google PageSpeed Insights](https://pagespeed.web.dev/) (Lighthouse), and returns only the key points. It changes nothing on the site.
+
+- `url` (string, optional): the page to measure. A full URL of a page of this site (such as the `Link:` of `get_post`), or a path relative to the site URL, such as `/about/` (for a site at `https://example.com/blog`, `/about/` is `https://example.com/blog/about/`). Defaults to the site's home page
+- `strategy` (string, optional): `mobile` (default; what Google uses for search) or `desktop`
+
+Only pages of the configured WordPress sites can be measured: the URL must have the same scheme, host and port as the site's `url`, and be under its path (such as `/blog/`). mcp-rs refuses any other URL before sending anything. **The page URL is sent to Google**, which loads the page itself, without signing in: only published pages can be measured, not drafts, scheduled or private posts (Google sees what a visitor sees). A measurement takes about 10 to 60 seconds.
+
+The result has:
+
+- **Performance score**: 0 to 100
+- **Lab data**: Largest Contentful Paint (LCP), Cumulative Layout Shift (CLS), Total Blocking Time (TBT), First Contentful Paint (FCP) and Speed Index, from one page load by Google
+- **Field data**: LCP, Interaction to Next Paint (INP), CLS and FCP from real Chrome users over the last 28 days (the 75th percentile, rated `FAST`, `AVERAGE` or `SLOW`), when the page (or, failing that, the whole site) has enough visits. Otherwise the result says there is no field data. INP is measured only from real users, so it is not in the lab data
+- **Opportunities**: up to 5 improvements with the largest estimated savings. From Lighthouse 13, Google reports most of them as insights with the savings for each metric (such as `LCP 1.5 s, FCP 300 ms`); they are ordered by the largest of these
+
+```
+PageSpeed Insights for https://example.com/hello/ (mobile)
+Performance score: 72/100
+
+Lab data (one page load measured by Google):
+- Largest Contentful Paint (LCP): 3.4 s
+- Cumulative Layout Shift (CLS): 0.02
+- Total Blocking Time (TBT): 210 ms
+- First Contentful Paint (FCP): 1.8 s
+- Speed Index: 3.9 s
+
+Field data: none (the page does not have enough visits from real Chrome users). INP is measured only from real users, so it is not available.
+
+Opportunities (estimated savings):
+- Reduce unused JavaScript: 1.1 s
+- Serve images in next-gen formats: 650 ms
+```
+
+**API key.** Without an API key, Google allows only a small number of requests, shared by everyone who calls the API without a key, so a measurement often fails with "too many requests (429)". The API is free with a key (25,000 requests a day for each project, without a billing account). To create one in the [Google Cloud console](https://console.cloud.google.com/):
+
+1. Choose or create a project at the top of the page
+2. Open **APIs & Services** > **Library**, search for **PageSpeed Insights API**, and choose **Enable**
+3. Open **APIs & Services** > **Credentials** in the left menu, choose **+ Create credentials** at the top, and choose **API key** from the list. If a page asks which kind of data you access ("User data" or "Application data"), you are in the wizard instead: cancel it, since both choices create an OAuth client or a service account, not an API key
+4. Give the key a name (such as `mcp-rs PageSpeed`). Under **API restrictions**, choose only **PageSpeed Insights API** (if it is not in the list, enable it first, step 2). Leave **Application restrictions** at **None**: mcp-rs sends the requests from your computer, so website restrictions do not apply, and an IP address restriction stops working when your address changes. Choose **Create** and copy the key
+
+Store it in the OS credential store with the same command as the [API keys of plugins](../plugins/#using-another-sites-api-without-giving-the-plugin-its-key). It asks three questions in this order; type the URL and the header name, since pressing Enter alone at the header name uses `Authorization`, which Google does not accept:
+
+```sh
+mcp-rs api-site-keyring set pagespeed
+# API URL:      https://www.googleapis.com
+# Header name:  X-Goog-Api-Key
+# Header value: the API key (not shown while typing)
+```
+
+Then name the entry in the config file, and restart mcp-rs:
+
+```toml
+[pagespeed]
+keyring = "pagespeed"   # optional; without it, requests are sent without a key
+```
+
+- mcp-rs sends the key only to `https://www.googleapis.com`, in the `X-Goog-Api-Key` header, never in the URL. The entry must have been stored for that URL and that header; otherwise mcp-rs does not send it
+- If the key cannot be read when mcp-rs starts (no entry, or one for another URL or header), mcp-rs does not fall back to sending without a key: `measure_page_speed` returns an error that says why, and `mcp_rs_status` shows it. `mcp-rs check` reports a missing or mismatched key, also with `--offline`
+- One `[pagespeed]` is shared by all the sites. `mcp-rs uninstall` offers to delete the entry
+- mcp-rs connects to Google only when the tool is called, and the WordPress tools work the same when Google cannot be reached
+
+### Abilities API {#abilities}
+
+From WordPress 6.9, WordPress and its plugins register *abilities*: things they can do, each with a name such as `yoast-seo/get-post-seo-data`, a description, an input and output schema, and whether it only reads, changes data, or is destructive. From v0.33.0, mcp-rs uses them through the REST API (`wp-abilities/v1`), so the AI can use what a plugin offers without a tool written for that plugin. For example, on a site with Yoast SEO 29 and Rank Math:
+
+| Ability | What it does |
+|---|---|
+| `yoast-seo/get-post-seo-data` | Reads a post's SEO title, meta description, focus keyphrase, canonical, robots (noindex and others), Open Graph and X values, both as stored and as output |
+| `yoast-seo/update-post-seo-data` | Changes those values for one post (only the fields given; an empty value clears one) |
+| `rank-math/get-post-seo-meta` | Reads a post's Rank Math title, description, focus keyword, robots, canonical, Open Graph and X values, and SEO score |
+| `rank-math/audit-site-seo` | Runs Rank Math's site SEO audit |
+
+Which abilities exist depends on the site's WordPress and plugins, and on what the credentials may do.
+
+- **`get_abilities`**: Lists the abilities: name, label, category, kind (`read-only`, `changes data` or `destructive`) and the tool that runs it. `namespace` (for example `yoast-seo`) and `category` narrow the list. With `name`, it returns one ability's description and its input and output schema
+- **`get_ability_result`**: Runs a read-only ability and returns its result. Parameters: `name`, and `input` as the ability's input schema says, usually an object such as `{"post_id": 123}`. It refuses abilities that are not read-only
+- **`run_ability`**: Runs an ability that changes data, with the same parameters. It runs only the abilities listed in `abilities` in the config, and refuses read-only ones (use `get_ability_result`)
+
+```toml
+[handlers.wordpress]
+# Abilities that run_ability may run. A name, or a prefix ending with *
+abilities = ["yoast-seo/update-post-seo-data"]
+# or all the abilities of a plugin:
+# abilities = ["yoast-seo/*"]
+```
+
+- Without `abilities`, only read-only abilities can be run. mcp-rs treats an ability as read-only only when it says so (`readonly: true`); one that does not say is treated as one that changes data
+- `get_ability_result` is read-only, so an API key or access token limited to `@read_only` can use it. `run_ability` is not
+- WordPress still checks the credentials: an ability runs only if the WordPress user may do what it does (for example, editing the post)
+- Long results are cut at 100,000 characters
+- On a site without the Abilities API (WordPress 6.8 and earlier), the tools return an error that says so
+
+```json
+{
+  "tool": "get_ability_result",
+  "arguments": { "name": "yoast-seo/get-post-seo-data", "input": { "post_id": 123 } }
+}
+```
+
+### Plugin REST APIs {#plugin-rest-api}
+
+Plugins add their own REST API routes under a namespace, such as `redirection/v1` (Redirection) or `rankmath/v1` (Rank Math). From v0.33.0, two tools send requests to them, so the AI can use a plugin without a tool written for that plugin. They use only the namespaces and methods you allow in `rest_namespaces` in the config; without it, they send nothing.
+
+- **`get_rest_data`**: Sends a `GET` request and returns the response. Parameters: `path`, the route after `/wp-json/` (for example `redirection/v1/redirect`), and `query`, an object of query parameters (for example `{"per_page": 10}`). With the namespace alone as `path` (for example `redirection/v1`), WordPress lists the namespace's routes and their parameters
+- **`run_rest_request`**: Sends a `POST`, `PUT`, `PATCH` or `DELETE` request. Parameters: `method`, `path`, `query`, and `body`, the JSON body
+
+```toml
+[handlers.wordpress]
+rest_namespaces = [
+  # GET only (methods left out)
+  { namespace = "redirection/v1" },
+  # GET and POST
+  { namespace = "rankmath/v1", methods = ["GET", "POST"] },
+]
+```
+
+For example, to set a post's Rank Math SEO title and description (Rank Math has no ability for this):
+
+```json
+{
+  "tool": "run_rest_request",
+  "arguments": {
+    "method": "POST",
+    "path": "rankmath/v1/updateMeta",
+    "body": {
+      "objectType": "post",
+      "objectID": 123,
+      "meta": { "rank_math_title": "...", "rank_math_description": "..." }
+    }
+  }
+}
+```
+
+- **mcp-rs does not check the values**: unlike the other tools, it sends what the AI gives, and the plugin saves it. Allow only the namespaces you want the AI to use, and write methods other than `GET` only when the AI should change data there
+- A namespace allows every route under it (`redirection/v1` allows `redirection/v1/redirect/5`). When two entries match, as `redirection/v1` and `redirection/v1/redirect` do, the longer one decides the methods for the routes under it: with `redirection/v1` (GET) and `redirection/v1/redirect` (POST only), a `GET` of `redirection/v1/redirect/5` is refused, while other routes under `redirection/v1` can still be read. Paths may contain letters, digits, `-`, `_`, `.` and `~` between `/`; `..`, `%`, `?` and `#` are refused, so a path cannot leave the namespace
+- WordPress's own namespace (`wp/v2`) cannot be allowed: use the other WordPress tools, which check the values. `wp-abilities` (use the [Abilities API](#abilities) tools and `abilities`) and `batch` (which sends requests to other routes) cannot be allowed either
+- Query parameters that change how WordPress handles the request are refused: names starting with `_` (such as `_method`, which can turn a `GET` into a `DELETE`, and `_embed`), except `_fields`, and `rest_route`
+- WordPress still checks the credentials: a route works only if the WordPress user may do what it does
+- The response is returned as it is, so it may contain personal data (for example customers' addresses in WooCommerce). Long responses are cut at 100,000 characters; use `per_page`, `page` or `_fields` to get less. A response larger than 32 MiB is not read: the tool returns an error
+- Redirects are not followed: a route that answers with a redirect (3xx) returns an error, so a request cannot be sent on to a route or site that is not allowed
+- The tools' descriptions list the namespaces and methods allowed on each site, so the AI knows what it can use before sending a request
+- `get_rest_data` is read-only, so an API key or access token limited to `@read_only` can use it. `run_rest_request` is not
+
+### Site search, plugins and themes {#site-info}
+
+From v0.33.0, three read-only tools tell the AI more about the site:
+
+- **`search_site`**: Searches the published posts, pages and other public post types at once, as the site's own search does (`/wp/v2/search`), and returns each result's ID, title, URL, type and subtype (the post type). Use it to find posts to link to from another post. Parameters: `search`, `type` (`post`, the default; `term` for categories, tags and other taxonomies; or `post-format`), `subtype` (for example `page` or `post,page`), `per_page` (1 to 100, default 10) and `page`. Drafts and private posts are not found; use `get_posts` with `status` for those
+- **`get_plugins`**: Lists the installed plugins with their version and status (`active`, `inactive` or `network-active`), to know which features the site has, such as which SEO plugin is in use. `status` (`active` or `inactive`) lists only those. WordPress lists plugins only to users with the `activate_plugins` capability (administrators); with other credentials, the tool returns an error that says so. mcp-rs does not activate, deactivate or install plugins
+- **`get_themes`**: Lists the installed themes with their version, status, parent theme (for a child theme) and whether each is a block theme (WordPress 6.3 and later). Listing every theme needs the `switch_themes` capability; without it, the tool lists only the active theme and says so
+
+### Site maintenance {#maintenance}
+
+From v0.33.0, four read-only tools help with running the site. None of them changes anything:
+
+- **`get_site_health`**: Runs the Site Health checks that WordPress offers over the REST API (automatic updates, loopback requests, HTTPS, the connection to WordPress.org and the page cache) and returns each one's result (`critical`, `recommended` or `good`) and what to do, with its links, the ones to fix first. Some checks take several seconds. A check that the site's WordPress version does not have is listed as not available, and a check that the configured user may not run is named in the result. The check of the `Authorization` header is not run: it needs a test value that only the Site Health screen sends, so run it there (mcp-rs signs in through that header, so the header works whenever the other checks run). The Site Health screen in the WordPress admin (**Tools → Site Health**) has more checks, such as the PHP version, which WordPress does not offer over the REST API. Needs the `view_site_health_checks` capability (administrators). `wordpress_health_check`, by contrast, checks only whether mcp-rs can use the site
+- **`get_unused_media`**: Lists the media files that no post seems to use, the oldest first (at most 200): files that are not in the content or the featured image of any post or page (or allowed custom post type) in any status, including drafts and statuses that plugins add (but not posts in the trash), and are not the site logo or icon. The site logo and icon are read from the REST API index, which an Editor may read; if they cannot be read, the result says so. A file counts as used when the content has its URL (or the URL of one of its sizes) or its ID (an image block's `id`, the `wp-image-` class, a gallery's `ids`). Widgets, the theme's header and background images, menus, custom fields and data that plugins keep (such as product galleries) are not checked, nor is an allowed custom post type that cannot be read (the result names it and goes on with the others), so the result is a list of candidates: check each one before deleting it. `delete_media` deletes a file permanently. It reads the whole media library and every post, so it takes a while on a large site, and needs credentials that may edit others' posts (an Editor or Administrator)
+- **`get_users`**: Lists the users with their ID, display name and slug, to find the ID to pass as `author` to `get_posts`. It asks WordPress for these three fields only, so no email address or other personal data is read. WordPress lists only users who have published posts, unless the configured user may list users (administrators)
+- **`get_post_markdown`**: Returns a post, page or allowed custom post type item as Markdown with YAML front matter, to keep a copy or move it to another system. Parameters: `post_id` (required) and `post_type` (default `post`)
+
+```markdown
+---
+title: "Hello world"
+id: 7
+type: "post"
+status: "publish"
+date: "2026-01-02T03:04:05"
+link: "https://example.com/hello-world/"
+slug: "hello-world"
+author: "Ann"
+categories: ["News"]
+tags: ["Rust", "MCP"]
+excerpt: "A short summary"
+featured_image: "https://example.com/wp-content/uploads/2026/01/cover.jpg"
+---
+
+Body with **bold**, [links](https://example.com/) and images.
+```
+
+- A post written in the block editor is converted from its source (the block markers are left out). A synced pattern placed in it is replaced with the pattern's content; one that cannot be read is marked as missing in the body, and once the post would grow past 4 MiB, or after 50 patterns or 4 MiB of pattern content have been read, further patterns are marked as not expanded; a post written in the classic editor is converted from the HTML WordPress shows, which has its paragraphs
+- Headings, paragraphs, lists, quotes, code, tables, links and images become Markdown. Images and embeds keep their URLs on the site, so download them separately if the copy must not depend on the site. Layout that Markdown has no form for (columns, buttons, colors) is reduced to its text, and shortcodes stay as written
+- Category and tag names, the author's name and the featured image URL are read with separate requests; if one cannot be read, the front matter has the ID instead
+- A password-protected post can be exported only with credentials that may edit it
+
+### Reusable blocks and patterns {#patterns}
+
+*Reusable blocks* are parts that users make in the editor and use in many posts, such as a call to action. Since WordPress 6.3 the editor calls them *patterns*: a *synced* one is placed in a post as a reference, so a change to it shows everywhere it is placed; an *unsynced* one is a starting point whose content is copied into a post. *Block patterns* are ready-made layouts that WordPress, the theme and plugins register.
+
+- **`get_reusable_blocks`**: Lists the reusable blocks (ID, title, status, whether synced, last modified), 20 per page by default (`search`, `per_page`, `page`). With `block_id`, returns one block's content
+- **`create_reusable_block`**: Creates a reusable block from `title` and `content` (block markup, or Markdown with `content_format: "markdown"`). `synced: false` makes an unsynced pattern (WordPress 6.3 and later; on an older WordPress the result says it was saved as synced). It is ready in the editor at once, and shown on the site only where a post places it. Like the other tools, it refuses before sending: a title with no text, and content that is not block markup
+- **`get_block_patterns`**: Lists the registered block patterns (name, title, categories, description, source), filtered by `category` or `search`. With `name`, returns one pattern's content to copy into a post. Needs WordPress 6.0 or later
+
+To place a synced reusable block in a post, put its reference in the content (`create_post`, `update_post` or `update_post_block`):
+
+```html
+<!-- wp:block {"ref":123} /-->
+```
+
+These tools need a WordPress user who may edit posts (`edit_posts`). Reusable blocks are used through these tools, not through `post_types`: `wp_block` does not need to be listed there.
+
+### Navigation menus {#menus}
+
+From v0.33.0, five tools change a classic theme's navigation menus (WordPress 5.9 and later), for example to put a new page in the header menu after publishing it:
+
+- **`get_menus`**: Lists the menus (ID, name, the locations where each is shown) and the theme's menu locations (such as the header and footer, with the ID of the menu shown there)
+- **`get_menu_items`**: Lists one menu's items in the order they are shown: ID, title, URL, what each links to, its parent, its position among the items with the same parent, and its depth (0 is the top level)
+- **`create_menu_item`**: Adds a link to a post or page (`post_id`, with `post_type`, default `post`), to a category, tag or other term's archive (`term_id`, with `taxonomy`, default `category`), or to a `url` (with `title`). `parent` puts it under another item, and `position` (from 1) sets its place among the items with the same parent; by default it is added at the end of the top level
+- **`update_menu_item`**: Changes an item's `title` (for a link to a post or term, `""` goes back to its name), its `url` (links to a url only), or moves it with its sub-items (`parent`, `position`). The other items' order is updated to match
+- **`delete_menu_item`**: Removes an item, permanently (menu items have no trash). Its sub-items move up to its place. The linked post or page is not changed
+
+```json
+{
+  "tool": "create_menu_item",
+  "arguments": { "menu_id": 2, "post_id": 123, "post_type": "page", "position": 3 }
+}
+```
+
+- Changes show on the site at once, wherever the menu is assigned
+- Like the other tools, they refuse before sending: a link to a url without a title, a title with no text (in `update_menu_item`, `""` is allowed for a link to a post or term and goes back to its name), a `position` past the end, a url other than `https://`, `http://`, a path starting with `/` or `#...` (WordPress drops `javascript:` and others, leaving an empty link), and a parent that is not an item of the same menu or would put an item under itself
+- The order of a menu is one number per item across the whole menu. Moving an item renumbers the items after it, one request each; if one fails, the error says how many were changed, so check the order with `get_menu_items`. Removing an item moves its sub-items up; when the numbers follow the menu's order (as they usually do), it changes only their parent, the last one first, so trying again after a failure keeps their order. Otherwise it renumbers the items like a move, so after a failure check the order with `get_menu_items` before trying again
+- A new item without a `position` goes to the end of its parent's sub-items (or of the menu)
+- A menu whose items' parents form a loop (which WordPress does not show) is refused for moving and removing items: fix it in the WordPress admin first
+- Within one mcp-rs server, one change to a menu runs at a time, so two requests at once (over HTTP) do not overwrite each other's order. Changes from another mcp-rs process, the WordPress admin or other tools are not held back, and can overwrite the order
+- A link to a post type other than post and page needs that type in `post_types` in the config, like the other tools
+- They do not create or delete menus, or assign a menu to a location: do that in the WordPress admin (Appearance → Menus)
+- Menus need a WordPress user with the `edit_theme_options` capability (administrators); otherwise the tools return an error that says so
+
+**Block themes.** On a block theme (such as Twenty Twenty-Five), the header usually shows a Navigation block, whose links are blocks stored in a navigation post (post type `wp_navigation`), not in these menus. `get_menus` lists the navigation posts on a block theme. To change one, add `wp_navigation` to `post_types` in the config, then read it with `get_post_blocks` and change a link with `update_post_block` (`post_type: "wp_navigation"`).
+
 ## Media Management
 
 ### `upload_media`
@@ -451,6 +873,9 @@ Upload a media file to WordPress media library.
 - `file_path` (string): Absolute path of a file on the machine running mcp-rs. Disabled unless [`upload_allowed_dirs`](#configuration) is set
 - `filename` (string): Original filename. Its extension must match `mime_type` (e.g., `photo.jpg` for `image/jpeg`). Required with `file_data`. With `file_path`, defaults to the file's name
 - `mime_type` (string): MIME type. Must be one of the [supported file types](#supported-file-types). Required with `file_data`. With `file_path`, defaults to the type for the file's extension
+- `max_width`, `max_height` (integer, optional): Shrink a JPEG, PNG or WebP image to fit within this width and height, keeping its proportions. See [Shrinking and converting images](#image-resize) (v0.33.0 and later)
+- `convert_to` (string, optional): `webp` converts a JPEG, PNG or WebP image to lossy WebP (v0.33.0 and later)
+- `quality` (integer, optional): Quality of a rewritten JPEG or WebP image, 1 to 100 (default 80) (v0.33.0 and later)
 
 The upload is rejected before anything is sent to WordPress if the MIME type is not supported, the extension does not match the MIME type, the file content does not match the MIME type, the filename contains path separators or control characters, or the file is too large. These checks apply to `file_path` too, so files other than the supported types (such as `.env`) cannot be sent even from an allowed folder.
 
@@ -489,11 +914,36 @@ With `file_path` (`filename` and `mime_type` are taken from the file):
 }
 ```
 
+#### Shrinking and converting images {#image-resize}
+
+A photo from a phone or camera is often several MB and over 4000 pixels on a side. Sent as it is, it makes the site slower and uses the server's storage. Resizing it on the server (with a WordPress plugin) adds to the server's load and keeps the large original. With `max_width`, `max_height`, `convert_to` and `quality`, mcp-rs makes the image smaller before sending it (v0.33.0 and later):
+
+```json
+{
+  "tool": "upload_media",
+  "arguments": {
+    "file_path": "C:/Users/me/Pictures/blog/photo.jpg",
+    "max_width": 1600,
+    "max_height": 1600,
+    "convert_to": "webp"
+  }
+}
+```
+
+- They work with JPEG, PNG and WebP images, from `file_path` or `file_data`. Other files (and an animated WebP or PNG, which would lose its animation) are refused when one of them is passed
+- `max_width` and `max_height` shrink the image to fit within them, keeping its proportions. A smaller image is not enlarged: if it already fits and neither `convert_to` nor `quality` is passed, it is sent as it is
+- `convert_to: "webp"` converts the image to lossy WebP with libwebp. The filename extension changes to `.webp` and the MIME type to `image/webp`. Transparency is kept
+- `quality` (1 to 100, default 80) is the quality of a JPEG or WebP image. Passing it rewrites a JPEG or WebP image even when it is not shrunk. PNG is lossless, so `quality` does not apply to it, and passing it alone sends a PNG as it is
+- A rewritten image is turned upright according to its EXIF orientation (a portrait photo stays portrait). Its color profile (ICC) is kept, so the colors of a photo in Display P3 (such as from an iPhone) do not change (a profile that does not match the written pixels, such as a gray profile in a WebP, which is always RGB, is dropped). A PNG keeps its bit depth (16-bit) and a gray image stays gray. Its other EXIF data, such as the date taken and the location (GPS), is not kept. An image that is sent as it is keeps all of its data
+- The size limit (10 MiB) applies to the file before and after the change. The image may be at most 20,000 pixels on a side, and a WebP at most 16,383. Up to two images are shrunk or converted at a time. An image whose pixels would take more than 512 MiB of memory is refused before they are read, and an image that is sent as it is is not decoded
+- The result gives the size before and after, in pixels and bytes
+
 ### `get_media`
 
 Retrieve all WordPress media files.
 
-**Parameters:** None
+**Parameters:**
+- `missing_alt` (boolean, optional): List only the images whose alt text is empty (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 
 ### `get_media_item`
 
@@ -539,20 +989,9 @@ Delete WordPress media file.
 
 WordPress does not support moving media to the trash unless the site enables it (`MEDIA_TRASH`), so `force: true` is usually required. Without it, WordPress returns `rest_trash_not_supported`.
 
-### `create_post_with_featured_image`
-
-Create a post with a featured image in one operation.
-
-**Parameters:**
-- `title` (string): Post title
-- `content` (string): Post content
-- `featured_media_id` (number): Media ID from uploaded image. If WordPress does not set it (for example, the ID does not exist), the post is still created: the result says so and gives the post ID. Do not create the post again; check the media ID and use `set_featured_image`
-- `status` (string, optional): `publish`, `draft`, `pending`, `private`, or a custom status registered on the site (for example by a plugin). Defaults to `draft`. `future` (scheduled) is not available because this tool has no date parameter
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
-
 ### `set_featured_image`
 
-Set featured image for an existing post.
+Set the featured image of an existing post, for example right after `upload_media`. Only the featured image is changed; to change it together with other fields, use `update_post` with `featured_media_id`.
 
 **Parameters:**
 - `post_id` (number): ID of the post to update
@@ -594,7 +1033,8 @@ Update an existing WordPress post with comprehensive options.
 - `post_id` (number): ID of post to update
 - `post_type` (string, optional): `post` (default) or `page`, or a type listed in [`post_types`](#custom-post-types). A page needs `"post_type": "page"`
 - `title` (string, optional): New post title
-- `content` (string, optional): New post content
+- `content` (string, optional): New post content, replacing the whole body. To change one part of a long post, use [`update_post_block`](#blocks)
+- `content_format` (string, optional): `html` (the default) sends `content` as it is. `markdown` converts Markdown to editor blocks first. See [Markdown](#markdown) (v0.33.0 and later)
 - `excerpt` (string, optional): New excerpt, the short summary shown in post lists and often used as the meta description. `""` lets WordPress make one from the content again. `get_post` shows the current one. A custom post type without excerpt support does not keep it, and the result says so (v0.30.0 and later)
 - `status` (string, optional): `publish`, `draft`, `pending`, `private`, or `future` (scheduled, with `date`). Unchanged when omitted
 - `date` (string, optional): Publication date, ISO8601 in the site's time zone. See [Scheduling an existing post](#scheduling-an-existing-post)
@@ -706,6 +1146,29 @@ Change a comment's status or text (v0.30.0 and later). Approving a comment publi
 
 Pass `status`, `content`, or both.
 
+## `update_comments`
+
+Change the status of up to 100 comments at once (v0.33.0 and later), for example to sort the comments awaiting moderation (`get_comments` with `status: "hold"`) into approved, spam and trash.
+
+**Parameters:**
+- `comments` (array, required): The comments to change, each once. Each item has `comment_id` (number) and `status` (`approve`, `hold`, `spam` or `trash`)
+
+```json
+{
+  "tool": "update_comments",
+  "arguments": {
+    "comments": [
+      { "comment_id": 41, "status": "approve" },
+      { "comment_id": 42, "status": "spam" },
+      { "comment_id": 43, "status": "trash" }
+    ]
+  }
+}
+```
+
+- The whole list is checked before anything is sent: if one item is not valid, no comment is changed
+- The comments are then changed one by one, and a failure does not stop the rest. The result lists each comment's new status; if any failed, the result is an error that says which were changed and which were not, so check them with `get_comments` before trying again. A comment whose result is unknown (for example, WordPress took the change but its response was lost) is listed as one that may or may not have changed, not as unchanged
+
 ## `delete_comment`
 
 Delete a comment (v0.30.0 and later).
@@ -714,29 +1177,37 @@ Delete a comment (v0.30.0 and later).
 - `comment_id` (number, required): Comment ID
 - `force` (boolean, optional): Delete permanently instead of moving to the trash (default: `false`)
 
-## `get_categories`
+## Categories, tags and other terms {#terms}
 
-Retrieve all WordPress categories.
+From v0.33.0, four tools work on the terms of any taxonomy: the post categories, the post tags, and custom taxonomies such as the product categories of a shop. They replace the eight category and tag tools of v0.32.0 (see [Tools renamed in v0.33.0](#tools-renamed-in-v0330)).
 
-**Parameters:** None
+Each takes `taxonomy`: `category` (or `categories`), `post_tag` (or `tags`), or the name or `rest_base` of another taxonomy, as `get_taxonomies` lists them. A taxonomy that is not on the site is refused. So is a taxonomy whose `rest_base` is not its own: one that another taxonomy or a post type also uses, or a route of WordPress itself such as `users`, since mcp-rs cannot tell whose items it would change (deleting a term could delete a post).
 
-**Returns:** Array of category objects with metadata
+## `get_terms`
 
-## `create_category`
-
-Create a new WordPress category.
+List the terms of one taxonomy, with each term's ID, name, slug, parent, number of posts and description.
 
 **Parameters:**
-- `name` (string): Category name
-- `description` (string, optional): Category description
-- `parent` (number, optional): Parent category ID for hierarchical structure
+- `taxonomy` (string): The taxonomy
+
+## `create_term`
+
+Create a term.
+
+**Parameters:**
+- `taxonomy` (string): The taxonomy
+- `name` (string): Term name
+- `description` (string, optional): Term description
+- `parent` (number, optional): Parent term ID. Only for a hierarchical taxonomy, such as categories; refused for tags
+- `slug` (string, optional): URL slug
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "create_category",
+  "tool": "create_term",
   "arguments": {
+    "taxonomy": "category",
     "name": "Technology",
     "description": "Posts about technology and software",
     "parent": 5
@@ -745,95 +1216,23 @@ Create a new WordPress category.
 
 ```
 
-## `update_category`
+## `update_term`
 
-Update an existing WordPress category.
+Change a term. Only the given fields are changed.
 
 **Parameters:**
-- `category_id` (number): ID of category to update
-- `name` (string, optional): New category name
-- `description` (string, optional): New category description
+- `taxonomy` (string): The taxonomy
+- `term_id` (number): ID of the term to change
+- `name`, `description`, `parent`, `slug` (optional): As in `create_term`
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "update_category",
+  "tool": "update_term",
   "arguments": {
-    "category_id": 10,
-    "name": "Web Development",
-    "description": "Updated description"
-  }
-}
-
-```
-
-## `delete_category`
-
-Delete a WordPress category permanently. WordPress has no trash for categories, so `force` must be `true`; without it, WordPress refuses the request. Posts that were only in this category are moved to the default category, and the default category itself cannot be deleted.
-
-**Parameters:**
-- `category_id` (number): ID of category to delete
-- `force` (boolean): Must be `true`
-
-**Example Usage:**
-
-```json
-{
-  "tool": "delete_category",
-  "arguments": {
-    "category_id": 10,
-    "force": true
-  }
-}
-
-```
-
-## `get_tags`
-
-Retrieve all WordPress tags.
-
-**Parameters:** None
-
-**Returns:** Array of tag objects with metadata
-
-## `create_tag`
-
-Create a new WordPress tag.
-
-**Parameters:**
-- `name` (string): Tag name
-- `description` (string, optional): Tag description
-
-**Example Usage:**
-
-```json
-{
-  "tool": "create_tag",
-  "arguments": {
-    "name": "rust",
-    "description": "Posts about Rust programming language"
-  }
-}
-
-```
-
-## `update_tag`
-
-Update an existing WordPress tag.
-
-**Parameters:**
-- `tag_id` (number): ID of tag to update
-- `name` (string, optional): New tag name
-- `description` (string, optional): New tag description
-
-**Example Usage:**
-
-```json
-{
-  "tool": "update_tag",
-  "arguments": {
-    "tag_id": 15,
+    "taxonomy": "post_tag",
+    "term_id": 15,
     "name": "programming",
     "description": "Updated tag description"
   }
@@ -841,76 +1240,40 @@ Update an existing WordPress tag.
 
 ```
 
-## `delete_tag`
+## `delete_term`
 
-Delete a WordPress tag permanently. WordPress has no trash for tags, so `force` must be `true`; without it, WordPress refuses the request. The tag is removed from every post that has it.
+Delete a term permanently. WordPress has no trash for terms, so `force` must be `true`; without it, WordPress refuses the request. A deleted tag is removed from every post that has it. Posts that were only in a deleted category are moved to the default category, and the default category itself cannot be deleted.
 
 **Parameters:**
-- `tag_id` (number): ID of tag to delete
+- `taxonomy` (string): The taxonomy
+- `term_id` (number): ID of the term to delete
 - `force` (boolean): Must be `true`
 
 **Example Usage:**
 
 ```json
 {
-  "tool": "delete_tag",
+  "tool": "delete_term",
   "arguments": {
-    "tag_id": 15,
+    "taxonomy": "category",
+    "term_id": 10,
     "force": true
   }
 }
 
 ```
 
-## `create_post_with_categories_tags`
+## Category and tag IDs
 
-Create a new WordPress post with categories and tags.
+`categories` and `tags` take the IDs that `get_terms` lists, as positive integers. From v0.30.0, a list with any other value (such as `7.5`, `0` or `"7"`) is rejected; up to v0.29.0, mcp-rs dropped that value and sent the rest, so replacing the list could remove a category or tag the post had. An empty list (`[]`) is still accepted, and `7.0` is read as `7`.
 
-**Parameters:**
-- `title` (string): Post title
-- `content` (string): Post content
-- `categories` (array of IDs, optional): Array of category IDs. See [Category and tag IDs](#category-and-tag-ids)
-- `tags` (array of IDs, optional): Array of tag IDs. See [Category and tag IDs](#category-and-tag-ids)
-- `featured_media_id` (number, optional): Featured image media ID
-- `slug` (string, optional): URL slug, for example an English slug for a post with a Japanese title. If omitted, WordPress generates one from the title. See [Slugs](#slugs)
+From v0.30.0, a non-empty `categories` or `tags` for a post type that does not have those taxonomies on the site is rejected: mcp-rs looks up the post type's taxonomies, and does not send the post. This is the case for a page (`"post_type": "page"`), unless a plugin registers categories or tags for pages, and for a custom post type that has its own taxonomies instead. WordPress would ignore them and report success. `get_taxonomies` with `post_type` shows the taxonomies; posts always have both. Custom taxonomies are set with `terms`, which `update_post` (to change a post) and `create_post` (to create one) take. Passing the same taxonomy both directly and in `terms` (such as `categories` and `terms.categories`) is rejected. Up to v0.29.0, `update_post` and `update_post_categories_tags` (now `update_post`) sent them anyway, and the tools that create a post dropped them for anything but a post.
 
-**Example Usage:**
+**Example Usage:** replace the categories and tags of a post with `update_post`:
 
 ```json
 {
-  "tool": "create_post_with_categories_tags",
-  "arguments": {
-    "title": "Complete Guide to Rust",
-    "content": "<p>This comprehensive guide covers Rust programming...</p>",
-    "categories": [5, 12],
-    "tags": [23, 45, 67],
-    "featured_media_id": 89
-  }
-}
-
-```
-
-## `update_post_categories_tags`
-
-Update categories and tags for an existing WordPress post.
-
-**Parameters:**
-- `post_id` (number): ID of post to update
-- `post_type` (string, optional): `post` (default), `page`, or a type listed in [`post_types`](#custom-post-types). Non-empty `categories` or `tags` are refused for a type without them on the site (pages have neither, unless a plugin adds them)
-- `categories` (array of IDs, optional): Array of category IDs to set. It replaces the current categories; `[]` removes them all
-- `tags` (array of IDs, optional): Array of tag IDs to set. It replaces the current tags; `[]` removes them all
-
-### Category and tag IDs
-
-`categories` and `tags` take the IDs that `get_categories` and `get_tags` list, as positive integers. From v0.30.0, a list with any other value (such as `7.5`, `0` or `"7"`) is rejected; up to v0.29.0, mcp-rs dropped that value and sent the rest, so replacing the list could remove a category or tag the post had. An empty list (`[]`) is still accepted, and `7.0` is read as `7`.
-
-From v0.30.0, a non-empty `categories` or `tags` for a post type that does not have those taxonomies on the site is rejected: mcp-rs looks up the post type's taxonomies, and does not send the post. This is the case for a page (`"post_type": "page"`), unless a plugin registers categories or tags for pages, and for a custom post type that has its own taxonomies instead. WordPress would ignore them and report success. `get_taxonomies` with `post_type` shows the taxonomies; posts always have both. Custom taxonomies are set with `terms`, which `update_post` (to change a post) and `create_advanced_post` (to create one) take; `update_post_categories_tags` does not take `terms`. Passing the same taxonomy both directly and in `terms` (such as `categories` and `terms.categories`) is rejected. Up to v0.29.0, `update_post` and `update_post_categories_tags` sent them anyway, and the tools that create a post dropped them for anything but a post.
-
-**Example Usage:**
-
-```json
-{
-  "tool": "update_post_categories_tags",
+  "tool": "update_post",
   "arguments": {
     "post_id": 123,
     "categories": [5, 8],
@@ -957,17 +1320,12 @@ Update WordPress site settings. Only the specified fields are changed.
 
 ## `set_front_page`
 
-Set a static page as the front page.
+Choose what the front page shows: a static page, or the latest posts (up to v0.32.0, `set_front_page_to_posts`).
 
 **Parameters:**
-- `page_id` (number): ID of the page to show on the front page
-
-## `set_front_page_to_posts`
-
-Set the front page to show the latest posts.
-
-**Parameters:**
-- `posts_page_id` (number, optional): ID of a page to use for the blog posts
+- `show` (string, optional): `page` (a static page) or `posts` (the latest posts). Defaults to `page`
+- `page_id` (number): ID of the page to show on the front page. Required with `show` `page`, refused with `posts`
+- `posts_page_id` (number, optional): With `show` `posts`, ID of a page to use for the blog posts. Refused with `page`
 
 ## Workflow Examples
 
@@ -988,7 +1346,7 @@ AI automatically:
 
 AI automatically:
 1. Uses upload_media with base64 image data
-2. Uses create_post_with_featured_image with returned media ID
+2. Uses create_post with the returned media ID as featured_media_id
 3. Creates complete post with featured image
 
 ```
@@ -1009,14 +1367,14 @@ AI automatically:
 ```
 
 AI automatically:
-1. Uses create_category with name and description
+1. Uses create_term with taxonomy "category", name and description
 2. Returns category ID and details
 3. Can be used for organizing posts
 
 User: "Create a subcategory under Technology"
 AI automatically:
-1. Uses get_categories to find Technology category ID
-2. Uses create_category with parent parameter
+1. Uses get_terms with taxonomy "category" to find Technology category ID
+2. Uses create_term with parent parameter
 3. Creates hierarchical category structure
 
 ```
@@ -1026,14 +1384,14 @@ AI automatically:
 ```
 
 AI automatically:
-1. Uses create_tag for each relevant tag (rust, programming, tutorial)
+1. Uses create_term with taxonomy "post_tag" for each relevant tag (rust, programming, tutorial)
 2. Returns tag IDs for future reference
 3. Tags can be applied to posts during creation
 
 User: "Update the description of the 'rust' tag"
 AI automatically:
-1. Uses get_tags to find tag ID
-2. Uses update_tag with new description
+1. Uses get_terms with taxonomy "post_tag" to find tag ID
+2. Uses update_term with new description
 3. Confirms update success
 
 ```
@@ -1043,17 +1401,17 @@ AI automatically:
 ```
 
 AI intelligently:
-1. Uses get_categories to find existing categories
+1. Uses get_terms to find existing categories
 2. Finds "Technology" category (avoids creating duplicates)
-3. Suggests relevant tags from get_tags
-4. Uses create_post_with_categories_tags with proper taxonomy
+3. Suggests relevant tags from get_terms with taxonomy "post_tag"
+4. Uses create_post with the category and tag IDs
 5. Creates well-organized content
 
 User: "Add the 'tutorial' tag to post #456"
 AI automatically:
 1. Gets current post categories/tags using get_posts
 2. Adds new tag to existing taxonomy
-3. Uses update_post_categories_tags to preserve existing data
+3. Uses update_post with all the tags to keep
 4. Confirms successful update
 
 ```
@@ -1102,7 +1460,7 @@ AI automatically:
 ```
 
 AI intelligently:
-1. Uses get_categories to scan existing categories
+1. Uses get_terms to scan existing categories
 2. Finds similar: "Web Development", "ウェブ技術", "webdev"
 3. Suggests: "Should I use existing 'Web Development' or create new 'ウェブ開発'?"
 4. User confirms choice
