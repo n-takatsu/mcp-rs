@@ -14,20 +14,24 @@ days = 30           # 開発環境用：30日後削除
 count = 50          # 分散ファイル用：各モジュール50ファイル保持
 size_mb = 500       # 大量ログ用：500MB制限
 
-# ログモジュール分離設定（本格運用推奨）
+# ログモジュール分離設定
+# 注意: モジュール別の分離はまだ作っていない。"separated"・"hybrid"を選んでも
+# 1つのファイル（日ごとに分かれ、mcp-rs.log.YYYY-MM-DDという名前）に書き、
+# 起動のたびにWARNが出る（log_level = "error"では、WARNも書かれない）。
+# 既定は"single"
 [server.log_module]
-separation = "separated" # モジュール別ファイル分離
+separation = "separated" # モジュール別ファイル分離（開発中）
 
 # separation設定の選択肢：
-# - "single": 単一ファイル（mcp-rs.log）- 開発・小規模環境用
-# - "separated": モジュール別分離 - 本番推奨
+# - "single": 単一ファイル（mcp-rs.log.YYYY-MM-DD。日ごとに新しいファイル）- 既定
+# - "separated": モジュール別分離（開発中）
 #   ├── mcp-core.log      : MCP サーバー基本動作
 #   ├── wordpress.log     : WordPress ハンドラー
 #   ├── database.log      : データベース関連
 #   ├── transport.log     : HTTP/WebSocket 通信
 #   ├── security.log      : セキュリティ監査
 #   └── plugin.log        : プラグインシステム
-# - "hybrid": ハイブリッド（概要＋詳細分離）
+# - "hybrid": ハイブリッド（概要＋詳細分離。開発中）
 #   ├── mcp-summary.log   : エラー・警告の概要（WARN以上）
 #   └── 上記モジュール別ログ（詳細情報）
 

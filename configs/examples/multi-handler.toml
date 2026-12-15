@@ -47,4 +47,5 @@ ssl_mode = "prefer"                     # use verify-full (and ssl_root_cert) ac
 name = "files"
 command = "node"                        # node.exe on Windows
 args = ["/path/to/server-filesystem/dist/index.js", "/path/to/allowed/folder"]
-# env = { API_KEY = "${FILES_API_KEY}" }  # the only variables the plugin receives
+# env = { REGION = "eu" }   # the only variables the plugin receives (no secrets)
+# keyring = "files"         # API keys: mcp-rs plugin keyring set files

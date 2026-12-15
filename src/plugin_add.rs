@@ -665,12 +665,11 @@ impl Collected {
         let other = |existing: &String| !crate::plugin_proxy::same_env_name(existing, name);
         self.env.retain(|existing, _| other(existing));
         self.secrets.retain(|existing, _| other(existing));
-        // 設定ファイルの`env`の`${VAR}`は、起動のときにmcp-rsの環境変数で
-        // 置き換わる。レジストリの値に書かれていると、確かめていない本体の
-        // 秘密がプラグインに渡るので、書かない（PR #845のレビュー）
+        // 設定ファイルの`env`の`${...}`は、v0.33.0で使えなくした。書くと、
+        // プラグインは起動しないので、書かない（PR #845のレビュー・#866）
         if !answer.secret && answer.value.contains("${") {
             io.say(&format!(
-                "{} was not added: its value contains ${{...}}, which mcp-rs would replace with its own environment variable when starting the plugin. Add it to env yourself if you need it.",
+                "{} was not added: its value contains ${{...}}, and a plugin with ${{...}} in env is not started. Add it to env yourself with the value itself, or with `mcp-rs plugin keyring set` for an API key.",
                 printable(name)
             ));
             return;

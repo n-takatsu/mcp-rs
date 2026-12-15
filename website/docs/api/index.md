@@ -134,7 +134,7 @@ mcp-rs v0.28.0 and later also accept version `2026-07-28`, which has no `initial
 
 - `server/discover` returns the supported versions (`["2026-07-28"]`), the capabilities, and the server information (with `icons`) in `_meta["io.modelcontextprotocol/serverInfo"]`
 - Each request carries `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` (an object) in `params._meta`. Without them, mcp-rs answers `-32602`; with a version it does not support, `-32022` with `data.supported` (which also lists the `initialize` versions) and `data.requested`
-- Results have `resultType: "complete"` and the server information in `_meta`. `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` have `ttlMs: 300000` and `cacheScope: "private"` (the lists depend on the API key or token), and `resources/read` and `prompts/get` have `ttlMs: 0`
+- Results have `resultType: "complete"` and the server information in `_meta`. `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list` have `ttlMs: 60000` and `cacheScope: "private"` (the lists depend on the API key or token), and `resources/read` and `prompts/get` have `ttlMs: 0`
 - `ping` is not part of `2026-07-28` (`-32601`). A missing resource is `-32602`
 - HTTP (`/mcp`): send `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method`, and, for `tools/call`, `prompts/get` and `resources/read`, `Mcp-Name` (the tool or prompt name, or the URI; `=?base64?…?=` for values that are not plain ASCII). If a header is missing or does not match the body, mcp-rs answers HTTP 400 with `-32020`. Unknown methods get HTTP 404 with `-32601`, and version or `_meta` errors get HTTP 400. API keys, OAuth scopes and the audit log apply to each request. `/ws` uses only the legacy form
 
@@ -247,9 +247,10 @@ Lists available tools.
 
 `annotations` are hints for the client, such as whether to ask before running the tool (versions `2025-06-18` and later). The WordPress tools have them:
 
-- `get_*` and `wordpress_health_check`: `readOnlyHint: true`
+- `get_*`, `compare_revisions` and `wordpress_health_check`: `readOnlyHint: true`
 - `create_*` and `upload_media`: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` (they add new items, and each call adds another one)
-- `update_*`, `set_*`, `delete_*`, and `restore_revision`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` (they change or delete existing items)
+- `update_*` (except `update_post_block`), `set_*`, `delete_*`, and `restore_revision`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` (they change or delete existing items)
+- `update_post_block` and `replace_in_posts`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` (calling again can insert the block again, or replace the new text again)
 - All WordPress tools: `openWorldHint: false` (they work only with the configured WordPress site)
 
 #### `mcp_rs_status`
@@ -435,7 +436,7 @@ Prompts are ready-made requests that the user picks in the client (for example f
 | `moderate_comments` | `post_id` | WordPress is configured. Changes comments only after you decide |
 | `summarize_table` | `table` (required) | `[database]` is configured. Only reads |
 
-With more than one WordPress site, the WordPress prompts also take `site`. In HTTP mode, a prompt is listed and returned only when the API key or access token may use all the tools it asks the AI to use (for example, `draft_post` needs `create_advanced_post`); a denied `prompts/get` is recorded in the audit log. Plugins' prompts are not relayed.
+With more than one WordPress site, the WordPress prompts also take `site`. In HTTP mode, a prompt is listed and returned only when the API key or access token may use all the tools it asks the AI to use (for example, `draft_post` needs `create_post`); a denied `prompts/get` is recorded in the audit log. Plugins' prompts are not relayed.
 
 #### `prompts/list`
 

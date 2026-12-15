@@ -8,14 +8,14 @@ Claudeに頼んで、WordPressの記事の下書き・予約投稿・公開、�
 
 [![Version](https://img.shields.io/badge/Version-v0.32.0-blue)](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.32.0)
 [![Rust](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FRedRing2020%2FRedRing%2Fdevelop%2Frust-toolchain.toml&query=%24.toolchain.channel&label=rust&logo=rust&color=orange)](rust-toolchain.toml)
-![Implementation](https://img.shields.io/badge/WordPress_Tools-41_Available-green)
+![Implementation](https://img.shields.io/badge/WordPress_Tools-32_Available-green)
 ![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-green)
 
 ## 概要
 
 `mcp-rs`はRustで書かれたMCPのサーバーです。Claude Desktop・Claude Code等のMCPのクライアントはSTDIOで、それ以外のクライアントはHTTPでつなぎます。次の機能があります。
 
-- WordPress REST APIを使う41のツール（投稿・固定ページ・カスタム投稿タイプ・メディア・カテゴリ・タグ等のタクソノミー・コメント・サイト設定）
+- WordPress REST APIを使う56のツール（投稿・固定ページ・カスタム投稿タイプ・メディア・カテゴリ・タグ等のタクソノミー・コメント・サイト設定）
 - 1つのPostgreSQL・MySQL・MariaDB・SQLite・Redis・MongoDBのデータベースを読むツール（書き込みは許したときだけ）
 - プラグインとして起動した外部のMCPサーバーのツール（子プロセス・Dockerのコンテナ・KubernetesのJob）
 - HTTPモード向け: APIキー・OAuth 2.1の認証、呼び出し元ごとのツールの制限、TLS・mTLS、レート制限、監査ログ
@@ -30,12 +30,23 @@ Claudeに頼んで、WordPressの記事の下書き・予約投稿・公開、�
 - **設定**: 1つのTOMLファイル。`${VAR}`で環境変数の値を使える
 - **状態のツール**: `mcp_rs_status`で、バージョン・設定ファイル・ログのファイル・起動しなかったものが分かる
 
-## **WordPress 統合（41 ツール）**
+## **WordPress 統合（56 ツール）**
 
 - **投稿・固定ページ管理**: 作成・取得（編集用の原文を全文）・更新・削除。SEO メタデータと予約投稿に対応。リビジョンの一覧と書き戻し
+- **ブロックと Markdown**: 記事をエディターのブロック単位で読み、本文の全体を送らずにブロックを1つだけ差し替える。Markdown で書いた本文を、ブロックに変換して送る
+- **一括置換**: 古いURL・商品名等を、多くの記事でまとめて置き換える。先に、置き換える箇所を確かめるだけの実行（dry-run）で示す
+- **公開の前の確かめ**: 下書きのプレビューのURL、SNSで共有されたときのタイトル・説明・画像の確かめ（`check_social_preview`）、SNSごとの告知文の下書き（プロンプト`announce_post`）
+- **Abilities API**: WordPress 6.9 とプラグインが出す ability（できること）を一覧にして実行する（`get_abilities`・`get_ability_result`・`run_ability`）。Yoast SEO の記事の SEO タイトル・メタディスクリプション・noindex の読み書き、Rank Math の SEO の値の読み取り等。データを変える ability は、設定の `abilities` で許したものだけを実行する（[文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#abilities)）
+- **プラグインのREST API**: プラグインが足したREST APIの経路で、データを読み書きする（`get_rest_data`・`run_rest_request`）。Redirection のリダイレクト、Rank Math の SEO の値等。設定の `rest_namespaces` で許した名前空間とメソッドだけを使う（既定は何も使わない）（[文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#plugin-rest-api)）
+- **サイト内検索・プラグインとテーマ**: 公開した投稿・固定ページ等を、種類をまたいで検索する（`search_site`。内部リンクの候補探し等）。プラグインとテーマの一覧を読み、サイトで使える機能を判断する（`get_plugins`・`get_themes`。読むだけ）
+- **再利用ブロックとパターン**: 再利用ブロック（同期する・しないパターン）の一覧と本文を読み、ブロックのマークアップかMarkdownから作る（`get_reusable_blocks`・`create_reusable_block`）。テーマやプラグインが用意したブロックパターンを読む（`get_block_patterns`）
+- **ナビゲーションメニュー**: メニューと項目の一覧を読み、項目を足す・名前を変える・並べ替える・消す。新しい固定ページをヘッダーのメニューに載せる等（`get_menus`・`get_menu_items`・`create_menu_item`・`update_menu_item`・`delete_menu_item`）
+- **SEOの確かめ**: 記事の見出し・内部リンク（切れたリンク・転送されるリンク・リンク先の投稿）・altの無い画像を確かめる（`check_post_structure`）。altの無い画像（`get_media`の`missing_alt`）と、長く更新していない記事（`get_posts`の`modified_before`）を一覧にする
+- **表示の速さ**: サイトの公開したページの表示の速さを、Google PageSpeed Insights で測り、要点だけを返す。性能の点数、Core Web Vitals（ラボの値と実際の利用者の値）、効果の大きい改善の候補（`measure_page_speed`。APIキーは任意）（[文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#page-speed)）
 - **メディア管理**: base64 でのアップロード（形式・拡張子・内容を検証）、一覧、メタデータ更新、削除、アイキャッチ画像の設定
 - **カテゴリ・タグ管理**: 作成・更新・削除。カテゴリの階層に対応
-- **コメント**: 状態（承認待ち・スパム等）ごとの一覧・承認・スパム・返信・削除
+- **コメント**: 状態（承認待ち・スパム等）ごとの一覧・承認・スパム・返信・削除。承認待ちのコメントを、承認・スパム・ゴミ箱へ一度に振り分ける（`update_comments`）
+- **運用の小さな道具**: WordPress のサイトヘルスの検査（`get_site_health`）、どの記事にも使われていないメディアの候補の一覧（`get_unused_media`。消さない）、投稿者の名前と ID（`get_users`。メールアドレスは返さない）、記事を front matter 付きの Markdown で書き出す（`get_post_markdown`）
 - **YouTube・ソーシャル埋め込み**: セキュリティ検証付きリッチメディア統合
 - **サイト設定**: サイト設定とフロントページ設定の取得・更新
 - **ヘルスチェック**: 接続・認証・権限・メディアアップロード可否の確認

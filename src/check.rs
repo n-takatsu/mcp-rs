@@ -161,7 +161,9 @@ when it starts:
   - [database]: the settings (engine, ssl_mode, ssl_root_cert, ${{VAR}}),
     and that mcp-rs can connect and sign in. Weak TLS settings are warned
   - [[plugins]]: the command can be found, and each plugin starts and
-    answers MCP initialize and tools/list. It is stopped afterwards
+    answers MCP initialize and tools/list. It is stopped afterwards.
+    ${{...}} in env is an error (no longer supported), and API keys
+    written in env are warned
   - where the log and the audit log are written
 Passwords, tokens and WordPress user names are not shown. For [database],
 the user name is shown with the server (such as reader@127.0.0.1:5432/app).
@@ -253,8 +255,14 @@ pub async fn check_file(config_path: Option<&str>, offline: bool) -> Report {
     check_version(&config, offline, &mut report).await;
     check_wordpress(&config, credentials_ok, offline, &mut report).await;
     check_database(&config, offline, &mut report).await;
-    let sites = crate::plugin_proxy::PluginWordPressSites::from_config(&config);
+    let sites = crate::plugin_proxy::PluginSites::from_config(&config);
     check_plugins(&config.plugins, &sites, offline, &mut report).await;
+    // 資格情報ストアだけを見るので、`--offline`でも確かめる
+    check_pagespeed(
+        &config,
+        &crate::security::keyring_store::OsKeyring,
+        &mut report,
+    );
     check_logs(&config, &mut report);
     check_audit_log(&config, &mut report).await;
     note_unchecked(&config, &mut report);
@@ -695,13 +703,18 @@ async fn connect_database(_settings: &crate::config::DatabaseSettings) -> Result
 /// MCPの`initialize`・`tools/list`に答えるか（#589）。確かめたら止める
 async fn check_plugins(
     plugins: &[PluginConfig],
-    sites: &crate::plugin_proxy::PluginWordPressSites,
+    sites: &crate::plugin_proxy::PluginSites,
     offline: bool,
     report: &mut Report,
 ) {
     let mut seen = std::collections::HashSet::new();
     for plugin in plugins {
         let item = format!("plugin '{}'", plugin.name);
+        // 直接書いたAPIキーらしい値（#866）。起動しないプラグインでも、値は
+        // 設定ファイルにあるので知らせる
+        for warning in crate::plugin_proxy::env_warnings(plugin) {
+            report.push(Status::Warn, &item, warning);
+        }
         if !plugin.enabled.unwrap_or(true) {
             report.push(Status::Skip, &item, "enabled = false");
             continue;
@@ -712,6 +725,13 @@ async fn check_plugins(
                 &item,
                 "another plugin has the same name; only the first one is started",
             );
+            continue;
+        }
+        // `env`の`${...}`は、v0.33.0で使えなくした。起動しない（#866）。
+        // 起動と同じく、名前を取った後に確かめる（断った名前の、後ろの同じ
+        // 名前のプラグインは起動しない。PR #883のレビュー）
+        if let Err(e) = crate::plugin_proxy::check_env_references(plugin) {
+            report.push(Status::Error, &item, e);
             continue;
         }
         let program = match crate::plugin_proxy::launcher_program(plugin) {
@@ -736,6 +756,12 @@ async fn check_plugins(
             report.push(Status::Error, &item, e);
             continue;
         }
+        // `api_sites`（#841）。設定ファイルにあり、APIキーが資格情報ストアに
+        // あるサイトか
+        if let Err(e) = crate::plugin_proxy::check_api_sites(plugin, sites) {
+            report.push(Status::Error, &item, e);
+            continue;
+        }
         if offline {
             report.push(
                 Status::Skip,
@@ -748,6 +774,32 @@ async fn check_plugins(
     }
     if !offline {
         wait_for_plugin_cleanups(report).await;
+    }
+}
+
+/// `[pagespeed]`のAPIキー（#838）。`keyring`を書いたときだけ、資格情報
+/// ストアにあり、`https://www.googleapis.com`・`X-Goog-Api-Key`のための
+/// 項目かを確かめる
+fn check_pagespeed(
+    config: &McpConfig,
+    store: &dyn crate::security::keyring_store::SecretStore,
+    report: &mut Report,
+) {
+    const ITEM: &str = "PageSpeed Insights API key";
+    let Some(name) = config.pagespeed.as_ref().and_then(|p| p.keyring.as_deref()) else {
+        return;
+    };
+    match crate::handlers::wordpress::load_page_speed_key(store, name) {
+        Ok(_) => report.push(
+            Status::Ok,
+            ITEM,
+            format!("found in the OS credential store ('{}')", name.trim()),
+        ),
+        Err(e) => report.push(
+            Status::Error,
+            ITEM,
+            format!("{e}. measure_page_speed returns an error until it is fixed"),
+        ),
     }
 }
 
@@ -792,7 +844,7 @@ fn report_plugin_cleanups(cleanups: &crate::plugin_proxy::CleanupReport, report:
 /// メモリにだけ残す（ツールは呼ばない）
 async fn report_plugin_start(
     plugin: &PluginConfig,
-    sites: &crate::plugin_proxy::PluginWordPressSites,
+    sites: &crate::plugin_proxy::PluginSites,
     item: &str,
     report: &mut Report,
 ) {
@@ -1252,7 +1304,7 @@ mod tests {
         let mut report = Report::default();
         check_plugins(
             &config.plugins,
-            &crate::plugin_proxy::PluginWordPressSites::default(),
+            &crate::plugin_proxy::PluginSites::default(),
             true,
             &mut report,
         )
@@ -1281,6 +1333,73 @@ mod tests {
         assert_eq!(report.find("plugin 'bad name'").unwrap().0, Status::Error);
     }
 
+    /// 直接書いたAPIキーらしい値は、起動しないプラグインでも警告する。
+    /// `env`の`${...}`は、エラーにして起動しない。値は出さない（#866）
+    #[tokio::test]
+    async fn test_plugin_env_warnings() {
+        let config = config_with(
+            "[[plugins]]\nname = \"off\"\ncommand = \"mcp-rs-surely-missing-command\"\nenabled = false\n\
+             env = { TOKEN = \"ghp_0123456789abcdefghij\", REGION = \"eu\" }\n\
+             [[plugins]]\nname = \"old\"\ncommand = \"mcp-rs-surely-missing-command\"\n\
+             env = { API_KEY = \"${MCP_RS_TEST_PLUGIN_API_KEY}\", REGION = \"eu\" }\n",
+        );
+        let mut report = Report::default();
+        check_plugins(
+            &config.plugins,
+            &crate::plugin_proxy::PluginSites::default(),
+            true,
+            &mut report,
+        )
+        .await;
+        let statuses: Vec<Status> = report.items.iter().map(|(status, _, _)| *status).collect();
+        assert_eq!(statuses, [Status::Warn, Status::Skip, Status::Error]);
+        let rendered = report.render();
+        assert!(
+            rendered.contains("env: the value of API_KEY contains ${...}"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("MCP_RS_TEST_PLUGIN_API_KEY"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("mcp-rs plugin keyring set old"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("ghp_0123456789"), "{rendered}");
+        assert!(!rendered.contains("REGION"), "{rendered}");
+    }
+
+    /// `${...}`で断ったプラグインの名前は、起動と同じく取ったままにし、後ろの
+    /// 同じ名前のプラグインを確かめない（PR #883のレビュー）
+    #[tokio::test]
+    async fn test_refused_plugin_keeps_its_name() {
+        let config = config_with(
+            "[[plugins]]\nname = \"dup\"\ncommand = \"mcp-rs-surely-missing-command\"\n\
+             env = { API_KEY = \"${MCP_RS_TEST_PLUGIN_API_KEY}\" }\n\
+             [[plugins]]\nname = \"dup\"\ncommand = \"mcp-rs-surely-missing-command\"\n",
+        );
+        let mut report = Report::default();
+        check_plugins(
+            &config.plugins,
+            &crate::plugin_proxy::PluginSites::default(),
+            true,
+            &mut report,
+        )
+        .await;
+        let details: Vec<&str> = report
+            .items
+            .iter()
+            .map(|(_, _, detail)| detail.as_str())
+            .collect();
+        assert_eq!(details.len(), 2, "{details:?}");
+        assert!(details[0].contains("contains ${...}"), "{details:?}");
+        assert!(
+            details[1].starts_with("another plugin has the same name"),
+            "{details:?}"
+        );
+    }
+
     /// 起動して、ツールの一覧を受け取り、止める
     #[tokio::test]
     async fn test_plugin_starts_and_stops() {
@@ -1291,13 +1410,17 @@ mod tests {
         let mut report = Report::default();
         check_plugins(
             &[plugin],
-            &crate::plugin_proxy::PluginWordPressSites::default(),
+            &crate::plugin_proxy::PluginSites::default(),
             false,
             &mut report,
         )
         .await;
-        let (status, detail) = report.find("plugin 'echo'").unwrap();
-        assert_eq!(status, Status::Ok, "{detail}");
+        let (status, _, detail) = report
+            .items
+            .iter()
+            .rfind(|(_, item, _)| item == "plugin 'echo'")
+            .unwrap();
+        assert_eq!(*status, Status::Ok, "{detail}");
         assert!(detail.starts_with("started and answered with"), "{detail}");
         assert!(detail.ends_with("stopped"), "{detail}");
     }
@@ -1341,5 +1464,56 @@ mod tests {
             shown.contains("with the --context and --namespace of the plugin"),
             "{shown}"
         );
+    }
+
+    /// `[pagespeed]`のAPIキーが無い・ほかのサイトのためのものなら、エラー
+    /// （#838）。書いていなければ何も出さない
+    #[test]
+    fn test_check_pagespeed() {
+        use crate::security::keyring_store::{
+            store_api_site_credentials, ApiSiteKeyringCredentials, MemoryStore,
+        };
+        let store = |url: &str| {
+            let store = MemoryStore::default();
+            store_api_site_credentials(
+                &store,
+                "pagespeed",
+                &ApiSiteKeyringCredentials {
+                    site_url: url.to_string(),
+                    header: "X-Goog-Api-Key".to_string(),
+                    value: zeroize::Zeroizing::new("test-psi-key".to_string()),
+                },
+            )
+            .unwrap();
+            store
+        };
+        let item = "PageSpeed Insights API key";
+        let mut report = Report::default();
+        check_pagespeed(&config_with(""), &MemoryStore::default(), &mut report);
+        assert!(report.find(item).is_none());
+
+        let config = config_with("[pagespeed]\nkeyring = \"pagespeed\"\n");
+        let mut report = Report::default();
+        check_pagespeed(&config, &store("https://www.googleapis.com"), &mut report);
+        assert_eq!(report.find(item).unwrap().0, Status::Ok);
+
+        let mut report = Report::default();
+        check_pagespeed(&config, &MemoryStore::default(), &mut report);
+        let (status, detail) = report.find(item).unwrap();
+        assert_eq!(status, Status::Error);
+        assert!(
+            detail.contains("api-site-keyring set pagespeed"),
+            "{detail}"
+        );
+
+        let mut report = Report::default();
+        check_pagespeed(&config, &store("https://example.microcms.io"), &mut report);
+        let (status, detail) = report.find(item).unwrap();
+        assert_eq!(status, Status::Error);
+        assert!(
+            detail.contains("not for https://www.googleapis.com"),
+            "{detail}"
+        );
+        assert!(!detail.contains("test-psi-key"), "{detail}");
     }
 }

@@ -224,6 +224,14 @@ fn runtime_allows(config: &PluginConfig, variable: &str) -> Result<(), String> {
             "{variable} is set by mcp-rs for a plugin with wordpress_sites"
         ));
     }
+    // `api_sites`（#841）も同じ
+    if !config.api_sites.is_empty()
+        && crate::plugin_proxy::same_env_name(variable, crate::plugin_proxy::API_SITES_ENV_VAR)
+    {
+        return Err(format!(
+            "{variable} is set by mcp-rs for a plugin with api_sites"
+        ));
+    }
     if config.container.is_none() && config.kubernetes.is_none() {
         return Ok(());
     }

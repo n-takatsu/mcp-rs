@@ -482,6 +482,8 @@ pub enum EntryKind {
     Database,
     /// The environment variables of a plugin (#616)
     Plugin,
+    /// The API key of an `[api_sites.<name>]` site (#841)
+    ApiSite,
     /// Not mcp-rs credentials (another program's secret, or an unknown kind)
     Other,
 }
@@ -500,6 +502,7 @@ pub fn entry_kind(store: &dyn SecretStore, name: &str) -> Result<Option<EntryKin
         Ok(stored) if stored.kind == STORED_KIND => EntryKind::WordPress,
         Ok(stored) if stored.kind == STORED_DATABASE_KIND => EntryKind::Database,
         Ok(stored) if stored.kind == STORED_PLUGIN_KIND => EntryKind::Plugin,
+        Ok(stored) if stored.kind == STORED_API_SITE_KIND => EntryKind::ApiSite,
         _ => EntryKind::Other,
     }))
 }
@@ -757,6 +760,206 @@ pub fn store_plugin_credentials(
             .all(|(key, value)| credentials.env.get(key).is_some_and(|v| **v == **value));
     if !same {
         return Err("the stored environment variables did not read back unchanged".to_string());
+    }
+    Ok(())
+}
+
+/// The credentials of an `[api_sites.<name>]` site (#841): one HTTP header
+/// that mcp-rs adds to the requests that plugins send to the site.
+///
+/// Like the site URL of WordPress credentials (#541), the entry records the
+/// origin the header is for. mcp-rs sends it only when the `url` of the
+/// config file has the same origin, so a config file someone else wrote
+/// cannot send the key to another server.
+pub struct ApiSiteKeyringCredentials {
+    /// The origin (`https://host[:port]`)
+    pub site_url: String,
+    /// The header name, such as `X-MICROCMS-API-KEY` or `Authorization`
+    pub header: String,
+    /// The header value (the API key, or `Bearer <token>`)
+    pub value: Zeroizing<String>,
+}
+
+impl fmt::Debug for ApiSiteKeyringCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiSiteKeyringCredentials")
+            .field("site_url", &self.site_url)
+            .field("header", &self.header)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredApiSiteCredentials {
+    kind: String,
+    url: String,
+    header: String,
+    value: String,
+}
+
+impl zeroize::Zeroize for StoredApiSiteCredentials {
+    fn zeroize(&mut self) {
+        self.url.zeroize();
+        self.header.zeroize();
+        self.value.zeroize();
+    }
+}
+
+const STORED_API_SITE_KIND: &str = "api-site";
+
+/// Headers that mcp-rs sets itself or that change how the request is sent,
+/// so an API site entry cannot hold them (#841)
+const RESERVED_API_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "accept",
+    "accept-encoding",
+    "user-agent",
+    "proxy-authorization",
+    "proxy-connection",
+];
+
+/// Check the header name of an API site entry (#841).
+pub fn check_api_header_name(header: &str) -> Result<(), String> {
+    if header.is_empty() {
+        return Err("the header name is empty".to_string());
+    }
+    if reqwest::header::HeaderName::from_bytes(header.as_bytes()).is_err() {
+        return Err(format!("'{header}' is not a valid HTTP header name"));
+    }
+    if RESERVED_API_HEADERS
+        .iter()
+        .any(|reserved| header.eq_ignore_ascii_case(reserved))
+    {
+        return Err(format!(
+            "the header '{header}' cannot be used: mcp-rs sets it itself or it changes how the request is sent"
+        ));
+    }
+    Ok(())
+}
+
+/// Check the `url` of an API site (#841): an `https://` URL without a query,
+/// a fragment, a user name or a password (credentials in the URL would be
+/// sent as well). A path is allowed. Used both when the key is stored and at
+/// startup, so a URL accepted by one is accepted by the other. The error does
+/// not repeat the URL. Returns the URL without the trailing `/`.
+pub fn check_api_site_url(url: &str) -> Result<url::Url, String> {
+    let url = url.trim();
+    if !url.starts_with("https://") {
+        return Err("the url must start with https://".to_string());
+    }
+    let parsed = url::Url::parse(url.trim_end_matches('/'))
+        .map_err(|e| format!("the url is not a valid URL ({e})"))?;
+    if parsed.host().is_none() {
+        return Err("the url has no host".to_string());
+    }
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "the url must not have a query, a fragment, a user name or a password".to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
+/// Read the API site credentials named `name` and check that they are for
+/// `configured_url` (the `url` of `[api_sites.<name>]`).
+pub fn load_api_site_credentials(
+    store: &dyn SecretStore,
+    name: &str,
+    configured_url: &str,
+) -> Result<ApiSiteKeyringCredentials, String> {
+    let credentials = read_api_site_credentials(store, name)?;
+    let configured =
+        site_origin(configured_url).ok_or_else(|| format!("'{configured_url}' is not a URL"))?;
+    if credentials.site_url != configured {
+        return Err(format!(
+            "the keyring entry '{}' is for {}, not for {configured}. It is not sent to another site. Store it again with `mcp-rs api-site-keyring set {}`",
+            name.trim(),
+            credentials.site_url,
+            name.trim()
+        ));
+    }
+    Ok(credentials)
+}
+
+/// Read the API site credentials named `name`, without checking the site.
+pub fn read_api_site_credentials(
+    store: &dyn SecretStore,
+    name: &str,
+) -> Result<ApiSiteKeyringCredentials, String> {
+    let name = check_name(name).map_err(|e| e.to_string())?;
+    let secret = store.get(name).map_err(|e| e.to_string())?.ok_or_else(|| {
+        format!(
+            "no API key named '{name}' in the OS credential store. Store it with `mcp-rs api-site-keyring set {name}`"
+        )
+    })?;
+    let invalid = || {
+        format!(
+            "the keyring entry '{name}' does not hold an mcp-rs API key. Store it again with `mcp-rs api-site-keyring set {name}`"
+        )
+    };
+    let stored = Zeroizing::new(
+        serde_json::from_str::<StoredApiSiteCredentials>(&secret).map_err(|_| invalid())?,
+    );
+    if stored.kind != STORED_API_SITE_KIND
+        || stored.url.is_empty()
+        || stored.value.is_empty()
+        || check_api_header_name(&stored.header).is_err()
+        // 送るときと同じ検査（改行等の入った値は、送る前に知らせる）
+        || reqwest::header::HeaderValue::from_str(&stored.value).is_err()
+    {
+        return Err(invalid());
+    }
+    Ok(ApiSiteKeyringCredentials {
+        site_url: stored.url.clone(),
+        header: stored.header.clone(),
+        value: Zeroizing::new(stored.value.clone()),
+    })
+}
+
+/// Create or replace the API site credentials named `name`, then read them
+/// back to make sure startup will find the same values. `site_url` must be
+/// an `https://` URL; only its origin is stored.
+pub fn store_api_site_credentials(
+    store: &dyn SecretStore,
+    name: &str,
+    credentials: &ApiSiteKeyringCredentials,
+) -> Result<(), String> {
+    let name = check_name(name).map_err(|e| e.to_string())?;
+    let site_url = check_api_site_url(&credentials.site_url)?
+        .origin()
+        .ascii_serialization();
+    check_api_header_name(&credentials.header)?;
+    if credentials.value.is_empty() {
+        return Err("the header value is empty".to_string());
+    }
+    if reqwest::header::HeaderValue::from_str(&credentials.value).is_err() {
+        return Err("the header value must be one line of visible characters".to_string());
+    }
+    let stored = Zeroizing::new(StoredApiSiteCredentials {
+        kind: STORED_API_SITE_KIND.to_string(),
+        url: site_url.clone(),
+        header: credentials.header.clone(),
+        value: credentials.value.to_string(),
+    });
+    let secret = Zeroizing::new(serde_json::to_string(&*stored).map_err(|e| e.to_string())?);
+    store.set(name, &secret).map_err(|e| e.to_string())?;
+    let read_back = load_api_site_credentials(store, name, &site_url)?;
+    if read_back.header != credentials.header || *read_back.value != *credentials.value {
+        return Err("the stored API key did not read back unchanged".to_string());
     }
     Ok(())
 }

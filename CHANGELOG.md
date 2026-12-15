@@ -7,6 +7,420 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- ツール`measure_page_speed`で、設定したWordPressのサイトの公開したページの
+  表示の速さを、Google PageSpeed Insights（API v5）で測り、要点だけを返す
+  （#838）。性能の点数（0〜100）、ラボの指標（LCP・CLS・TBT・FCP・Speed
+  Index）、実際の利用者のデータ（LCP・INP・CLS・FCPと、FAST・AVERAGE・SLOWの
+  評価。無ければ、そう書く）、見込みの短縮の大きい改善の候補を5つまで
+  - `url`（完全なURLか、サイトのURLからの相対のパス。省けばトップページ）と
+    `strategy`（`mobile`（既定）・`desktop`）。サイトのURLと同じスキーム・
+    ホスト・ポートで、パスがサイトのパスの下のURLだけを測る。ほかは、送る前に
+    断る。ページのURLはGoogleへ送り、Googleはログインせずにページを読むので、
+    下書きは測れない
+  - APIキーは任意。`mcp-rs api-site-keyring set pagespeed`（URL
+    `https://www.googleapis.com`、ヘッダー`X-Goog-Api-Key`）で入れ、設定
+    ファイルの新しい`[pagespeed]`の`keyring`で名前を書く。キーはヘッダーで
+    送り、URLには入れない。起動のときに読めなければ、キー無しには切り替えず、
+    ツールはエラーを返し、`mcp_rs_status`に出す。`mcp-rs check`は、無い・
+    ほかのURLやヘッダーのためのキーを知らせる（`--offline`でも）。
+    `mcp-rs uninstall`は、この項目も消すかを聞く
+  - 改善の候補は、Lighthouse 12までの`opportunity`（`overallSavingsMs`）と、
+    Lighthouse 13の`*-insight`（指標ごとの`metricSavings`）の両方を読む
+  - `api-site-keyring set`の問いと、保存した後の案内に、PageSpeed Insightsの
+    URL・ヘッダーと`[pagespeed]`を出す。文書に、Google CloudでのAPIキーの
+    作り方を書いた
+  - キーが無いときの、全員で分け合う回数の枠を超えた（429）ときは、キーの
+    入れ方を案内する。Googleに届かないときは、そう知らせる（WordPressの
+    ツールには影響しない。Googleへは、ツールを呼んだときだけつなぐ）
+- microCMSのプラグインを足した（#841。`plugins/microcms`、本体とは別の
+  パッケージ）。上の`api_sites`の仕組みを使い、APIキーを持たずに、本体を
+  通してmicroCMSのAPIを使う
+  - ツールは、WordPressのツールと同じ名前にした。`get_posts`（一覧。1ページ
+    ずつ、合計付き。検索・`filters`・並べ方）、`get_post`（1つを全フィールド
+    で読む。`draft_key`で下書き）、`create_post`（いつも下書きで作る）、
+    `update_post`（与えたフィールドだけ変え、下書きとして保存する。公開中の
+    コンテンツは、公開されている内容のまま変わらない。公開終了のコンテンツは
+    microCMSが変えないが成功と答えるので、結果にそう書く）
+  - 名前は同じでも、引数はWordPressと同じではない（`post_id`は文字列等）。
+    文書に違いを書いた
+  - 変える要求が、microCMSに届いた後に失敗したかもしれないとき（成功の答えの
+    本文を読めなかった、5xx、答えを待つ間の失敗）は、作り直す前に管理画面で
+    確かめるよう、エラーに書く。ツールの呼び出しが`call_timeout_seconds`に
+    届いたときは本体のエラーになり、この案内は無い（文書に書いた）
+  - 公開と削除はしない（管理画面で確かめてから公開する）
+  - 既定のAPI・タイトルと本文のフィールドIDは、環境変数
+    （`MICROCMS_ENDPOINT`・`MICROCMS_TITLE_FIELD`・`MICROCMS_CONTENT_FIELD`）で
+    変えられる。既定は、microCMSのブログのテンプレートに合わせた
+  - CIで、`plugins/`のパッケージのfmt・clippy・テストと、`cargo audit`も行う
+- プラグインに、WordPress以外のサイトのAPI（microCMS等のヘッドレスCMS）を、
+  APIキーを渡さずに使わせる仕組みを足した（#841の1つ目）。WordPressの
+  `wordpress_sites`（#787）と同じ形
+  - 設定ファイルの`[api_sites.<名前>]`に、APIの`url`（`https://`だけ）と
+    `keyring`を書き、`[[plugins]]`の`api_sites`で名前を選ぶ。`path_prefix`で、
+    送れるパスの範囲を絞れる
+  - APIキーは、新しい`mcp-rs api-site-keyring set <名前>`で、OSの資格情報
+    ストアに入れる（ヘッダーの名前と値。`X-MICROCMS-API-KEY`、
+    `Authorization: Bearer ...`等）。入れたときのURLと、設定ファイルの`url`の
+    オリジンが違えば、キーを送らない
+  - プラグインは、ツールの呼び出しの最中に`mcp-rs/api/request`を送り、本体が
+    ヘッダーを付けて送る。プラグインはヘッダーを決められない。転送は追わない。
+    1回ずつ監査ログに残し、サイトの`rate_limit`で数える。読み取りだけの印の
+    ツールからは`GET`だけ
+  - `mcp-rs check`は、`api_sites`のサイトが設定ファイルにあり、APIキーが
+    資格情報ストアにあるかを確かめる。`mcp-rs uninstall`は、`[api_sites]`の
+    `keyring`の項目も消すかを聞く
+- 登録したWordPressのサイトの間で、記事を写すツール（`copy_post_between_sites`）を
+  足した（#813。サイトが2つ以上のときだけ）。ステージングで作った記事を本番に
+  写す等に使う
+  - タイトル・本文・抜粋・スラッグ・アイキャッチ画像（代替テキストも）を写す。
+    投稿では、カテゴリー・タグを名前で合わせる。既定は下書きで写す
+  - 写す先に同じスラッグの記事（ゴミ箱以外）があれば断る。それでも写すときは
+    `allow_duplicate: true`
+  - 写す先に無いカテゴリー・タグは、既定では作らず、結果に書く。
+    `create_missing_terms: true`のときだけ作る
+  - 本文の中の画像のうち、写す元のサイト（同じオリジン）にあるものを、写す先に
+    上げ直し、URLとメディアのIDを書き換える（1回に20枚まで。`rehost_images:
+    false`で止める）。ほかの場所の画像は、そのまま残す。写す先の応答にファイルの
+    URLが無いメディアは、本文は書き換えず、アイキャッチにはそのIDを使う
+  - 写す元はそのサイトの資格情報で読み、写す先はそのサイトの資格情報で書く。
+    画像は、写す元のサイトのURLからだけ取り、リダイレクトは追わない（資格情報を
+    ほかへ送らない）。両方のサイトのレート制限で数え、両方の監査ログに残す
+  - 写す呼び出しは1つずつ動かす（同時に写しても、同じスラッグの確かめを
+    どちらも通らないように）。動いているものと待っているものを合わせて4つまで
+    受け付け、超えたら断る。同じURLのサイトを別の名前で登録していても、
+    写す元と写す先を同じにはできない
+  - 途中で失敗したときは、写す先に作ったカテゴリー・タグ・メディアを
+    エラーに書き（IDが返らず、作られたか分からないカテゴリー・タグは分けて
+    書く）、消す前に記事が作られていないかを確かめるよう案内する（写したときの
+    `post_type`・`status`で`get_posts`を使い、`get_post`で使っているメディアを
+    見る）。
+    クライアントが待つのをやめても（HTTPの期限切れ等）、最後まで進めて
+    監査ログに残す
+  - ライブラリ: `WordPressSites::from_wordpress_handlers`を足した。`WordPressSites::new`
+    では、このツールを足さない
+- WordPressの運用に使う小さな道具を足した（#814）
+  - コメントの一括処理（`update_comments`）: 承認待ち等のコメントを、
+    承認・保留・スパム・ゴミ箱へ、1回に100件まで振り分ける。読めない項目・
+    同じコメントの重複が1つでもあれば、1件も送らずに断る。1件ずつ変え、
+    失敗しても残りを続け、どれが変わったかを返す。応答を受け取れず、
+    変わったか分からないものは、そう書く（変わっていないとは書かない）
+  - サイトヘルス（`get_site_health`。読むだけ）: WordPressがREST APIで
+    行う検査（自動更新・ループバック・HTTPS等）の結果を、直すべきものから
+    返す。対処の案内とリンクも返す。権限が無ければ、
+    `view_site_health_checks`が要ると言う。`Authorization`ヘッダーの
+    検査は、管理画面だけが送る値で確かめるので、行わない
+  - 使われていないメディア（`get_unused_media`。読むだけ）: どの記事
+    （下書き等も含む）の本文・アイキャッチにも、サイトのロゴ・アイコンにも
+    使われていないメディアの候補を、古い順に返す。消さない。ウィジェット・
+    カスタムフィールド等は見ないので、候補であることを結果に書く。本文は
+    1度だけ読んで、使われているURL・IDの索引にする。プラグインが足す
+    記事の状態も読み、ロゴ・アイコンは編集者でも読めるRESTの入口から読む
+  - 投稿者（`get_users`。読むだけ）: ID・表示名・スラッグだけを読む。
+    メールアドレス等は読まない
+  - Markdownの書き出し（`get_post_markdown`。読むだけ）: 記事を、
+    front matter（題・日時・スラッグ・投稿者・カテゴリーとタグの名前・
+    抜粋・アイキャッチのURL）付きのMarkdownにする。同期パターンは、
+    その中身にする（展開した本文は4 MiBまで、読むパターンは50個・4 MiBまで）。HTMLの字句解析に、
+    `ammonia`が使う`html5ever`を使う（依存の版は増えない）
+- WordPress本体のREST APIのうち、まだ使っていなかった機能を道具に足した
+  （#786）
+  - サイト内検索（`search_site`）: 公開した投稿・固定ページ等を、種類を
+    またいで探す（`/wp/v2/search`）。内部リンクの候補探し等に使う
+  - プラグインとテーマの一覧（`get_plugins`・`get_themes`。読むだけ）:
+    版と、有効かどうか、テーマの親とブロックテーマかどうかを返す。
+    プラグインの一覧は`activate_plugins`の権限が要り、無ければ、そう言う
+    エラーにする。テーマは、`switch_themes`の権限が無ければ、使っている
+    テーマだけを返す。有効化・停止・インストールはしない
+  - 再利用ブロック（`get_reusable_blocks`・`create_reusable_block`）:
+    一覧と本文を読み、ブロックのマークアップかMarkdownから作る。同期
+    しないパターン（WordPress 6.3から）も作れる。文字の無い名前と、
+    ブロックでない本文は、送らずに断る
+  - ブロックパターン（`get_block_patterns`）: テーマ・プラグインが用意した
+    パターンを、分類・言葉で絞って読む
+  - ナビゲーションメニュー（`get_menus`・`get_menu_items`・
+    `create_menu_item`・`update_menu_item`・`delete_menu_item`）:
+    クラシックテーマのメニューの項目を、足す・名前とURLを変える・
+    並べ替える（子と一緒に動かし、ほかの項目の順を振り直す）・消す（子は
+    繰り上げる）。URLの無い名前・文字の無い名前・`javascript:`等のURL・
+    ほかのメニューの親は、送らずに断る。メニューの作成・削除と、場所の
+    割り当てはしない。ブロックテーマでは、ナビゲーションの投稿
+    （`wp_navigation`）を一覧にし、ブロックのツールで直す方法を示す
+- プラグインが足したREST APIを使う、汎用のツールを足した（#788）。
+  プラグインごとの道具を作らずに、Redirectionのリダイレクトや、Rank
+  MathのSEOの値（abilityでは書けない）等を読み書きできる。
+  - `get_rest_data`で`GET`を、`run_rest_request`で`POST`・`PUT`・
+    `PATCH`・`DELETE`を送る
+  - 設定の`rest_namespaces`（名前空間と、許すメソッド。メソッドを省くと
+    `GET`だけ）で許したものだけを使う。既定は何も使わない。`sites`では、
+    `abilities`と同じく受け継ぐ
+  - 本体の`wp/v2`（ほかのツールを使う）・`wp-abilities`・`batch`は
+    許せない。経路の`..`・`%`・`?`・`#`と、WordPressの振る舞いを変える
+    問い合わせ（`_method`・`_embed`等の`_`で始まる名前（`_fields`を除く）・
+    `rest_route`）は断る
+  - 値は確かめずに送る。応答は100,000文字で切る（32 MiBを超える応答は
+    読まずにエラーにする）。リダイレクトは追わない
+  - ツールの説明に、サイトごとに許した名前空間とメソッドを並べる
+  - 名前空間が重なるとき（`redirection/v1`と`redirection/v1/redirect`）は、
+    長い方の設定でメソッドを決める
+- WordPressのAbilities API（`wp-abilities/v1`。WordPress 6.9から）を使う
+  ツールを足した（#885、#783）。本体とプラグインが登録したability
+  （できること）を、プラグインごとのツールを作らずに使える。
+  - `get_abilities`で、abilityの一覧（種類が読むだけ・変える・壊す、の
+    どれか、どのツールで実行するか）と、1つのabilityの入力・出力の
+    Schemaを返す
+  - `get_ability_result`で、読むだけのabilityを実行する（`GET`。入力は
+    `input[...]`の問い合わせ）。`@read_only`のAPIキーでも使える
+  - `run_ability`で、データを変えるabilityを実行する（`POST`、壊すかつ
+    何度でも同じ結果のものは`DELETE`）。設定の`abilities`（名前か、末尾の
+    `*`で始まりの一致）で許したものだけを実行する。`sites`では、
+    `post_types`と同じく受け継ぐ
+  - これで、Yoast SEOの記事のSEOタイトル・メタディスクリプション・
+    noindex等の読み書き（`yoast-seo/get-post-seo-data`・
+    `yoast-seo/update-post-seo-data`）、Rank MathのSEOの値の読み取り
+    （`rank-math/get-post-seo-meta`）ができる
+  - `create_post`の`meta`で、作成の応答の`meta`に無かった（保存されて
+    いないかもしれない。REST APIに登録されていないと、WordPressは黙って
+    捨てる）メタを、結果で知らせる。応答に`meta`が無ければ、確かめられ
+    なかったことを知らせる
+  - プロンプト`review_post_seo`で、abilityのツールを使えるときは、SEO
+    プラグインの値もabilityで読ませる
+- SEOの見直しに使う道具を足した（#783）。
+  - ツール`check_post_structure`で、記事の見出し（`h1`〜`h6`）・リンク・
+    画像を、サイトに表示されるHTMLから取り出す。サイトの中へのリンクは、
+    サインインせずに`HEAD`で1回ずつ読み、切れたリンク（404・410）・転送
+    されるリンク・リンク先の投稿（WordPressが付ける`Link`ヘッダー）を示す。
+    サイトの外へのリンクは並べるだけで、要求を送らない（サイトの外への転送も
+    追わない）。確かめるのは50件まで、同時に4件。本文の`h1`・見出しの
+    段の飛び・空の見出し・文字の無いリンク・altの無い画像を警告する
+  - `get_media`の`missing_alt`で、altの空の画像だけを並べる
+  - `get_posts`の`modified_after`・`modified_before`で、更新日で絞り込む。
+    一覧の各項目に、更新日（`modified`）を添える。長く更新していない記事を
+    探すのに使う
+  - プロンプト`review_post_seo`で、`check_post_structure`も使わせる
+- 公開の前に確かめる道具を足した（#836）。
+  - `get_post`・`create_post`・`update_post`の結果に、記事のURLを添える。
+    公開していない記事（下書き・予約・レビュー待ち・非公開）には、
+    WordPressのプレビューのURL（`preview=true`）を、ログインしたブラウザで
+    開くよう添える
+  - ツール`check_social_preview`で、SNSで共有されたときに出るタイトル・
+    説明・画像を、公開の前に確かめる。Yoast SEOの値（`yoast_head_json`）が
+    あればそれを、無ければ記事のタイトル・抜粋・アイキャッチを組み立てる。
+    説明が空、アイキャッチが無い、画像が1200×630より小さい・縦長、等を警告する
+  - プロンプト`announce_post`で、記事の告知文を、SNSごとの文字数と作法に
+    合わせて書かせる。投稿はしない
+- `upload_media`で、送る前に画像を縮小し、WebPに変換できるようにした（#834）。
+  `max_width`・`max_height`で、縦横の比を保って縮める（小さい画像は大きく
+  しない）。`convert_to: "webp"`で、非可逆のWebP（libwebp）に変え、ファイル名の
+  拡張子とMIMEタイプを合わせる。`quality`（1〜100、既定は80）で、JPEG・WebPの
+  画質を選ぶ。JPEG・PNG・WebPの画像だけが対象で、アニメーションのWebP・PNG
+  （APNG）は断る。書き直した画像は、EXIFの向きを画素に反映し、色のプロファイル
+  （ICC）は画素の色空間と合うときに残し、ほかのEXIF（撮影日時・位置情報等）は
+  除く。PNGはビット深度（16bit）とグレーを保ち、グレーのJPEGはグレーのまま書く。引数を渡さないときと、縮める必要が
+  無く`convert_to`・`quality`も無いときは、今までどおりそのまま送る。結果に、
+  元と送った画像の大きさ（px・バイト）を添える。画像を読み書きするため、
+  `image`と`webp`（libwebp、BSD-3）のクレートを足した
+- WordPressの複数の記事の本文の文字列を、一括で置き換えるツール`replace_in_posts`を
+  足した（#837）。古いURL・商品名・アフィリエイトのリンク等を置き換える。
+  既定は確かめるだけ（dry-run）で、書き込まず、置き換える記事と、記事ごとに
+  3つまでの箇所の前後、`plan`と`targets`（記事のIDと版）を返す。`apply`を
+  `true`にし、`plan`と`targets`を渡すと、その記事だけを置き換える。確かめた
+  後に変わった記事（版が違う記事）は飛ばして知らせる。探す文字列は、
+  正規表現ではなく、そのままの文字として探す（`case_sensitive`で大文字・
+  小文字を区別するかを選ぶ）。置き換えるのは本文だけ。1回で置き換える記事は
+  50まで。ブロックの属性の中を置き換えて、ブロックを壊す記事は置き換えない。
+  保存は再送しない。取り消しは`restore_revision`で行う。対象は、`get_posts`と
+  同じく、状態・カテゴリー・タグ・投稿者・日付で絞れる。書き換えるツール
+  として示し（`destructive_hint`）、監査ログの対象にする（`replace_`で
+  始まるツールを、書き換えるツールに足した）。`@read_only`には入らない。
+  WordPressのツールは32個になった
+- `mcp-rs check`が、プラグインの`env`に直接書いたAPIキー・トークンらしい値
+  （`sk-`・`ghp_`・`github_pat_`・`glpat-`・`xoxb-`・`AKIA`等で始まる値）を
+  警告し、`mcp-rs plugin keyring set`へ移す案内を出すようにした（#866）。
+  値は出さない。起動しないプラグイン（`enabled = false`）も確かめる。`env`の
+  `${VAR}`は、使えなくした（「Removed」を参照）
+- WordPressの記事・固定ページの2つの版の差分を返すツール`compare_revisions`を
+  足した（#811）。リビジョンと今の記事、または2つのリビジョンの、タイトル・
+  本文・抜粋を、編集用の原文（ブロックのコメントを含むHTML）のまま行ごとに
+  比べ、unified diffで返す。変わらなかった項目は、名前だけを返す。差分が
+  400行か32KBを超えたら切り、切ったことを返す。これまでは、AIのクライアントが
+  `get_revision`と`get_post`で2つの版の全文を読み比べていた。
+  `restore_revision`の説明に、戻す前に`compare_revisions`で確かめるよう書いた。
+  WordPressのツールは38個になった
+- WordPressの記事を、エディターのブロック単位で読み、1つだけ差し替えるツール
+  `get_post_blocks`・`update_post_block`を足した（#812）。`get_post_blocks`は、
+  ブロックの番号（入れ子は`3.1`等）・名前・属性・文の始めと、記事の版
+  （`version`。`modified`と本文のハッシュ）を返し、`block`で1つのブロックの
+  原文を返す。`update_post_block`は、番号で指したブロックを差し替え・前後に
+  足し・消し、本文のほかの部分は変えずに送る。読んだ時点から記事が変わって
+  いたら（版が違えば）、書き換えない（確かめと保存の間の保存までは防げない）。
+  保存は、429でも再送しない。リストの中には項目だけを入れ、WordPressが保存の
+  時に本文を直したら、そう伝える。区切りのコメントは、WordPressの
+  `parse_blocks`と同じ規則で読む。クラシックエディターの記事や、区切りの
+  そろわない記事は扱わない。WordPressのツールは40個になった
+- `create_post`・`update_post`・`update_post_block`に、本文の形式を選ぶ
+  `content_format`を足した（#835）。`markdown`を渡すと、Markdownの本文を、
+  ブロックエディターが保存するのと同じ形のブロック（段落・見出し・リスト・
+  引用・コード・画像・表・区切り線。HTMLの塊は`core/html`）に変換して送る。
+  既定の`html`は、これまでと同じく、そのまま送る。画像だけの段落の画像は、
+  サイトと同じホストのURLなら、メディアライブラリを検索し、元のファイルか
+  大きさ違いのファイルのURLが同じメディアがあれば、エディターでライブラリから
+  選んだときと同じく、メディアのIDと大きさ（`{"id":N,"sizeSlug":"..."}`・
+  `wp-image-N`）を付ける（#875）。見つからない・探せない（権限が無い等）画像と、
+  ほかのホストの画像は、URLのまま入れる。探す画像は、本文1つで20個まで。
+  問い合わせは同時に4つまでで、再送せず、全体で10秒を超えたら打ち切る
+  （残りの画像はURLのまま）。ほかの引数を確かめてから探す。
+  表の列の寄せは保ち、リストの項目の中のHTMLは
+  そのまま残す。ブロックの区切りに見えるコメントを含むHTMLと、入れ子のリストの
+  後ろに文字のある項目は、変換せずに断る
+
+### Changed
+
+- `src/handlers/wordpress.rs`（約14,700行）を、`src/handlers/wordpress/`の
+  役割ごとのファイルに分けた（#858）。処理は変えず、置き場所だけを移した。
+  ツールの振り分け（`dispatch.rs`）・ツールの定義の一覧（`tool_definitions.rs`）・
+  REST APIとのやりとり（`client.rs`）・機能ごとのツールの処理（`posts.rs`・
+  `media.rs`・`comments.rs`等）。テストも、それぞれのファイルへ移した。
+  ライブラリとして使う名前（`mcp_rs::handlers::wordpress::WordPressHandler`等）と
+  ツールの動きは変わらない。ログの`target`は、移したファイルの名前が付く
+  （REST APIとのやりとりのログは`mcp_rs::handlers::wordpress`から
+  `mcp_rs::handlers::wordpress::client`へ、等）。`target`で絞り込んでいる場合は、
+  `mcp_rs::handlers::wordpress`で始まるものを選ぶ
+- `src/plugin_proxy/mod.rs`（約4,950行）を、役割ごとのファイルに分けた（#867）。
+  処理は変えず、置き場所だけを移した。渡す環境変数（`env.rs`）・コンテナと
+  通信先の許可リストのプロキシ（`container.rs`）・後片付け（`cleanup.rs`）・
+  プラグインとのMCPの通信（`connection.rs`）。テストも、それぞれのファイルへ
+  移した。ライブラリとして使う名前（`mcp_rs::plugin_proxy::PluginHandler`等）と
+  プラグインの動きは変わらない。ログの`target`には、移したファイルの名前が付く
+  （`mcp_rs::plugin_proxy::connection`等）
+- WordPressの記事を作るツールを`create_post`の1つにまとめた（#795）。
+  `create_post`は、`create_advanced_post`の引数（`post_type`・`date`・
+  `categories`・`tags`・`terms`・`featured_media_id`・`meta`・`excerpt`）を
+  受け付ける。題と本文だけのときに送る内容は、これまでの`create_post`と同じ。
+  `featured_media_id`の画像をWordPressが設定しなかったときは、作ったことと
+  あわせて結果に書く。カテゴリー・タグだけを変える`update_post_categories_tags`は
+  `update_post`にまとめた。`set_featured_image`は、アップロードの直後に使う
+  ツールとして残す。ツールは41個から37個になる。AIが、同じことをする
+  ツールのどれを使うか迷わないようにするため（TDQSの見分けやすさの指摘）
+- 互換性: `draft_post`のプロンプトが使うツールを、`create_advanced_post`から
+  `create_post`にした。HTTPモードで、APIキー・アクセストークンの`tools`に
+  `create_advanced_post`だけを書いていると、このプロンプトは一覧に出ない。
+  `create_post`を足す
+- 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に`create_post`を
+  書いていると、そのキーで、これまでの`create_advanced_post`にできたこと
+  （固定ページ・許したカスタム投稿タイプの作成、`date`を付けた予約投稿、
+  `meta`等）もできるようになる（#795）。mcp-rsでは、キーを題と本文だけの
+  作成に限ることはできない。公開・予約・固定ページの作成をさせたくないときは、
+  WordPressのユーザーを寄稿者（Contributor）にする（`publish_posts`・
+  `edit_pages`が無いので、WordPressが断る）。投稿者（Author）は、公開も
+  予約もできる
+- WordPressの似たツールをまとめ、ツールを40個から31個にした（#876）。
+  カテゴリー・タグの8つのツールを、タクソノミーを`taxonomy`で選ぶ
+  `get_terms`・`create_term`・`update_term`・`delete_term`にまとめた
+  （`category`・`post_tag`のほか、カスタムのタクソノミーの名前か`rest_base`）。
+  カスタムのタクソノミーの項目も、作る・変える・消すことができるようになった。
+  階層の無いタクソノミー（タグ等）に`parent`を渡すと断る。ほかのタクソノミーと
+  同じ`rest_base`や、投稿タイプ・`users`等のWordPressの経路を名乗るタクソノミーは、
+  どれの項目を変えるか決まらないので断る。`get_terms`は、
+  項目の説明も返す。固定ページの一覧（`get_pages`）と、投稿と固定ページの
+  全部（`get_all_content`）は、`get_posts`の`post_type`（`page`・`all`）にした。
+  `set_front_page_to_posts`は、`set_front_page`の`show`（`posts`）にした。
+  動画・SNSの埋め込み（`create_post_with_embeds`）は、`create_post`の
+  `youtube_urls`・`social_urls`にした。Markdownの本文（`content_format`）の
+  後ろにも埋め込める。v0.32.0のGlamaの指摘（作成・更新の似たツールが多い）への対応
+- 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に新しいツールを
+  書くと、そのツールにできることは全部できる。`get_terms`等はどのタクソノミーにも、
+  `get_posts`は固定ページにも使える。リソース`wordpress://categories`・
+  `wordpress://tags`は、`get_terms`を許したキーで読める（これまでは
+  `get_categories`・`get_tags`）。古い名前だけを書いたキーでは、古い名前の
+  ツールは使えるが、これらのリソースは読めなくなる。`get_terms`を足す。
+  `set_front_page`を許したキーは、トップページを最新の投稿にすることもできる
+  （これまでは`set_front_page_to_posts`が要った）。`get_posts`を許したキーは、
+  `post_type`の`all`で、公開済みの投稿と固定ページを1回で読める
+
+### Deprecated
+
+- WordPressの`create_advanced_post`・`create_post_with_categories_tags`・
+  `create_post_with_featured_image`・`update_post_categories_tags`（#795）。
+  ツールの一覧には出さないが、v0.33.0のあいだは同じ引数で受け付け、
+  代わりのツール（`create_post`・`update_post`）として動かし、結果に
+  次の版でなくなることを書き添える。APIキー・アクセストークンの`tools`は、
+  古い名前で判定する（新しい名前だけを書いたキーでは、古い名前は使えない）。
+  古い名前で呼ばれたら、前の版のツールに無かった引数は、前の版と同じく使わない。
+  `update_post_categories_tags`だけを許したキーでは本文・公開状態を変えられず、
+  `create_post_with_featured_image`・`create_post_with_categories_tags`だけを
+  許したキーでは固定ページ・予約投稿等を作れない。`create_advanced_post`は
+  前の版から`create_post`と同じ引数を受け付けていたので、これまでどおり
+  固定ページ等も作れる。古い名前が無くなった後、カテゴリー・タグの変更には
+  `update_post`を許す。`update_post`は、本文・公開状態等も変えられる。
+  `update_post`は、カテゴリー・タグを渡したとき、保存されたIDを結果に出す。
+  プロンプト・スクリプト・`tools`の古い名前は、新しい名前に替える
+- WordPressの`get_categories`・`get_tags`・`create_category`・`create_tag`・
+  `update_category`・`update_tag`・`delete_category`・`delete_tag`・`get_pages`・
+  `get_all_content`・`set_front_page_to_posts`・`create_post_with_embeds`（#876）。
+  #795と同じく、ツールの一覧には出さないが、v0.33.0のあいだは同じ引数で
+  受け付け、代わりのツールとして動かし、結果に次の版でなくなることと使い方を
+  書き添える。APIキー・アクセストークンの`tools`は、古い名前で判定する。
+  古い名前で呼ばれたら、前の版のツールが決めていた対象で動かす（`create_tag`は、
+  `taxonomy`を渡してもタグを作る。`get_pages`は固定ページだけを読む）。
+  前の版に無かった引数は使わない（`create_tag`の`parent`等）。
+  `category_id`・`tag_id`は`term_id`として渡す。プロンプト`draft_post`は
+  `get_terms`を使う。`tools`に`get_categories`・`get_tags`だけを書いていると、
+  このプロンプトは一覧に出ない。`get_terms`を足す
+
+### Removed
+
+- **（互換性の無い変更）** プラグインの`env`の値の`${VAR}`（mcp-rsの環境変数の
+  参照）を使えなくした（#866）。Claude Desktop等のMCPのクライアントはmcp-rsに
+  環境変数を渡さず、変数が無いと黙って渡さなかったため。`env`の値は、書いた
+  ままプラグインに渡す。値に`${...}`があるプラグインは起動せず、`mcp_rs_status`
+  と`mcp-rs check`が、どの変数か（値は出さない）と移し方を示す（`${...}`の
+  文字のまま渡すと、APIキーの代わりに`${API_KEY}`の文字が渡るため）。APIキーは
+  `env`から消し、`mcp-rs plugin keyring set <name>`で資格情報ストアへ入れる。
+  秘密でない値は、値そのものを書く。WordPress・`[database]`・HTTPのAPIキーの
+  `${VAR}`は、これまでどおり使える
+
+### Fixed
+
+- プラグインが止まったとき、なぜ止まったかを知らせる（#897）。以前は
+  ログに「the plugin process exited」としか出ず、プラグインの標準エラーは
+  infoでしか書かれないため、`log_level = "warn"`では原因が分からなかった
+  - 止まった理由に、終了コードと、標準エラーの最後の5行（秘密の値は今と
+    同じく伏せ、1行300文字まで）を添える。warnのログと`mcp_rs_status`の
+    両方に出る。ツールの呼び出し中に止まったとき・書く前に止まっていた
+    とき・呼び出しの無い間に止まったとき（`mcp_rs_status`で気づく）の
+    どれでも添える
+  - 起動できなかったプラグイン・ハンドラーがあれば、`initialize`の
+    `instructions`で、その名前と、`mcp_rs_status`で理由を見られることを
+    MCPクライアントに知らせる（理由はパス等を含みうるので書かない。
+    認証していないHTTPの呼び出し元と、使えるツールを制限した呼び出し元
+    には知らせない。同じ名前の設定が重なり、1つ目が動いているものは
+    書かない）
+- ログの分け方（`[server.log_module] separation`）の既定を、単一ファイル
+  （`"single"`）にした（#898）。モジュール別の分離はまだ作っておらず、
+  以前は何も選んでいなくても、起動のたびに「モジュール別分離ログは
+  開発中です」のWARNが出ていた。`"separated"`・`"hybrid"`を選んだときだけ
+  今のWARNを出す。知らない値は単一ファイルにし、WARNで知らせる。
+  これらのWARNは、ログの書き先を決めてから出す（以前は決める前に出し、
+  ログファイルに残らなかった）
+- プラグインのWordPressの中継で、WooCommerceの顧客（`/wp-json/wc/<版>/customers`。
+  `customers/batch`も含む）への`GET`以外を断る。顧客のパスワードを変え、
+  プラグインが中継を通らずに顧客としてサイトに入れるようになるため（#868の
+  レビュー）
+- 文書の直し（#868のレビュー）: APIの文書の一覧の`ttlMs`を、実装と同じ
+  `60000`にした。サイトのトップの概要に、Kubernetesの許可リストには
+  NetworkPolicyを適用するクラスターが要ること、プラグインを止めるときに
+  送り途中の要求が監査ログに残らないことがあることを書いた。v0.32.0の
+  リリースノートで、サイトのURLは応答に出ることを書いた
+- 依存クレートを、セキュリティ勧告の修正版に上げた。`Cargo.toml`の下限も
+  `serde_json = "1.0.157"`に上げたので、mcp-rsをライブラリとして使う側も、
+  勧告の対象の版を選ばない
+  - `serde_json` 1.0.145 → 1.0.157（RUSTSEC-2026-0650: 信頼できない入力から
+    `Value`を読むと、スタックが溢れうる。RUSTSEC-2026-0649: `Map`から
+    `RawValue`を読むとき、JSONとして正しいかを確かめない）。新しい依存の
+    `zmij`が加わる
+
 ## [0.32.0] - 2026-12-01
 
 ### Added

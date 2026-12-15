@@ -33,6 +33,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // プラグインに使わせるサイトのAPIキー（#841）
+    if args.get(1).map(String::as_str) == Some(mcp_rs::security::api_site_keyring_tool::SUBCOMMAND)
+    {
+        if let Err(e) = mcp_rs::security::api_site_keyring_tool::run(&args[2..]) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // `network = "allowlist"`のプラグインの中継のプロキシ（#615）。mcp-rsの
     // Dockerイメージの中で、mcp-rsが起動する。設定ファイル・ログには触れない
     if args.get(1).map(String::as_str) == Some(mcp_rs::egress_proxy::SUBCOMMAND) {
@@ -289,19 +299,39 @@ async fn build_server(
         );
     }
 
+    // 起動はしたが使えないもの。`mcp_rs_status`に出す
+    let mut startup_failures = Vec::new();
     if let Some(wp_config) = &config.handlers.wordpress {
         if wp_config.enabled.unwrap_or(false) {
+            // ページの表示の速さを測るツール（#838）の設定。すべてのサイトで
+            // 共有する。APIキーを読めなければ、APIキー無しには切り替えず、
+            // ツールはエラーを返す
+            let page_speed = Arc::new(mcp_rs::handlers::PageSpeed::from_config(
+                config.pagespeed.as_ref(),
+                &mcp_rs::security::keyring_store::OsKeyring,
+            ));
+            if let Some(problem) = page_speed.problem() {
+                tracing::warn!(
+                    "The PageSpeed Insights API key in [pagespeed] could not be loaded; measure_page_speed returns an error until it is fixed: {}",
+                    problem
+                );
+                startup_failures.push((
+                    "pagespeed".to_string(),
+                    format!("the API key could not be loaded, so measure_page_speed returns an error: {problem}"),
+                ));
+            }
             // サイトごとにハンドラーを作る（#640）。ほかのサイトが無ければ、
             // 今までどおり1つのハンドラーを登録する（引数`site`は足さない）
             let site_list = wp_config.site_list()?;
-            let mut sites: Vec<(String, Arc<dyn mcp_rs::mcp::McpHandler>)> = Vec::new();
+            let mut sites: Vec<(String, Arc<WordPressHandler>)> = Vec::new();
             for (name, site_config) in site_list {
                 let wp_handler = WordPressHandler::try_new(site_config.clone())
                     .map_err(|e| format!("WordPress handler creation failed ({}): {}", name, e))?
                     .with_audit_logger(audit_logger.clone())
                     // 許可フォルダの一覧は、stdioのときだけエラーに出す（#819。
                     // HTTP・WebSocketの相手に、このサーバーのフォルダを見せない）
-                    .with_upload_dirs_in_errors(!http_mode);
+                    .with_upload_dirs_in_errors(!http_mode)
+                    .with_page_speed(page_speed.clone());
 
                 // STDIOと違い、HTTP/WebSocketのクライアントは別のマシンにいる
                 // ことがある。その場合、file_pathで読まれるのはクライアントの
@@ -329,9 +359,11 @@ async fn build_server(
             } else {
                 server.add_handler(
                     "wordpress".to_string(),
-                    Arc::new(mcp_rs::handlers::wordpress_sites::WordPressSites::new(
-                        sites,
-                    )),
+                    Arc::new(
+                        mcp_rs::handlers::wordpress_sites::WordPressSites::from_wordpress_handlers(
+                            sites,
+                        ),
+                    ),
                 );
             }
         }
@@ -339,7 +371,6 @@ async fn build_server(
 
     // データベース（#453）。つながらなければ、プラグインと同じく警告を出して
     // 飛ばし、理由をmcp_rs_statusに出す
-    let mut startup_failures = Vec::new();
     if let Some(db_config) = config.database.as_ref().filter(|db| db.is_enabled()) {
         // ${VAR}はここで展開する。環境変数が無くても、データベースだけを飛ばし、
         // WordPress等は動かす（#453のレビュー）
@@ -376,12 +407,12 @@ async fn build_server(
     // プラグイン（#394）。起動できなかったプラグインは警告を出して飛ばす。
     // 起動の途中で終了の合図を受けたら、起動を待たずにやめ、後片付けを
     // 始める（#775。起動し終えたプラグインは、呼ぶ側が止める）
-    // `wordpress_sites`で使えるサイト（#787）
-    let wordpress_sites = mcp_rs::plugin_proxy::PluginWordPressSites::from_config(config);
+    // `wordpress_sites`・`api_sites`で使えるサイト（#787・#841）
+    let plugin_sites = mcp_rs::plugin_proxy::PluginSites::from_config(config);
     let (plugins, plugin_failures) = mcp_rs::plugin_proxy::start_plugins_until(
         &config.plugins,
         audit_logger.clone(),
-        &wordpress_sites,
+        &plugin_sites,
         async {
             shutdown.wait().await;
         },
@@ -410,7 +441,7 @@ async fn build_server(
                 startup_failures.clone(),
                 warn_read_only,
             )
-            .with_wordpress_sites(wordpress_sites.clone())
+            .with_plugin_sites(plugin_sites.clone())
         });
     startup_failures.extend(plugin_failures);
 

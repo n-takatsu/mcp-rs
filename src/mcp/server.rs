@@ -34,6 +34,14 @@ pub trait McpHandler: Send + Sync {
         None
     }
 
+    /// 一覧に出さなくなった、前の版のツールの名前なら、代わりのツールの名前
+    /// （#795）。`tools/call`は、前の版の名前を、このハンドラーの代わりの
+    /// ツールとして振り分ける（認可は、前の版の名前と、代わりのツールの印で
+    /// 行う）。既定は無し
+    fn renamed_tool(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     /// このハンドラーのツールの「読み取りだけ」の印（`readOnlyHint`）を、
     /// APIキー・トークンの`@read_only`の判定に使ってよいか（#595）。
     /// mcp-rs自身のハンドラーは`true`（既定）。外部のプラグインは、設定で
@@ -1195,7 +1203,8 @@ impl McpServer {
                             );
                         }
                         session.set_protocol_version(version);
-                        Ok(Self::initialize_all(handlers, params, version).await)
+                        let instructions = status.startup_failure_instructions(caller, handlers);
+                        Ok(Self::initialize_all(handlers, params, version, instructions).await)
                     }
                     Err(e) => Err(McpError::InvalidParams(e.to_string())),
                 }
@@ -1389,17 +1398,26 @@ impl McpServer {
         handlers: &[(String, Arc<dyn McpHandler>)],
         params: InitializeParams,
         protocol_version: &str,
+        instructions: Option<String>,
     ) -> serde_json::Value {
         for (name, handler) in handlers {
             if let Err(e) = handler.initialize(params.clone()).await {
                 warn!("Handler '{}' failed to initialize: {}", name, e);
             }
         }
-        serde_json::json!({
+        let mut result = serde_json::json!({
             "protocolVersion": protocol_version,
             "capabilities": server_capabilities(),
             "serverInfo": crate::mcp::server_info_with_icons(protocol_version)
-        })
+        });
+        // 起動できなかったプラグイン等を、クライアントに知らせる（#897）。
+        // `instructions`は2025-03-26の版から
+        if let Some(instructions) = instructions {
+            if protocol_version != "2024-11-05" {
+                result["instructions"] = serde_json::Value::String(instructions);
+            }
+        }
+        result
     }
 
     /// 全ハンドラーのプロンプト（#643）。同じ名前は、先に登録したハンドラーのもの
@@ -1619,7 +1637,40 @@ impl McpServer {
     /// 最初にそのツールを一覧に出したハンドラーを使う。そのハンドラーの
     /// 位置（`handlers`の添字）・ツールの定義・印を信じるかを返す。認可と
     /// 実行は、ここで決めた1つを使う（#760）
+    ///
+    /// 一覧に無い名前は、前の版のツールの名前か（`renamed_tool`）を見る
+    /// （#795）。代わりのツールを一覧に出すハンドラーが、名前を変えた
+    /// ハンドラー自身のときだけ振り分ける。返す定義は代わりのツールのもので、
+    /// 名前だけを前の版のものにする（APIキー・トークンの、ツールの名前での
+    /// 制限は、前の版の名前で判定する）
     async fn route_tool(
+        handlers: &[(String, Arc<dyn McpHandler>)],
+        name: &str,
+    ) -> Option<(usize, Tool, bool)> {
+        if let Some(route) = Self::route_listed_tool(handlers, name).await {
+            return Some(route);
+        }
+        for (index, (_, handler)) in handlers.iter().enumerate() {
+            let Some(current) = handler.renamed_tool(name) else {
+                continue;
+            };
+            return match Self::route_listed_tool(handlers, &current).await {
+                Some((owner, tool, trusted)) if owner == index => Some((
+                    owner,
+                    Tool {
+                        name: name.to_string(),
+                        ..tool
+                    },
+                    trusted,
+                )),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// 一覧に出ているツールの名前から、呼び出し先を決める（`route_tool`）
+    async fn route_listed_tool(
         handlers: &[(String, Arc<dyn McpHandler>)],
         name: &str,
     ) -> Option<(usize, Tool, bool)> {
@@ -2625,6 +2676,142 @@ mod tests {
             .contains("no_such_tool"));
     }
 
+    /// 前の版のツールの名前（`renamed_tool`）を返すモック（#795）
+    struct RenamingHandler {
+        inner: NamedHandler,
+        renamed: (&'static str, &'static str),
+    }
+
+    #[async_trait]
+    impl McpHandler for RenamingHandler {
+        async fn initialize(
+            &self,
+            params: InitializeParams,
+        ) -> Result<serde_json::Value, McpError> {
+            self.inner.initialize(params).await
+        }
+
+        async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
+            self.inner.list_tools().await
+        }
+
+        async fn call_tool(&self, params: ToolCallParams) -> Result<serde_json::Value, McpError> {
+            self.inner.call_tool(params).await
+        }
+
+        async fn list_resources(&self) -> Result<Vec<Resource>, McpError> {
+            Ok(Vec::new())
+        }
+
+        async fn read_resource(
+            &self,
+            params: ResourceReadParams,
+        ) -> Result<serde_json::Value, McpError> {
+            self.inner.read_resource(params).await
+        }
+
+        fn renamed_tool(&self, name: &str) -> Option<String> {
+            (name == self.renamed.0).then(|| self.renamed.1.to_string())
+        }
+    }
+
+    /// 前の版のツールの名前は、一覧に出さず、名前を変えたハンドラーの代わりの
+    /// ツールとして振り分ける。ツールの名前で制限したAPIキーは、前の版の名前で
+    /// 判定する。代わりのツールを別のハンドラーが一覧に出していれば、振り分け
+    /// ない（#795）
+    #[tokio::test]
+    async fn test_renamed_tool_is_routed_to_its_current_tool() {
+        let renaming = |label, tools, renamed| -> Arc<dyn McpHandler> {
+            Arc::new(RenamingHandler {
+                inner: NamedHandler {
+                    label,
+                    tools,
+                    resources: vec![],
+                },
+                renamed,
+            })
+        };
+        let mut server = McpServer::new();
+        server.add_handler(
+            "first".to_string(),
+            renaming("first", vec!["get_post"], ("old_echo", "plugin__echo")),
+        );
+        server.add_handler(
+            "second".to_string(),
+            renaming(
+                "second",
+                vec!["create_post", "plugin__echo"],
+                ("create_advanced_post", "create_post"),
+            ),
+        );
+        let dispatcher = server.dispatcher();
+        let call = |name: &'static str, tools: Option<&[&str]>| {
+            let dispatcher = &dispatcher;
+            let caller = match tools {
+                None => Caller::default(),
+                Some(tools) => Caller::new(
+                    "api_key:limited",
+                    crate::mcp::ToolAccess::from_patterns(Some(
+                        &tools.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+                    ))
+                    .unwrap(),
+                ),
+            };
+            let message = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": {} }
+            })
+            .to_string();
+            async move {
+                let result = dispatcher
+                    .handle_message_as(&message, &caller)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .result
+                    .unwrap();
+                result["content"][0]["text"].as_str().unwrap().to_string()
+            }
+        };
+
+        // 前の版の名前のまま、代わりのツールを持つハンドラーへ渡す
+        assert_eq!(
+            call("create_advanced_post", None).await,
+            "second:create_advanced_post"
+        );
+        assert_eq!(
+            call("create_advanced_post", Some(&["create_advanced_post"])).await,
+            "second:create_advanced_post"
+        );
+        // 今の名前だけを許したAPIキーでは、前の版の名前は使えない
+        assert!(call("create_advanced_post", Some(&["create_post"]))
+            .await
+            .contains("is not allowed"));
+        // 代わりのツールが、名前を変えたハンドラーのものでなければ振り分けない
+        assert!(call("old_echo", None).await.contains("old_echo"));
+        assert_ne!(call("old_echo", None).await, "second:old_echo");
+        assert_ne!(call("old_echo", None).await, "first:old_echo");
+
+        // 一覧には出さない
+        let message = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+        })
+        .to_string();
+        let tools = dispatcher
+            .handle_message_as(&message, &Caller::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap()["tools"]
+            .clone();
+        assert!(tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "create_advanced_post" && t["name"] != "old_echo"));
+    }
+
     #[tokio::test]
     async fn test_resources_are_merged_and_read_is_routed_by_uri() {
         let handlers = two_handlers();
@@ -2655,6 +2842,128 @@ mod tests {
         )
         .await;
         assert!(response.error.is_some());
+    }
+
+    /// 起動できなかったプラグインがあれば、`initialize`の`instructions`で
+    /// 名前を知らせる。理由（パス等を含みうる）は書かない（#897）
+    #[tokio::test]
+    async fn test_initialize_tells_about_plugins_that_failed_to_start() {
+        let initialize = |version: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0.0" }
+                }
+            })
+            .to_string()
+        };
+        let mut server = McpServer::new();
+        server.set_status_info(crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![(
+                "fs".to_string(),
+                "the plugin process exited (exit code: 1); its last error output: C:/secret/path"
+                    .to_string(),
+            )],
+            ..Default::default()
+        });
+        let dispatcher = server.dispatcher();
+        let result = dispatcher
+            .handle_message(&initialize("2025-06-18"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        let instructions = result["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("not available: fs."),
+            "{instructions}"
+        );
+        assert!(instructions.contains("mcp_rs_status"), "{instructions}");
+        assert!(!instructions.contains("secret"), "{instructions}");
+
+        // `instructions`の無い版には付けない
+        let result = server
+            .dispatcher()
+            .handle_message(&initialize("2024-11-05"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.get("instructions").is_none(), "{result}");
+
+        // 起動できなかったものが無ければ付けない
+        let server = McpServer::new();
+        let result = server
+            .dispatcher()
+            .handle_message(&initialize("2025-06-18"))
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.get("instructions").is_none(), "{result}");
+
+        // 使えるツールを制限した呼び出し元には、ほかのハンドラーの状態を
+        // 見せない（#596、PR #899のレビュー）
+        let info = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![
+                (
+                    "fs".to_string(),
+                    "another plugin has the same name".to_string(),
+                ),
+                ("git".to_string(), "the plugin process exited".to_string()),
+            ],
+            ..Default::default()
+        };
+        let restricted = crate::mcp::Caller::new(
+            "api_key:reader",
+            crate::mcp::ToolAccess::from_patterns(Some(&["@read_only".to_string()])).unwrap(),
+        );
+        assert_eq!(info.startup_failure_instructions(&restricted, &[]), None);
+
+        // 同じ名前の2つ目だけ起動しなかったときは、動いている1つ目を
+        // 使えないとは書かない
+        let running: Handlers = vec![(
+            "plugin:fs".to_string(),
+            Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+        )];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+            .unwrap();
+        assert!(text.contains("not available: git."), "{text}");
+        assert!(!text.contains("fs"), "{text}");
+        let running: Handlers = vec![
+            (
+                "plugin:fs".to_string(),
+                Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+            ),
+            ("plugin:git".to_string(), Arc::new(BrokenHandler)),
+        ];
+        assert_eq!(
+            info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running),
+            None
+        );
+
+        // 組み込みのハンドラーと同じ名前のプラグインは、別のものとみなす
+        let info = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            plugin_failures: vec![("wordpress".to_string(), "not found".to_string())],
+            ..Default::default()
+        };
+        let builtin: Handlers = vec![(
+            "wordpress".to_string(),
+            Arc::new(BrokenHandler) as Arc<dyn McpHandler>,
+        )];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &builtin)
+            .unwrap();
+        assert!(text.contains("not available: wordpress."), "{text}");
     }
 
     #[tokio::test]

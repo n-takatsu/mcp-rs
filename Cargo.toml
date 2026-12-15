@@ -31,11 +31,15 @@ http = "1.0"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0.145", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 # preserve_order: mcp-rs initが写す設定ファイルの順番を、前のファイルと同じにする（#602）
 toml = { version = "0.9.8", features = ["preserve_order"] }
 # [database]を、コメントを残したまま書き換える（database-keyring、#628）
 toml_edit = "0.23.9"
+# WordPressの記事の2つの版の差分を、unified diffで返す（compare_revisions、#811）
+similar = { version = "2", default-features = false, features = ["text"] }
+# WordPressの記事の本文を、Markdownからブロックに変換する（content_format、#835）
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # Database and storage (PostgreSQL and SQLite only - MySQL via mysql_async)
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "sqlite", "chrono", "uuid", "json", "migrate"], default-features = false }
@@ -64,6 +68,12 @@ uuid = { version = "1.18", features = ["v4", "serde"] }
 
 # Random number generation (for benchmarks and testing)
 rand = "0.8"
+
+# Resizing images and converting them to WebP before upload_media sends them
+# (#834). image reads JPEG, PNG and WebP and resizes; webp (libwebp, BSD-3)
+# writes lossy WebP, which image cannot (it writes lossless WebP only)
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+webp = { version = "0.3.1", default-features = false }
 
 # Cryptography and security
 ring = "0.17.14"
@@ -115,6 +125,8 @@ regex = "1.12"
 url = "2.5.9"
 urlencoding = "2.1"
 ammonia = "4.1.9"
+# 記事の本文をMarkdownにするときの、HTMLの字句解析（ammoniaが使うものと同じ版。#814）
+html5ever = "0.39"
 
 # WebSocket
 tungstenite = "0.28"
