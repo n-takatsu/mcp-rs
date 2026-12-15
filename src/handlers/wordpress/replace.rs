@@ -154,14 +154,17 @@ impl Replacement {
             .collect()
     }
 
-    /// WordPressの検索（`search`）で、読む記事を絞る語。探す文字列の中の、
-    /// 空白を含まない一番長い語。WordPressの検索は、語を空白で分け、`-`で
-    /// 始まる語を除外に使い、`"`で句を作るので、そうした語は使わない。
-    /// 本文に探す文字列があれば、この語もあるので、記事を取りこぼさない
+    /// WordPressの検索（`search`）で、読む記事を絞る語。探す文字列を、
+    /// WordPressと同じく、タブ・空白・`"`・`,`・`+`（と改行等の空白）で
+    /// 分けた中の、一番長い語。WordPressは`-`で始まる語を除外に使うので、
+    /// そうした語は使わない（#909）。使える語が無ければ絞らない。本文に
+    /// 探す文字列があれば、この語もあるので、記事を取りこぼさない
     fn search_hint(&self) -> Option<String> {
         self.find
-            .split_whitespace()
-            .filter(|word| !word.starts_with('-') && !word.contains('"'))
+            .split(|c: char| matches!(c, '\t' | ' ' | '"' | ',' | '+') || c.is_whitespace())
+            // WordPressは語の両端の`'`を外してから、除外の語かを見る
+            .map(|word| word.trim_matches('\''))
+            .filter(|word| !word.is_empty() && !word.starts_with('-'))
             .max_by_key(|word| word.chars().count())
             .map(str::to_string)
     }
@@ -395,14 +398,15 @@ impl WordPressHandler {
     }
 
     /// 置き換える。確かめた後に変わった記事は飛ばす。記事ごとに保存する
-    /// ので、途中で失敗しても、それまでの記事は置き換わっている
+    /// ので、途中で失敗しても、それまでの記事は置き換わっている。返す
+    /// `bool`は、保存に失敗した（保存したか分からない）記事があったか（#909）
     pub(super) async fn replace_in_posts_apply(
         &self,
         replacement: &Replacement,
         post_type: &str,
         plan: &str,
         targets: &[(u64, String)],
-    ) -> Result<String, McpError> {
+    ) -> Result<(String, bool), McpError> {
         if plan.trim() != replacement.plan() {
             return Err(McpError::InvalidParams(
                 "plan does not match find, replace and case_sensitive: pass the same values as in the dry run, or run the dry run again".to_string(),
@@ -503,7 +507,7 @@ impl WordPressHandler {
                 unknown.join("\n")
             ));
         }
-        Ok(text)
+        Ok((text, !unknown.is_empty()))
     }
 }
 
@@ -606,10 +610,23 @@ mod tests {
         );
         assert_eq!(r.search_hint().as_deref(), Some("shop"));
         let r = Replacement::parse(&args(
-            serde_json::json!({"find": "-x \"y\"", "replace": "z"}),
+            serde_json::json!({"find": "-x \"-y\"", "replace": "z"}),
         ))
         .unwrap();
         assert_eq!(r.search_hint(), None);
+        // WordPressと同じく`,`・`+`でも分け、除外の語（`-`で始まる）は
+        // 選ばない（#909）
+        for (find, hint) in [
+            ("alpha,-betagamma", Some("alpha")),
+            ("ab+-longerword", Some("ab")),
+            ("-only", None),
+            ("'-quoted' ab", Some("ab")),
+            ("x\t\"quoted words\"", Some("quoted")),
+        ] {
+            let r = Replacement::parse(&args(serde_json::json!({"find": find, "replace": "z"})))
+                .unwrap();
+            assert_eq!(r.search_hint().as_deref(), hint, "{find}");
+        }
     }
 
     #[test]
@@ -740,6 +757,8 @@ mod tests {
         )
         .await
         .unwrap();
+        // 飛ばした記事があっても、保存に失敗していなければエラーにしない
+        assert_eq!(result["isError"], false);
         let text = tool_text(&result);
         assert!(text.starts_with("Replaced 'old.example' with 'new.example' in 1 of 2 posts (2 places).\nChanged: ID 1 (2 places)"), "{text}");
         assert!(text.contains("ID 2: changed after the dry run"), "{text}");
@@ -755,6 +774,44 @@ mod tests {
             sent,
             serde_json::json!({"content": "<!-- wp:paragraph -->\n<p>See new.example and new.example.</p>\n<!-- /wp:paragraph -->"})
         );
+    }
+
+    /// 保存に失敗した記事があれば、`isError`にする（監査ログにも失敗として
+    /// 残す。#909）
+    #[tokio::test]
+    async fn test_replace_in_posts_save_failure_is_an_error() {
+        let (base, _, lines) = spawn_sequence_server(vec![
+            ("200 OK", post_with(1, BODY).to_string()),
+            ("500 Internal Server Error", "{}".to_string()),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let version = content_version(Some("2026-12-01T10:00:00"), BODY);
+        let plan = Replacement::parse(&args(
+            serde_json::json!({"find": "old.example", "replace": "new.example"}),
+        ))
+        .unwrap()
+        .plan();
+        let result = call_tool_with(
+            &handler,
+            "replace_in_posts",
+            serde_json::json!({
+                "find": "old.example", "replace": "new.example",
+                "apply": true, "plan": plan,
+                "targets": [{"post_id": 1, "version": version}]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["isError"], true, "{result}");
+        let text = tool_text(&result);
+        assert!(
+            text.contains("Saving failed, so these may or may not have been changed; check them with get_post before trying again:\nID 1:"),
+            "{text}"
+        );
+        // 再送しない
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
     }
 
     #[tokio::test]

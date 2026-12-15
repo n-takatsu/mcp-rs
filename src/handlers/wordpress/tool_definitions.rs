@@ -732,7 +732,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_terms".to_string(),
             title: Some("List the terms of a taxonomy".to_string()),
-            description: "List the terms of one taxonomy, at most 10,000: the post categories ('category'), the post tags ('post_tag'), or a custom taxonomy such as the product categories of a shop. Returns each term's ID, name, slug, parent, number of posts and description. Use the IDs in the categories, tags or terms argument of create_post, update_post and get_posts.".to_string(),
+            description: "List the terms of one taxonomy, at most 10,000: the post categories ('category'), the post tags ('post_tag'), or a custom taxonomy such as the product categories of a shop. Returns each term's ID, name, slug, parent, number of posts and description. Use the IDs in the categories, tags or terms argument of create_post and update_post, or in the categories or tags argument of get_posts.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -964,7 +964,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "replace_in_posts".to_string(),
             title: Some("Replace text in many posts".to_string()),
-            description: "Replace a text in the content of many posts or pages at once, such as an old URL, a product name or an affiliate link. find is plain text, not a regular expression. Only the content (the body) is changed, not titles or excerpts. By default (apply false) it is a dry run that changes nothing: it returns the posts that contain find, the places with the text around them, a plan, and targets. Show the places to the user. Then call it again with the same find, replace, case_sensitive and post_type, apply true, the plan and the targets: only those posts are changed, and a post that was changed after the dry run is skipped. One call changes at most 50 posts. Changes that would break the editor blocks (such as text inside a block's settings) are not made. Each changed post is saved at once, so a published post changes on the site; it can be undone with restore_revision. Needs credentials with edit permission.".to_string(),
+            description: "Replace a text in the content of many posts or pages at once, such as an old URL, a product name or an affiliate link. find is plain text, not a regular expression. Only the content (the body) is changed, not titles or excerpts. By default (apply false) it is a dry run that changes nothing: it returns the posts that contain find, the places with the text around them, a plan, and targets. Show the places to the user. Then call it again with the same find, replace, case_sensitive and post_type, apply true, the plan and the targets: only those posts are changed, and a post that was changed after the dry run is skipped. The check is not atomic: a save made by someone else between the check and the replacement's save can still be overwritten. One call changes at most 50 posts. Changes that would break the editor blocks (such as text inside a block's settings) are not made. Each changed post is saved at once, so a published post changes on the site; it can be undone with restore_revision. Needs credentials with edit permission.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1542,7 +1542,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "posts_page_id": {
                         "type": "number",
-                        "description": "ID of a page on which to list the posts, when the front page itself is not that list (optional, with show 'posts')"
+                        "description": "ID of a page on which to list the posts, when the front page itself is not that list (optional, with show 'posts'). 0 removes the posts page"
                     }
                 },
                 "required": []

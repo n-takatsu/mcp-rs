@@ -390,16 +390,17 @@ impl WordPressHandler {
         if missing.is_empty() {
             return Ok(());
         }
-        // `get_categories`・`get_tags`・`get_terms`は`/wp/v2`の一覧だけを読む
+        // `get_terms`は`/wp/v2`の一覧だけを読む。古い`get_categories`等では
+        // なく、`get_terms`と`taxonomy`を案内する（#909）
         let see = if outside_wp_v2 {
             format!("The terms are listed at /wp-json/{namespace}/{rest_base}")
         } else {
-            let list_tool = match field {
-                "categories" => "get_categories",
-                "tags" => "get_tags",
-                _ => "get_terms",
+            let taxonomy = match field {
+                "categories" => "category",
+                "tags" => "post_tag",
+                _ => rest_base,
             };
-            format!("See {list_tool}")
+            format!("See get_terms with taxonomy \"{taxonomy}\"")
         };
         Err(McpError::InvalidParams(format!(
             "{field}: no term with ID {} in '{rest_base}'. WordPress would skip it and still remove the other terms. {see}",
@@ -788,7 +789,8 @@ mod tests {
         .await;
         assert!(
             matches!(result, Err(McpError::InvalidParams(ref msg))
-                if msg.contains("terms.product_cat: no term with ID 99 in 'product_cat'")),
+                if msg.contains("terms.product_cat: no term with ID 99 in 'product_cat'")
+                    && msg.contains("See get_terms with taxonomy \"product_cat\"")),
             "{:?}",
             result
         );
@@ -836,12 +838,12 @@ mod tests {
             (
                 "update_post",
                 serde_json::json!({"post_id": 7, "tags": [5, 99]}),
-                "tags: no term with ID 99 in 'tags'. WordPress would skip it and still remove the other terms. See get_tags",
+                "tags: no term with ID 99 in 'tags'. WordPress would skip it and still remove the other terms. See get_terms with taxonomy \"post_tag\"",
             ),
             (
                 "update_post",
                 serde_json::json!({"post_id": 7, "categories": [99, 3], "tags": []}),
-                "categories: no term with ID 99 in 'categories'. WordPress would skip it and still remove the other terms. See get_categories",
+                "categories: no term with ID 99 in 'categories'. WordPress would skip it and still remove the other terms. See get_terms with taxonomy \"category\"",
             ),
             (
                 "create_post",

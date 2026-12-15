@@ -2229,6 +2229,19 @@ mod tests {
                 serde_json::json!({"show_on_front": "posts"}),
                 "Front page set to latest posts",
             ),
+            // 0は、投稿の一覧のページの割り当てを外す（v0.32.0と同じ。#909）
+            (
+                "set_front_page_to_posts",
+                serde_json::json!({"posts_page_id": 0}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+                "Front page set to latest posts (no posts page)",
+            ),
+            (
+                "set_front_page",
+                serde_json::json!({"show": "posts", "posts_page_id": 0}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+                "Front page set to latest posts (no posts page)",
+            ),
         ] {
             captured.lock().await.clear();
             let result = call_tool_with(&handler, tool, args).await.unwrap();
@@ -2253,6 +2266,14 @@ mod tests {
                 "posts_page_id is used only with show 'posts'",
             ),
             (serde_json::json!({"show": "blog"}), "show must be"),
+            (
+                serde_json::json!({"page_id": 9, "posts_page_id": 0}),
+                "posts_page_id is used only with show 'posts'",
+            ),
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": "4"}),
+                "posts_page_id must be a positive integer",
+            ),
         ] {
             captured.lock().await.clear();
             let result = call_tool_with(&handler, "set_front_page", args.clone()).await;

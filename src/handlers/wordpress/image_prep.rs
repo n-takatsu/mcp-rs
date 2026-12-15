@@ -348,17 +348,21 @@ fn encode(
                     "The image is {width}x{height}: WebP is at most {MAX_WEBP_DIMENSION} pixels on each side. Pass max_width and max_height to make it smaller"
                 )));
             }
-            let webp = if image.color().has_alpha() {
+            // `Encoder::encode`は失敗すると中で`unwrap`し、mcp-rs全体が止まる
+            // ので、`encode_simple`の`Result`をエラーにする（#909）
+            let encoded = if image.color().has_alpha() {
                 let rgba = image.to_rgba8();
                 webp::Encoder::from_rgba(&rgba, width, height)
-                    .encode(f32::from(quality))
-                    .to_vec()
+                    .encode_simple(false, f32::from(quality))
+                    .map(|webp| webp.to_vec())
             } else {
                 let rgb = image.to_rgb8();
                 webp::Encoder::from_rgb(&rgb, width, height)
-                    .encode(f32::from(quality))
-                    .to_vec()
+                    .encode_simple(false, f32::from(quality))
+                    .map(|webp| webp.to_vec())
             };
+            let webp =
+                encoded.map_err(|e| failed(format!("libwebp could not encode it: {e:?}")))?;
             // WebPの画素はRGBなので、RGBのプロファイルだけを残す
             out = match icc_profile {
                 Some(icc) if icc_matches(&icc, false) => {

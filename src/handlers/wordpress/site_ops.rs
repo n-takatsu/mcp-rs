@@ -262,6 +262,12 @@ impl WordPressHandler {
                     "This WordPress does not offer Site Health over the REST API (it needs WordPress 5.6 or later)".to_string(),
                 ));
             }
+            // 1つも検査できなければ、成功としない。認証ヘッダーが届くとも
+            // 言わない（#909）
+            return Err(McpError::ExternalApi(format!(
+                "No Site Health check could be run: {}",
+                failed.join("; ")
+            )));
         }
         // 直すべきものから並べる
         let rank = |check: &serde_json::Value| match check["status"].as_str() {
@@ -900,6 +906,25 @@ mod tests {
             error.to_string().contains("view_site_health_checks"),
             "{error}"
         );
+
+        // 1つも検査できなければ、エラーにし、認証ヘッダーが届くとは言わない
+        // （#909）
+        let base = spawn_routing_server(vec![(
+            "/wp-json/wp-site-health/",
+            "400 Bad Request",
+            r#"{"code":"broken","message":"Broken","data":{"status":400}}"#.to_string(),
+        )])
+        .await;
+        let handler = handler_for_local_server(base);
+        let error = call_tool_with(&handler, "get_site_health", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("No Site Health check could be run: background-updates:"),
+            "{error}"
+        );
+        assert!(!error.contains("authorization-header"), "{error}");
     }
 
     #[tokio::test]

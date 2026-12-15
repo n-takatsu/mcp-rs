@@ -125,6 +125,9 @@ impl WordPressSites {
             .map(|id| id.to_string());
         let arguments: std::collections::HashMap<String, serde_json::Value> =
             args.into_iter().collect();
+        // 引数は、受付の枠を取る前に確かめる（誤った呼び出しで枠を使わない。
+        // #909）
+        let options = CopyOptions::from_arguments(&arguments)?;
         let slot = Arc::clone(&self.copy_slots).try_acquire_owned().map_err(|_| {
             McpError::Other(format!(
                 "{MAX_PENDING_COPIES} copies are already running or waiting; try again after they finish"
@@ -136,7 +139,6 @@ impl WordPressSites {
             let _one_at_a_time = lock.lock().await;
             let mut new_id = None;
             let result = async {
-                let options = CopyOptions::from_arguments(&arguments)?;
                 from.check_tool_rate_limit().await?;
                 to.check_tool_rate_limit().await?;
                 let report = from
@@ -848,6 +850,25 @@ password = \"p\"
             error
                 .to_string()
                 .contains("copies are already running or waiting"),
+            "{error}"
+        );
+
+        // 誤った引数は、枠を取る前に断る（#909）
+        let error = sites
+            .call_tool(ToolCallParams {
+                name: COPY_TOOL_NAME.to_string(),
+                arguments: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "from_site": "staging", "to_site": "production", "post_id": 1,
+                        "status": "future"
+                    }))
+                    .unwrap(),
+                ),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("status must be one of"),
             "{error}"
         );
     }
