@@ -177,7 +177,8 @@ it. Connecting to the site and starting a plugin each wait up to {timeout}
 seconds; connecting to the database waits up to {database} seconds plus
 query_timeout_seconds, as when starting mcp-rs.
 
-Not checked yet: the HTTP mode settings.
+Not checked yet: the HTTP mode settings, except tool names that were
+removed from mcp-rs in the tools of API keys and in scope_tools (warned).
 
 Options:
   --config <path>  Config file to check, as for starting mcp-rs. Without
@@ -263,6 +264,7 @@ pub async fn check_file(config_path: Option<&str>, offline: bool) -> Report {
         &crate::security::keyring_store::OsKeyring,
         &mut report,
     );
+    check_tool_limits(&config, &mut report);
     check_logs(&config, &mut report);
     check_audit_log(&config, &mut report).await;
     note_unchecked(&config, &mut report);
@@ -803,6 +805,40 @@ fn check_pagespeed(
     }
 }
 
+/// HTTPモードのAPIキーの`tools`・OAuthの`scope_tools`に残った、なくした
+/// ツールの名前（#914）。新しいツールはできることが広いので、読み替えずに
+/// 知らせる。無ければ何も出さない
+fn check_tool_limits(config: &McpConfig, report: &mut Report) {
+    let Some(http) = &config.transport.http else {
+        return;
+    };
+    let keys = http.api_keys.iter().flatten().filter_map(|key| {
+        let tools = key.tools.as_ref()?;
+        Some((format!("tools of the API key '{}'", key.name), tools))
+    });
+    let scopes = http
+        .oauth
+        .iter()
+        .flat_map(|oauth| &oauth.scope_tools)
+        .map(|(scope, tools)| (format!("scope_tools of the scope '{scope}'"), tools));
+    for (place, tools) in keys.chain(scopes) {
+        let removed: Vec<String> = crate::handlers::wordpress::removed_tools_in(tools)
+            .into_iter()
+            .map(|(item, currents)| format!("'{item}' (now {})", currents.join(", ")))
+            .collect();
+        if !removed.is_empty() {
+            report.push(
+                Status::Warn,
+                "HTTP tool limits",
+                format!(
+                    "{place} names WordPress tools that were removed in mcp-rs v0.34.0: {}. Replace them with the new names. A new tool can do more than the old one (for example, update_post also changes the content and the status), so check that this is what you want to allow",
+                    removed.join(", ")
+                ),
+            );
+        }
+    }
+}
+
 /// 止めたプラグインの後片付け（`docker rm -f`・`kubectl delete`）の終了を
 /// 待つ。待たずに`check`が終わると、プロセスの終了でコマンドが動かず、
 /// コンテナ・Job・Secretが残ることがある（PR #698のレビュー）
@@ -1185,6 +1221,62 @@ mod tests {
         let text = report.render();
         assert!(text.contains("ERROR  b: broken"), "{text}");
         assert!(text.ends_with("1 error, 1 warning.\n"), "{text}");
+    }
+
+    /// `tools`・`scope_tools`に残った、なくしたツールの名前を、どのキー・
+    /// スコープかと、代わりの名前と合わせて警告する（#914）。キーの値は出さない
+    #[test]
+    fn test_check_tool_limits() {
+        let http = |keys: &str| {
+            let (config, report) = check_text(&format!(
+                "[server]\n\n[handlers]\n\n[transport]\ntype = \"http\"\n\n[transport.http]\n{keys}"
+            ));
+            config
+                .unwrap_or_else(|| panic!("config did not load: {}", report.render()))
+                .0
+        };
+        let key = |name: &str, tools: &str| {
+            format!(
+                "\n[[transport.http.api_keys]]\nkey = \"secret-key-value\"\nname = \"{name}\"\nuser_id = \"u\"\n{tools}\n"
+            )
+        };
+        let mut report = Report::default();
+        check_tool_limits(
+            &http(&format!(
+                "{}{}{}",
+                key("all", ""),
+                key("new", "tools = [\"@read_only\", \"create_*\"]"),
+                key(
+                    "old",
+                    "tools = [\"get_posts\", \"update_post_categories_tags\"]"
+                ),
+            )),
+            &mut report,
+        );
+        assert_eq!(report.count(Status::Warn), 1);
+        let (_, detail) = report.find("HTTP tool limits").unwrap();
+        assert!(
+            detail.starts_with("tools of the API key 'old' names")
+                && detail.contains("'update_post_categories_tags' (now update_post)"),
+            "{detail}"
+        );
+        assert!(!report.render().contains("secret-key-value"));
+
+        let mut report = Report::default();
+        check_tool_limits(
+            &http("[transport.http.oauth]\nissuer = \"https://auth.example.com\"\nresource = \"https://mcp.example.com/mcp\"\n[transport.http.oauth.scope_tools]\n\"mcp:read\" = [\"get_tags\"]\n"),
+            &mut report,
+        );
+        let (_, detail) = report.find("HTTP tool limits").unwrap();
+        assert!(
+            detail.starts_with("scope_tools of the scope 'mcp:read' names")
+                && detail.contains("'get_tags' (now get_terms)"),
+            "{detail}"
+        );
+
+        let mut report = Report::default();
+        check_tool_limits(&config_with(""), &mut report);
+        assert!(report.find("HTTP tool limits").is_none());
     }
 
     /// `[database]`・`[[plugins]]`を足した設定を読む（#589）

@@ -9,52 +9,6 @@ impl WordPressHandler {
     /// 構造的に保証する）。
     pub(super) async fn dispatch_tool(
         &self,
-        mut params: ToolCallParams,
-    ) -> Result<serde_json::Value, McpError> {
-        // 一覧に出さなくなった、前の版のツールの名前（#795、#876）。今の
-        // ツールとして動かし、結果に、次の版でなくなることと、代わりの
-        // ツールの使い方を書き添える
-        let Some(renamed) = renamed_tool(&params.name) else {
-            return self.dispatch_listed_tool(params).await;
-        };
-        let old = std::mem::replace(&mut params.name, renamed.current.to_string());
-        let args = params.arguments.get_or_insert_with(HashMap::new);
-        if let Some(allowed) = renamed.arguments {
-            args.retain(|key, _| allowed.contains(&key.as_str()));
-        }
-        for (old_key, new_key) in renamed.renamed_arguments {
-            if let Some(value) = args.remove(*old_key) {
-                args.insert(new_key.to_string(), value);
-            }
-        }
-        for (key, value) in renamed.fixed_arguments {
-            args.insert(key.to_string(), serde_json::json!(value));
-        }
-        // 以前の`create_post_with_featured_image`は、画像が必須だった
-        if old == "create_post_with_featured_image"
-            && args
-                .get("featured_media_id")
-                .and_then(|v| v.as_u64())
-                .is_none()
-        {
-            return Err(McpError::InvalidParams(
-                "Missing featured_media_id".to_string(),
-            ));
-        }
-        let mut result = self.dispatch_listed_tool(params).await?;
-        let note = format!(
-            "\n\nNote: the tool {old} will be removed in the next version of mcp-rs. {}",
-            renamed.usage()
-        );
-        if let Some(text) = result["content"][0]["text"].as_str() {
-            result["content"][0]["text"] = serde_json::json!(format!("{text}{note}"));
-        }
-        Ok(result)
-    }
-
-    /// 一覧に出すツールを、名前に応じて実行する
-    async fn dispatch_listed_tool(
-        &self,
         params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
         match params.name.as_str() {

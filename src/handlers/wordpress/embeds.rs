@@ -358,7 +358,7 @@ mod tests {
         .collect();
         let result = handler
             .call_tool(ToolCallParams {
-                name: "create_post_with_embeds".to_string(),
+                name: "create_post".to_string(),
                 arguments: Some(args),
             })
             .await

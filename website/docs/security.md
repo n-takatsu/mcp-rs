@@ -315,7 +315,7 @@ tools = ["fs__*", "get_posts"]
 
 Each item in `tools` is one of:
 
-- A tool name, such as `get_posts`
+- A tool name, such as `get_posts`. Names of WordPress tools that were removed in v0.34.0 no longer allow anything: `mcp-rs check` lists those that are left (see [Tools renamed in v0.33.0](../wordpress/#tools-renamed-in-v0330))
 - A pattern with `*`, which matches any text. For example, `fs__*` matches every tool of the plugin `fs`, and `delete_*` matches every tool whose name starts with `delete_`
 - `@read_only`: tools marked as read-only (`readOnlyHint: true` in their annotations). The WordPress tools that only read (`get_*` and `wordpress_health_check`) are read-only. Tools without annotations are not read-only. Plugin tools are not included (v0.27.0 and later): a plugin marks its own tools, and mcp-rs cannot tell whether a tool marked read-only writes. To include a plugin's read-only tools, check its tools and set `trust_annotations = true` in its `[[plugins]]` section, or allow its tools by name (such as `fs__read_*`). Up to v0.26.0, `@read_only` included every plugin tool the plugin marked as read-only
 

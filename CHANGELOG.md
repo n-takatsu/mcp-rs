@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mcp-rs check`が、HTTPモードのAPIキーの`tools`・OAuthの`scope_tools`に残った、
+  なくしたツールの名前（下の「Removed」）を、どのキー・スコープかと、代わりの
+  名前と合わせて警告する（#914）。`*`のある項目（`*_tag`等）は、代わりの
+  ツールをどの項目も許していないときだけ警告する。新しいツールはできることが
+  広いので、自動では読み替えない
+
+### Removed
+
+- **WordPressの古いツール名16個をなくした**（#914。互換性の無い変更）:
+  `create_advanced_post`・`create_post_with_categories_tags`・
+  `create_post_with_featured_image`・`create_post_with_embeds`・
+  `update_post_categories_tags`・`get_categories`・`get_tags`・
+  `create_category`・`create_tag`・`update_category`・`update_tag`・
+  `delete_category`・`delete_tag`・`get_pages`・`get_all_content`・
+  `set_front_page_to_posts`。v0.33.0で一覧から外し、次の版でなくすと知らせて
+  いた（#795・#876）。呼ぶと、WordPressに何も送らず、代わりのツールと使い方を
+  書いたエラーを返す。プロンプト・スクリプト・APIキーの`tools`に残っていれば、
+  新しい名前に替える。対応の表は`website/docs/wordpress.md`の
+  「Tools renamed in v0.33.0」にある
+- ライブラリとして使う場合: トレイト`McpHandler`の`renamed_tool`を、
+  `removed_tool`（なくしたツールの、代わりの使い方を返す）に替えた。ツールの
+  読み替えはしない（#914）
+
 ## [0.33.0] - 2026-12-16
 
 ### Added

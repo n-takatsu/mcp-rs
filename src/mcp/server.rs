@@ -34,11 +34,10 @@ pub trait McpHandler: Send + Sync {
         None
     }
 
-    /// 一覧に出さなくなった、前の版のツールの名前なら、代わりのツールの名前
-    /// （#795）。`tools/call`は、前の版の名前を、このハンドラーの代わりの
-    /// ツールとして振り分ける（認可は、前の版の名前と、代わりのツールの印で
-    /// 行う）。既定は無し
-    fn renamed_tool(&self, _name: &str) -> Option<String> {
+    /// 前の版にあり、なくしたツールの名前なら、代わりのツールの使い方（#914）。
+    /// 呼ばれたときのエラーに書き添える。そのツールとしては動かさない。
+    /// 既定は無し
+    fn removed_tool(&self, _name: &str) -> Option<String> {
         None
     }
 
@@ -81,14 +80,15 @@ pub trait McpHandler: Send + Sync {
 
 /// 呼び出し元が使えないツールの`tools/call`への結果
 fn tool_denied_result(name: &str) -> serde_json::Value {
+    tool_error_result(format!(
+        "Tool '{name}' is not allowed for this API key or access token"
+    ))
+}
+
+/// ツールの呼び出しの失敗（`isError: true`）の結果
+fn tool_error_result(text: String) -> serde_json::Value {
     serde_json::json!({
-        "content": [{
-            "type": "text",
-            "text": format!(
-                "Tool '{}' is not allowed for this API key or access token",
-                name
-            )
-        }],
+        "content": [{ "type": "text", "text": text }],
         "isError": true
     })
 }
@@ -1276,7 +1276,16 @@ impl McpServer {
                         if !allowed {
                             Self::audit_denied(audit_logger, caller, Denied::Tool, &params.name)
                                 .await;
-                            Ok(tool_denied_result(&params.name))
+                            // なくしたツールは、その名前を許した呼び出し元にだけ、
+                            // 代わりのツールを知らせる（#914）
+                            match Self::removed_tool(handlers, &params.name)
+                                .filter(|_| caller.access.allows_name(&params.name))
+                            {
+                                Some(text) if route.is_none() => {
+                                    Ok(tool_error_result(format!("Tool not found: {text}")))
+                                }
+                                _ => Ok(tool_denied_result(&params.name)),
+                            }
                         } else {
                             let result = match route {
                                 Some((owner, tool, trusted)) => {
@@ -1291,17 +1300,14 @@ impl McpServer {
                                     )
                                     .await
                                 }
-                                None => Err(McpError::ToolNotFound(params.name)),
+                                None => Err(McpError::ToolNotFound(
+                                    Self::removed_tool(handlers, &params.name)
+                                        .unwrap_or(params.name),
+                                )),
                             };
                             match result {
                                 Ok(value) => Ok(call_tool_result_for_version(version, value)),
-                                Err(e) => Ok(serde_json::json!({
-                                    "content": [{
-                                        "type": "text",
-                                        "text": e.to_string()
-                                    }],
-                                    "isError": true
-                                })),
+                                Err(e) => Ok(tool_error_result(e.to_string())),
                             }
                         }
                     }
@@ -1637,40 +1643,7 @@ impl McpServer {
     /// 最初にそのツールを一覧に出したハンドラーを使う。そのハンドラーの
     /// 位置（`handlers`の添字）・ツールの定義・印を信じるかを返す。認可と
     /// 実行は、ここで決めた1つを使う（#760）
-    ///
-    /// 一覧に無い名前は、前の版のツールの名前か（`renamed_tool`）を見る
-    /// （#795）。代わりのツールを一覧に出すハンドラーが、名前を変えた
-    /// ハンドラー自身のときだけ振り分ける。返す定義は代わりのツールのもので、
-    /// 名前だけを前の版のものにする（APIキー・トークンの、ツールの名前での
-    /// 制限は、前の版の名前で判定する）
     async fn route_tool(
-        handlers: &[(String, Arc<dyn McpHandler>)],
-        name: &str,
-    ) -> Option<(usize, Tool, bool)> {
-        if let Some(route) = Self::route_listed_tool(handlers, name).await {
-            return Some(route);
-        }
-        for (index, (_, handler)) in handlers.iter().enumerate() {
-            let Some(current) = handler.renamed_tool(name) else {
-                continue;
-            };
-            return match Self::route_listed_tool(handlers, &current).await {
-                Some((owner, tool, trusted)) if owner == index => Some((
-                    owner,
-                    Tool {
-                        name: name.to_string(),
-                        ..tool
-                    },
-                    trusted,
-                )),
-                _ => None,
-            };
-        }
-        None
-    }
-
-    /// 一覧に出ているツールの名前から、呼び出し先を決める（`route_tool`）
-    async fn route_listed_tool(
         handlers: &[(String, Arc<dyn McpHandler>)],
         name: &str,
     ) -> Option<(usize, Tool, bool)> {
@@ -1688,6 +1661,14 @@ impl McpServer {
             }
         }
         None
+    }
+
+    /// なくしたツールの名前なら、名前と代わりのツールの使い方（#914）
+    fn removed_tool(handlers: &[(String, Arc<dyn McpHandler>)], name: &str) -> Option<String> {
+        handlers
+            .iter()
+            .find_map(|(_, handler)| handler.removed_tool(name))
+            .map(|usage| format!("{name}. {usage}"))
     }
 
     /// `route_tool`で決めたハンドラーの`tool`を呼ぶ。一覧は取り直さない
@@ -2676,14 +2657,14 @@ mod tests {
             .contains("no_such_tool"));
     }
 
-    /// 前の版のツールの名前（`renamed_tool`）を返すモック（#795）
-    struct RenamingHandler {
+    /// なくしたツール（`removed_tool`）のあるモック（#914）
+    struct RemovingHandler {
         inner: NamedHandler,
-        renamed: (&'static str, &'static str),
+        removed: (&'static str, &'static str),
     }
 
     #[async_trait]
-    impl McpHandler for RenamingHandler {
+    impl McpHandler for RemovingHandler {
         async fn initialize(
             &self,
             params: InitializeParams,
@@ -2710,38 +2691,37 @@ mod tests {
             self.inner.read_resource(params).await
         }
 
-        fn renamed_tool(&self, name: &str) -> Option<String> {
-            (name == self.renamed.0).then(|| self.renamed.1.to_string())
+        fn removed_tool(&self, name: &str) -> Option<String> {
+            (name == self.removed.0).then(|| self.removed.1.to_string())
         }
     }
 
-    /// 前の版のツールの名前は、一覧に出さず、名前を変えたハンドラーの代わりの
-    /// ツールとして振り分ける。ツールの名前で制限したAPIキーは、前の版の名前で
-    /// 判定する。代わりのツールを別のハンドラーが一覧に出していれば、振り分け
-    /// ない（#795）
+    /// なくしたツールは動かさず、代わりのツールの使い方をエラーに書く。制限の
+    /// あるAPIキーには、その名前を許しているときだけ知らせる。同じ名前のツールを
+    /// 別のハンドラーが一覧に出していれば、そちらを動かす（#914）
     #[tokio::test]
-    async fn test_renamed_tool_is_routed_to_its_current_tool() {
-        let renaming = |label, tools, renamed| -> Arc<dyn McpHandler> {
-            Arc::new(RenamingHandler {
+    async fn test_removed_tool_is_refused_with_its_replacement() {
+        let removing = |label, tools, removed| -> Arc<dyn McpHandler> {
+            Arc::new(RemovingHandler {
                 inner: NamedHandler {
                     label,
                     tools,
                     resources: vec![],
                 },
-                renamed,
+                removed,
             })
         };
         let mut server = McpServer::new();
         server.add_handler(
             "first".to_string(),
-            renaming("first", vec!["get_post"], ("old_echo", "plugin__echo")),
+            removing("first", vec!["get_post"], ("old_echo", "Use get_post")),
         );
         server.add_handler(
             "second".to_string(),
-            renaming(
+            removing(
                 "second",
-                vec!["create_post", "plugin__echo"],
-                ("create_advanced_post", "create_post"),
+                vec!["create_post", "old_echo"],
+                ("create_advanced_post", "Use create_post"),
             ),
         );
         let dispatcher = server.dispatcher();
@@ -2774,42 +2754,28 @@ mod tests {
             }
         };
 
-        // 前の版の名前のまま、代わりのツールを持つハンドラーへ渡す
-        assert_eq!(
-            call("create_advanced_post", None).await,
-            "second:create_advanced_post"
-        );
-        assert_eq!(
-            call("create_advanced_post", Some(&["create_advanced_post"])).await,
-            "second:create_advanced_post"
-        );
-        // 今の名前だけを許したAPIキーでは、前の版の名前は使えない
-        assert!(call("create_advanced_post", Some(&["create_post"]))
+        let removed = "Tool not found: create_advanced_post. Use create_post";
+        assert_eq!(call("create_advanced_post", None).await, removed);
+        for tools in [&["create_advanced_post"][..], &["create_*"][..]] {
+            assert_eq!(call("create_advanced_post", Some(tools)).await, removed);
+        }
+        for tools in [&["create_post"][..], &["@read_only"][..], &[][..]] {
+            assert!(
+                call("create_advanced_post", Some(tools))
+                    .await
+                    .contains("is not allowed"),
+                "{tools:?}"
+            );
+        }
+        // 一覧に出ているツールが先
+        assert_eq!(call("old_echo", None).await, "second:old_echo");
+        assert!(call("old_echo", Some(&["get_post"]))
             .await
             .contains("is not allowed"));
-        // 代わりのツールが、名前を変えたハンドラーのものでなければ振り分けない
-        assert!(call("old_echo", None).await.contains("old_echo"));
-        assert_ne!(call("old_echo", None).await, "second:old_echo");
-        assert_ne!(call("old_echo", None).await, "first:old_echo");
-
-        // 一覧には出さない
-        let message = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
-        })
-        .to_string();
-        let tools = dispatcher
-            .handle_message_as(&message, &Caller::default())
-            .await
-            .unwrap()
-            .unwrap()
-            .result
-            .unwrap()["tools"]
-            .clone();
-        assert!(tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["name"] != "create_advanced_post" && t["name"] != "old_echo"));
+        assert_eq!(
+            call("no_such_tool", None).await,
+            "Tool not found: no_such_tool"
+        );
     }
 
     #[tokio::test]
