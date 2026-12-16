@@ -46,7 +46,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), only in the namespaces allowed in the config (v0.33.0 and later). See [Plugin REST APIs](#plugin-rest-api)
 - **Site search, plugins and themes**: Search the published content across post types (`search_site`), and list the plugins and themes (`get_plugins`, `get_themes`) (v0.33.0 and later). See [Site search, plugins and themes](#site-info)
 - **Reusable blocks and patterns**: List, read and create reusable blocks (`get_reusable_blocks`, `create_reusable_block`), and read the block patterns that the theme and plugins offer (`get_block_patterns`) (v0.33.0 and later). See [Reusable blocks and patterns](#patterns)
-- **Site maintenance**: Run the Site Health checks (`get_site_health`), find media that no post uses (`get_unused_media`), list the authors (`get_users`), and export a post as Markdown (`get_post_markdown`) (v0.33.0 and later). See [Site maintenance](#maintenance)
+- **Site maintenance**: Run the Site Health checks (`get_site_health`), list media that no post seems to use (`get_unused_media`), list the authors (`get_users`), and export a post as Markdown (`get_post_markdown`) (v0.33.0 and later). See [Site maintenance](#maintenance)
 - **Navigation menus**: List the menus and their items, and add, change, move and remove items (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`) (v0.33.0 and later). See [Navigation menus](#menus)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
 - **Page speed**: Measure how fast a published page of the site loads with Google PageSpeed Insights, and get the performance score, Core Web Vitals and the largest opportunities (`measure_page_speed`) (v0.33.0 and later). See [Measuring page speed](#page-speed)
@@ -220,7 +220,7 @@ The content the AI client writes comes partly from what it reads: a web page, a 
 
 ### Tools renamed in v0.33.0
 
-v0.33.0 merged tools that do the same thing, so that the AI client does not have to choose between them. The WordPress tools went from 41 in v0.32.0 to 31:
+v0.33.0 merged tools that do the same thing, so that the AI client does not have to choose between them. This took the WordPress tools from 41 in v0.32.0 to 31; with the tools added in v0.33.0, there are 56:
 
 | Up to v0.32.0 | From v0.33.0 |
 |---------------|--------------|

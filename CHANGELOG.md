@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-16
+
 ### Added
 
 - ツール`measure_page_speed`で、設定したWordPressのサイトの公開したページの
@@ -420,8 +422,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - プラグインの標準エラーで、資格情報ストアから渡した値は、短くても伏せる
     （以前は6文字未満の値を伏せず、止まった理由・ツールのエラー・
     `mcp_rs_status`・監査ログに出えた）。`args`の、`--token=...`の`=`の
-    後ろと、名前が秘密らしいオプション（`--api-key`等）の次の引数も伏せる
-    （フォルダ等、ほかの引数は伏せない）
+    後ろと、名前が秘密らしいオプション（`--api-key`等）の次の引数も、6文字以上
+    なら伏せる（短い値と、フォルダ等のほかの引数は伏せない）
   - `api_sites`の中継の答えを待つ間にツールの呼び出しが終わったとき、
     止まった理由に、WordPressではなく、APIサイトへの要求と書く
   - microCMSのプラグインは、APIの要求の答えを待つ間に、その呼び出しの
