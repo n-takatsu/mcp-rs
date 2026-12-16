@@ -1,24 +1,38 @@
 name: CI
 
-# 文章だけの変更ではRustのビルド・テストに影響しないため実行しない
-# （RustのコードがMarkdown等をinclude_str!で取り込んでいないことは確認済み。
-# 取り込む場合はここから外すこと）。コードと文章の両方を変更した場合は
-# 通常どおり実行される。
+# 文章だけの変更と、CodeRabbitの設定（.coderabbit.yaml）だけの変更では、
+# Rustのビルド・テストに影響しないため実行しない。コードと文章の両方を
+# 変更した場合は通常どおり実行される。
+# ただし、website/assetsのアイコン3つはsrc/mcp/version.rsがinclude_bytes!で
+# 埋め込むビルドの入力なので、website/**の除外から外して実行する。
+# RustのコードがほかにMarkdown・website等を取り込むようにした場合は、
+# そのファイルも同じように対象に戻すこと。
+# paths-ignoreは!で除外を打ち消せないため、pathsで書く（後のパターンが優先される）。
 on:
   push:
     branches: [ main, develop ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'project-docs/**'
-      - 'website/**'
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - '!project-docs/**'
+      - '!website/**'
+      - 'website/assets/favicon-32.png'
+      - 'website/assets/apple-touch-icon.png'
+      - 'website/assets/favicon.svg'
+      - '!.coderabbit.yaml'
   pull_request:
     branches: [ main, develop ]  # developブランチへのPRも含める
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'project-docs/**'
-      - 'website/**'
+    paths:
+      - '**'
+      - '!**.md'
+      - '!docs/**'
+      - '!project-docs/**'
+      - '!website/**'
+      - 'website/assets/favicon-32.png'
+      - 'website/assets/apple-touch-icon.png'
+      - 'website/assets/favicon.svg'
+      - '!.coderabbit.yaml'
 
 # 同じコミットに対する重複実行を取り消し
 concurrency:
@@ -55,7 +69,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-10-16)
       with:
         toolchain: ${{ matrix.rust }}
         components: rustfmt, clippy
@@ -89,6 +103,17 @@ jobs:
     - name: Test Python scripts
       if: runner.os == 'Linux' && matrix.rust == 'stable'
       run: python3 -m unittest discover -s scripts -p "test_*.py"
+
+    # plugins/の別パッケージ（microCMSのプラグイン、#841）。本体の
+    # ワークスペースに入れていないので、上のcargoのコマンドでは確かめられない
+    - name: Check the plugins in plugins/
+      if: runner.os == 'Linux' && matrix.rust == 'stable'
+      run: |
+        for manifest in plugins/*/Cargo.toml; do
+          cargo fmt --manifest-path "$manifest" -- --check
+          cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo test --locked --manifest-path "$manifest"
+        done
 
     - name: Run clippy
       if: runner.os == 'Linux' && matrix.rust == 'stable'
@@ -254,7 +279,7 @@ jobs:
         echo "Dockerfile uses rust:$docker_version"
 
     - name: Install Rust (MSRV)
-      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-10-16)
       with:
         toolchain: ${{ steps.msrv.outputs.version }}
 
@@ -279,13 +304,18 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master (2026-10-16)
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-10-16)
       with:
         toolchain: stable
     - name: Install cargo-audit
       run: cargo install cargo-audit --locked
     - name: Run cargo audit
-      run: cargo audit --ignore RUSTSEC-2023-0071
       # RUSTSEC-2023-0071: RSA脆弱性を無視
       # 理由: sqlx-mysql経由の未使用依存関係のため影響なし
       # mysql_asyncを使用してMySQL機能を安全に実装済み
+      # plugins/の別パッケージ（#841）は、Cargo.lockが別なので、それぞれ確かめる
+      run: |
+        cargo audit --ignore RUSTSEC-2023-0071
+        for lock in plugins/*/Cargo.lock; do
+          cargo audit --file "$lock"
+        done

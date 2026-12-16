@@ -23,6 +23,7 @@ An MCP client can also start an MCP server on its own (for example, an entry in 
 - It can run in a container or on Kubernetes, with no network, or with only [the hosts you allow](#reaching-only-some-hosts)
 - In HTTP mode, the same API keys and tokens decide which tools each user may call
 - Its API keys can stay in the OS credential store, tied to what the plugin runs ([`keyring`](#keeping-api-keys-in-the-os-credential-store))
+- It can use a WordPress site or another site's API (such as a headless CMS) without being given the credentials: mcp-rs adds them ([`wordpress_sites`](#using-a-wordpress-site-registered-in-mcp-rs), [`api_sites`](#using-another-sites-api-without-giving-the-plugin-its-key))
 
 It also means one entry in each MCP client (mcp-rs) instead of one per server.
 
@@ -49,6 +50,7 @@ So:
 ## Before you add a plugin
 
 - **Edit the config file your MCP client actually uses.** That is the file passed with `--config` in your client's MCP settings (for Claude Desktop, the `args` of the mcp-rs entry in `claude_desktop_config.json`). If you keep more than one mcp-rs config file, changes to the others have no effect. When a plugin is configured and `[server] log_level` is `info` (the default) or more detailed, the mcp-rs log has one line for each `[[plugins]]` entry: `Plugin '<name>' started with N tools`, `Plugin '<name>' is not available: ...` (it failed to start), `Plugin '<name>' is disabled` (`enabled = false`), or `Plugin '<name>' is not started: another plugin has the same name`. With `warn`, only the second and the last appear, and with `error`, none do, so check `log_level` first. If none of them appears at `info`, mcp-rs did not read your `[[plugins]]`
+- **If a plugin stops, read the reason in `mcp_rs_status`.** From v0.33.0, when a plugin's process exits (for example, because a folder or command in its `args` does not exist), mcp-rs adds the exit code and the last 5 lines of the plugin's standard error (with the values described under [Output separation](#what-mcp-rs-enforces) hidden, each line cut at 300 characters) to the warning in its log and to `mcp_rs_status` ("Handlers and plugins that failed to start" if it stopped while starting, or `stopped (...)` in the plugin's state under "Handlers" if it stopped later, whether during a tool call or between calls), so you can see why even with `log_level = "warn"`. `mcp_rs_status` shows these only to callers that may use every tool. The `initialize` response also tells the MCP client which plugins failed to start, in its `instructions` (names only; not to an unauthenticated HTTP caller, and not to a caller limited to some tools), so the client can tell you why their tools are missing. A plugin that stopped is not started again by itself. After fixing the cause: if it failed to start, save the config file again (see [Changing plugins while mcp-rs runs](#changing-plugins-while-mcp-rs-runs)); if it stopped after it started, saving the file unchanged does not restart it, so restart mcp-rs or change the plugin's `[[plugins]]` entry
 - **Delete the old `[plugins]` section first.** Config files made from the templates of v0.18.1 and earlier may contain a `[plugins]` section (with keys such as `search_paths`, `auto_load`, and `max_plugins`) and `[plugins.*]` subsections. mcp-rs never used them, and ignores them on their own. But a file cannot contain both `[plugins]` and `[[plugins]]`: mcp-rs fails to start with a `duplicate key` error. Delete the old section, including its subsections, before adding `[[plugins]]`
 
 ## Adding a plugin
@@ -60,7 +62,8 @@ Add one `[[plugins]]` entry per plugin to the config file:
 name = "example"                       # tool names become example__<tool>
 command = "C:/tools/example-mcp.exe"   # the program to start
 args = ["--stdio"]
-env = { EXAMPLE_API_KEY = "${EXAMPLE_API_KEY}" }
+env = { EXAMPLE_REGION = "eu" }   # values that are not secret
+# keyring = "example"            # if the plugin needs API keys: mcp-rs plugin keyring set example
 
 # Optional:
 # enabled = true                 # false: do not start this plugin
@@ -73,7 +76,9 @@ env = { EXAMPLE_API_KEY = "${EXAMPLE_API_KEY}" }
 
 - `name`: 1 to 64 characters: lowercase letters, digits, `_` and `-` (not `__`, and not starting or ending with `_`, v0.24.0 and later). Each name must be unique
 - `command`: The executable to start. For a script, give the interpreter as `command` and the script in `args` (for example, `command = "node"`, `args = ["server.js"]`). A name without a folder (such as `node`) is looked up in `PATH`. A relative path with a folder (such as `./server` or `bin/server.exe`) is relative to the folder of the config file (v0.29.0 and later; up to v0.28.0, to the folder mcp-rs was started in, which in Claude Code is the folder you opened). `working_dir` works the same way. In a container or on Kubernetes, both are paths inside the container and are not changed; `docker_command` and `kubectl_command`, which run on your computer, are relative to the folder of the config file in the same way (v0.32.0 and later)
-- `env`: The only environment variables the plugin receives. `${VAR}` is replaced with mcp-rs's own environment variable. If `VAR` is not set, that entry is not passed at all
+- `env`: The only environment variables the plugin receives, besides those in `keyring`. Write values that are not secret here. Keep API keys and tokens in the OS credential store with `keyring` instead, not in the config file
+  - Values are passed as written. From v0.33.0, a value cannot contain `${...}`: up to v0.32.0, `${VAR}` was replaced with mcp-rs's own environment variable, but MCP clients such as Claude Desktop do not pass your environment variables to mcp-rs, and an unset variable was silently not passed. A plugin with `${...}` in `env` is not started; `mcp_rs_status` and `mcp-rs check` say which variable (not its value). To move an API key, remove it from `env`, then run `mcp-rs plugin keyring set <name>`. For a value that is not secret, write the value itself
+  - `mcp-rs check` also warns about a value in `env` that looks like an API key or token (such as one starting with `sk-`, `ghp_`, `github_pat_`, `glpat-`, `xoxb-` or `AKIA`), without showing the value
 
 - `keyring`: The name of an entry in the OS credential store that holds more environment variables for the plugin, such as API keys (v0.32.0 and later). See [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)
 
@@ -128,7 +133,7 @@ mcp-rs does not pass the site's URL, user name or application password to the pl
 ```
 
 - `requestId`: the `id` of the `tools/call` request that the plugin is handling (as the plugin received it; `7` above). mcp-rs relays the request only when it names the tool call mcp-rs is waiting for, so a request that names a call that was cancelled or answered already is refused, and a request is not sent if the call is cancelled before mcp-rs sends it. mcp-rs cannot check that the plugin names the right call: a plugin that names the current call for work of an earlier one is recorded under the current call
-- `site`: one of the plugin's `wordpress_sites` (can be left out when it has only one). `method`: `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. `path`: under `/wp-json/` (the site's REST API), without `?`, `#`, `.` or `..` segments. `query`: an object of strings, numbers, booleans, or arrays of them (an array is sent as `name[]=a&name[]=b`, so that WordPress gets all of the values); not `_method`, `_envelope`, `_jsonp` or `rest_route` (also written as PHP reads them, such as `.method`, ` _method` or `_method[]`; names with control characters are refused too), which make WordPress change how it handles the request (for example, `_method=DELETE` would turn a `GET` into a deletion, and `rest_route` would send the request to another route than `path`). So that a plugin cannot get its own way to sign in to the site without mcp-rs, these are refused too: paths with an `application-passwords` part (they make a new password), the batch API (`/wp-json/batch/v1`, which could carry such requests), and requests other than `GET` to `/wp-json/wp/v2/users` (they can change a user's password). mcp-rs compares the path as WordPress reads it (with `%`-encoded characters decoded, in any case). `body`: any JSON, sent as `application/json` (not with `GET`)
+- `site`: one of the plugin's `wordpress_sites` (can be left out when it has only one). `method`: `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. `path`: under `/wp-json/` (the site's REST API), without `?`, `#`, `.` or `..` segments. `query`: an object of strings, numbers, booleans, or arrays of them (an array is sent as `name[]=a&name[]=b`, so that WordPress gets all of the values); not `_method`, `_envelope`, `_jsonp` or `rest_route` (also written as PHP reads them, such as `.method`, ` _method` or `_method[]`; names with control characters are refused too), which make WordPress change how it handles the request (for example, `_method=DELETE` would turn a `GET` into a deletion, and `rest_route` would send the request to another route than `path`). So that a plugin cannot get its own way to sign in to the site without mcp-rs, these are refused too: paths with an `application-passwords` part (they make a new password), the batch API (`/wp-json/batch/v1`, which could carry such requests), and requests other than `GET` to `/wp-json/wp/v2/users` (they can change a user's password) or to WooCommerce's `/wp-json/wc/<version>/customers` (they can change a customer's password; this includes `customers/batch`). mcp-rs compares the path as WordPress reads it (with `%`-encoded characters decoded, in any case). `body`: any JSON, sent as `application/json` (not with `GET`)
 - The answer is `{"status": 200, "headers": {...}, "body": ...}`, with the status of the site's answer (also for errors such as 404), the headers `content-type`, `link`, `x-wp-total` and `x-wp-totalpages`, and the body as JSON (or as a string, if it is not JSON). A request that mcp-rs refuses, or that cannot reach the site, gets a JSON-RPC error
 - A plugin learns which sites it can use from `initialize` (`capabilities.experimental["mcp-rs/wordpress"].sites`) and from the environment variable `MCP_RS_WORDPRESS_SITES` (the names, separated by `,`)
 
@@ -140,6 +145,108 @@ What mcp-rs enforces:
 - **Audit log and rate limit**: each request that passes the checks above is recorded in the audit log (plugin, site, method, the status, and who called the tool). A request refused by the checks (for example, a path outside `/wp-json/`) is not sent and not recorded; the plugin gets an error. Of the path, the first three parts after `/wp-json/` (the namespace and the first part of the route, such as `wc/v3/products`) are recorded as they are, and of the parts after them, only the ones that are digits only (such as IDs, for example `123456` in `/wp-json/wc/v3/products/123456`); other parts become `*`. So do not use a plugin that passes a secret value in the first three parts, or a secret number in any part, of the path. When the site answered but its body could not be read (for example, larger than 8 MB), the status is recorded too, and limited by the site's `rate_limit` (counted for each plugin, apart from the WordPress tools of mcp-rs)
 - **Otherwise, what the plugin can do with the site is limited only by the WordPress user**: it can do anything the WordPress user can do through the REST API, including changing and deleting content. Name a site only for a plugin you trust, and use a WordPress user with only the roles the plugin needs. With an API key or token limited to `@read_only` in HTTP mode, a plugin's tools are left out unless you set `trust_annotations = true`; a tool that the plugin marks read-only (`readOnlyHint`) can send only `GET` requests to the site (whether or not `trust_annotations` is set), so a plugin cannot use such a tool to change the site; still check the plugin before setting it, because a `GET` can also read anything the WordPress user can read
 - Changes to `[handlers.wordpress]` take effect when mcp-rs restarts, also for plugins
+
+## Using another site's API without giving the plugin its key
+
+From v0.33.0, a plugin can use the API of a site other than WordPress (for example a headless CMS such as microCMS) in the same way: the API key stays in mcp-rs, and mcp-rs adds it to the plugin's requests. The plugin's `network` can stay `"none"`.
+
+Store the key in the OS credential store first. `mcp-rs api-site-keyring set <name>` asks for the API's URL, the name of the header that carries the key, and the key itself (not shown while typing). Without a terminal, it reads the three as lines from standard input:
+
+```bash
+mcp-rs api-site-keyring set blog
+# API URL: https://example.microcms.io
+# Header name (X-MICROCMS-API-KEY for microCMS) [Authorization]: X-MICROCMS-API-KEY
+# Header value: (hidden)
+```
+
+For a bearer token, use the header `Authorization` and write the value as `Bearer <token>`. `mcp-rs api-site-keyring show blog` prints the URL and the header (not the value), and `delete` removes the entry. `set` and `show` print the header name only for common names (`Authorization`, `X-MICROCMS-API-KEY`, `X-API-KEY`, `API-KEY`, `X-AUTH-TOKEN`, `X-ACCESS-TOKEN`, `X-Goog-Api-Key`); for another name they print only its length, in case a key was entered on the header-name line by mistake. Headers that mcp-rs sets itself or that change how the request is sent (such as `Host`, `Content-Type`, `Content-Length`, `Accept` or `Proxy-Authorization`) cannot be stored. Then write the site in the config file, and name it in the plugin's `api_sites`:
+
+```toml
+[api_sites.blog]
+url = "https://example.microcms.io"   # https:// only; no query, fragment, user name or password
+keyring = "blog"                      # the name given to mcp-rs api-site-keyring set
+# Optional:
+# path_prefix = "/api/v1/"            # default "/": every path under url
+# enabled = true                      # false: plugins cannot use this site
+# timeout_seconds = 30                # default
+# [api_sites.blog.rate_limit]         # same settings as [handlers.wordpress.rate_limit]
+
+[[plugins]]
+name = "cms"
+api_sites = ["blog"]
+
+[plugins.container]
+image = "ghcr.io/example/cms-mcp@sha256:..."
+# network stays "none": the plugin does not connect to the site itself
+```
+
+While one of its tools is being called, the plugin sends mcp-rs a JSON-RPC request over its standard input and output, in the same form as for WordPress, with the method `mcp-rs/api/request`:
+
+```json
+{"jsonrpc": "2.0", "id": "1", "method": "mcp-rs/api/request",
+ "params": {"requestId": 7, "site": "blog", "method": "GET",
+            "path": "/api/v1/blogs", "query": {"limit": 10}}}
+```
+
+- `requestId`, `site`, `method` and `body` work as for [`mcp-rs/wordpress/request`](#using-a-wordpress-site-registered-in-mcp-rs). `path` must start with `path_prefix` (compared after both are percent-encoded the same way, so `{` and `%7B` are the same), and must not contain `?`, `#`, `\`, `.` or `..` segments, empty segments, or `%2e`, `%2f`, `%5c` or `%00`. `query` is an object of strings, numbers, booleans, or arrays of them; an array is sent as the same name repeated (`ids=a&ids=b`). The plugin cannot set headers: mcp-rs sends only the stored header, `Accept: application/json`, and `Content-Type: application/json` with a body
+- The answer is `{"status": 200, "headers": {...}, "body": ...}`, with the headers `content-type`, `link`, `retry-after` and `x-total-count` when the site sends them. A request that mcp-rs refuses, or that cannot reach the site, gets a JSON-RPC error
+- A plugin learns which sites it can use from `initialize` (`capabilities.experimental["mcp-rs/api"].sites`) and from the environment variable `MCP_RS_API_SITES` (the names, separated by `,`; a site name in `api_sites` therefore cannot contain `,`). A plugin can have both `wordpress_sites` and `api_sites`
+
+What mcp-rs enforces is the same as for WordPress sites:
+
+- **Only the sites you name**, from `[api_sites]` of the config file, over HTTPS, and only under `path_prefix` of `url`. mcp-rs does not follow redirects. The stored key is tied to the scheme, host and port of the URL given to `api-site-keyring set`: when `url` in the config file has another one, mcp-rs does not send the key, and the plugin does not start. `mcp-rs check` reports a missing or mismatched key, also with `--offline`
+- **Only during the tool call it belongs to**, and only `GET` from a tool that the plugin marks read-only
+- **Audit log and rate limit**: each request is recorded in the audit log (plugin, site, method, the status, and who called the tool) and limited by the site's `rate_limit`, counted for each plugin. Of the path, the part after `path_prefix` is recorded with its first three parts as they are (such as `api/v1/blogs` when `path_prefix` is `/`), and of the parts after them, only the ones that are digits only; other parts become `*`
+- **Otherwise, what the plugin can do is limited only by the key**: it can do anything the key allows, including changing and deleting content. Use a key with only the permissions the plugin needs (microCMS lets you choose the methods and the APIs for each key)
+- Changes to `[api_sites]` and to the stored key take effect when mcp-rs restarts
+- The same command also stores the Google PageSpeed Insights API key of the WordPress tool `measure_page_speed` (`[pagespeed]`, not `[api_sites]`; see [Measuring page speed](../wordpress/#page-speed))
+
+### The microCMS plugin
+
+From v0.33.0, the mcp-rs repository has a plugin for [microCMS](https://microcms.io/) that uses this: [`plugins/microcms`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/microcms). Its tools have the names of the WordPress tools of mcp-rs. Like every plugin tool, mcp-rs offers them as `<plugin name>__<tool>`: with the config below, `microcms__get_posts`, `microcms__get_post`, `microcms__create_post` and `microcms__update_post`.
+
+| Tool (offered as `microcms__<tool>`) | What it does | Request to microCMS |
+|---|---|---|
+| `get_posts` | Lists the content of an API, one page at a time (`per_page` up to 100, `page`), with the total. `search`, `filters` (microCMS's filters, such as `category[equals]news`), `orderby` (`date`, `modified`, `created` or `title`) and `order` narrow and sort it. Each item has its ID, title and dates | `GET /api/v1/<endpoint>` |
+| `get_post` | Reads one item (`post_id`) with all of its fields. `draft_key` reads a draft | `GET /api/v1/<endpoint>/<post_id>` |
+| `create_post` | Creates an item from `title`, `content` and other `fields`, always as a draft (`status` may be given, but only as `draft`) | `POST /api/v1/<endpoint>?status=draft` |
+| `update_post` | Changes the fields given, saved as a draft: a published item stays as it is on the site until the change is published. microCMS does not change an item whose publication has ended (closed), but answers that it succeeded, so the tool's result says so | `PATCH /api/v1/<endpoint>/<post_id>?status=draft` |
+
+The plugin never publishes or deletes content: publish it in microCMS's admin screen after checking it. Every tool also takes `site` (one of the plugin's `api_sites`, optional when there is only one) and `endpoint` (the API).
+
+The names are the same as the WordPress tools, but the arguments are not all the same, so a call written for WordPress may need changes. For example, `post_id` is a string (microCMS's content ID), not a number; `get_posts` does not take `status` (which items are listed depends on the API key); and `fields` takes microCMS's field IDs. An argument a tool does not take is refused, not ignored.
+
+Build it from a clone of the repository (Rust is needed, as for mcp-rs itself):
+
+```bash
+cargo build --release --manifest-path plugins/microcms/Cargo.toml
+# the program: plugins/microcms/target/release/mcp-rs-microcms (.exe on Windows)
+```
+
+Store the API key with `mcp-rs api-site-keyring set blog` (URL `https://<service ID>.microcms.io`, header `X-MICROCMS-API-KEY`), then:
+
+```toml
+[api_sites.blog]
+url = "https://<service ID>.microcms.io"
+keyring = "blog"
+path_prefix = "/api/v1/"
+timeout_seconds = 20     # shorter than the plugin's call_timeout_seconds (30 by default)
+
+[[plugins]]
+name = "microcms"
+command = "C:/tools/mcp-rs-microcms.exe"   # where you put the program
+api_sites = ["blog"]
+# Optional; the defaults match microCMS's blog template:
+# env = { MICROCMS_ENDPOINT = "blogs", MICROCMS_TITLE_FIELD = "title", MICROCMS_CONTENT_FIELD = "content" }
+```
+
+- `MICROCMS_ENDPOINT` is the API used when a tool is called without `endpoint`. `MICROCMS_TITLE_FIELD` and `MICROCMS_CONTENT_FIELD` are the field IDs of the title and the body in your API's schema (the tools' `title` and `content`). Other fields go in `fields`, by field ID
+- Give the API key in microCMS only the permissions you want the plugin to have: `GET` to list and read, `POST` to create drafts, and `PATCH` to change content. To list and read drafts without their draft keys, also allow getting all drafts. The plugin does not need `PUT` or `DELETE`
+- `get_posts` and `get_post` are marked read-only, so mcp-rs lets them send only `GET`
+- Keep the site's `timeout_seconds` shorter than the plugin's `call_timeout_seconds`, as above. If microCMS answers so slowly that the tool call reaches `call_timeout_seconds` first, mcp-rs stops the plugin, which is waiting for the answer (see [What mcp-rs enforces](#what-mcp-rs-enforces)), and the plugin's tools fail until mcp-rs restarts. With a shorter `timeout_seconds`, the slow request usually fails instead, and the plugin keeps running. This lowers the risk but does not rule it out: `call_timeout_seconds` also counts the time a call waits for the plugin's previous call, so a call that waited and then sends a slow request can still reach it first
+- A tool's result is limited by the plugin's `max_response_bytes` (1 MiB by default). An item with a very long body may exceed it in `get_post`; raise `max_response_bytes` in `[[plugins]]` if it does
+- When a request that changes content fails after it may have reached microCMS (microCMS answered with success but the rest of the answer could not be read, microCMS answered with a server error (5xx), or the request failed while waiting for the answer), the plugin's error says so: check in microCMS's admin screen before trying again, so that the draft is not created twice. When the tool call itself reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`) and does not say so: check in the admin screen then too
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
 
 ## Managing plugins from the command line
 
@@ -183,7 +290,7 @@ The page can change the config file, so mcp-rs keeps other sites from using it:
 - For a container, `add` asks whether the server needs to reach the internet. If it does, enter the hosts it may reach (`api.github.com:443`, separated by commas): `add` writes `network = "allowlist"` and `allowed_hosts`. Otherwise it writes `network = "none"`
 - Of the arguments the registry gives for `docker run`, only environment variables (`-e NAME=value`) are used. The others (such as `-p` or `-v`) are not, and `add` tells you which: they could weaken the isolation. Add [`mounts`](#running-a-plugin-in-a-container) yourself if the server needs files
 - A server with only an npm or PyPI package runs as a process with `npx` or `uvx`, with your permissions and without isolation. `add` says so and adds it only if you answer `y`. The package's version is pinned (`pkg@1.2.3`, `pkg==1.2.3`): a package without an exact version in the registry (none, `latest`, `^1.2`) is refused. So is a package name that is not a plain npm or PyPI name (such as a URL or a git reference), and a package from another package registry than npmjs.org or pypi.org (`npx` and `uvx` would run a package with the same name from the default one). The arguments the registry gives for `npx` or `uvx` themselves are not used (they could make it fetch the package from somewhere else); `add` tells you which. Node.js (`npx`) or uv (`uvx`) must be installed and in `PATH` when you run `add`. Since mcp-rs does not pass its own environment variables to plugins, `add` writes the full path of `npx` or `uvx` as `command`, and in `env` the variables they need, taken from the environment you run `add` in: `PATH` (only the folders of `npx` or `uvx` and, for `npx`, of `node`, which `npx` runs on, and the system folders) and your home folder (`HOME`; on Windows `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP`). The registry cannot set these, nor `PATH`-like variables
-- `add` asks for the environment variables and arguments the registry lists. Secret values (marked `isSecret` in the registry) are not written in the config file: they are stored in the OS credential store and passed with `keyring` (see [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)). An argument that needs a secret value is not added; `add` tells you which. A value from the registry that contains `${...}` is not written either, since mcp-rs would replace it with its own environment variable when it starts the plugin. Neither is a variable that changes how the program that starts the plugin runs (such as `LD_PRELOAD`, `HTTPS_PROXY`, `NODE_OPTIONS` or `npm_config_registry`): a container plugin's variables pass through the `docker` process too
+- `add` asks for the environment variables and arguments the registry lists. Secret values (marked `isSecret` in the registry) are not written in the config file: they are stored in the OS credential store and passed with `keyring` (see [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)). An argument that needs a secret value is not added; `add` tells you which. A value from the registry that contains `${...}` is not written either, since a plugin with `${...}` in `env` is not started (v0.33.0 and later; up to v0.32.0, mcp-rs would have replaced it with its own environment variable). Neither is a variable that changes how the program that starts the plugin runs (such as `LD_PRELOAD`, `HTTPS_PROXY`, `NODE_OPTIONS` or `npm_config_registry`): a container plugin's variables pass through the `docker` process too
 - If the config file writes the plugins as `plugins = [...]`, the new plugin is added to that list
 - The plugin is named after the last part of the server name (`github-mcp-server`); use `--name <name>` for another name. If the config file already has a plugin with the name, nothing is written
 - `add` checks the new entry as mcp-rs does when it starts before writing it. It writes the config file first, then the credential store, so `mcp-rs uninstall` finds the entry even if storing failed (run `mcp-rs plugin keyring set <name> --config <path>` then, with the same config file)
@@ -243,7 +350,7 @@ A plugin that calls an outside API needs the network, but with `network = "bridg
 image = "example/search-mcp@sha256:..."   # pin the image by digest
 network = "allowlist"
 allowed_hosts = ["api.example.com:443"]   # host:port; "*.example.com:443" also allows its subdomains
-# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.33.0"   # default: the image of this mcp-rs version
 # allow_unisolated_gateway = true   # only for Docker older than 28 or Podman; see below
 ```
 
@@ -281,7 +388,7 @@ Add a `[plugins.kubernetes]` section after the `[[plugins]]` entry. mcp-rs then 
 name = "search"
 command = "python"
 args = ["-m", "my_mcp_server"]
-env = { API_KEY = "${SEARCH_API_KEY}" }
+# keyring = "search"   # API keys. Needs context and namespace below; then run mcp-rs plugin keyring set search
 
 [plugins.kubernetes]
 image = "registry.example.com/my-mcp-server:1.0"
@@ -383,7 +490,7 @@ From v0.32.0, `network = "allowlist"` works on Kubernetes as well, with the same
 image = "registry.example.com/search-mcp@sha256:..."   # pin the image by digest
 network = "allowlist"
 allowed_hosts = ["api.example.com:443"]
-# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.33.0"   # default: the image of this mcp-rs version
 ```
 
 mcp-rs then, before the plugin's pod starts (the Job is created suspended):
@@ -435,20 +542,20 @@ mcp-rs asks plugins for MCP protocol version 2025-11-25, and also works with plu
 ## What mcp-rs enforces
 
 - **Isolation (container and Kubernetes only)**: See [Running a plugin in a container](#running-a-plugin-in-a-container) and [Running a plugin on Kubernetes](#running-a-plugin-on-kubernetes)
-- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs (also with `wordpress_sites`). Only the variables in `env` and in its `keyring` entry are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
+- **Environment**: mcp-rs does not pass its own environment variables to the plugin. WordPress credentials and `WORDPRESS_MASTER_PASSWORD` stay in mcp-rs (also with `wordpress_sites`), and so do the keys of `api_sites`. Only the variables in `env` and in its `keyring` entry are passed (on Windows, `SystemRoot` too, because some programs cannot start without it)
 - **Rate limiting**: Tool calls to each plugin are rate limited, with the same defaults as WordPress
 - **Read-only marks**: A plugin marks its own tools as read-only (`readOnlyHint`). In HTTP mode, an API key or token limited to `@read_only` does not get the plugin's tools, because mcp-rs cannot check the marks (v0.27.0 and later). Set `trust_annotations = true` after checking the plugin's tools, or allow them by name. MCP clients still see the marks as the plugin sent them
 - **Audit log**: Every plugin tool call is recorded, whether it succeeds or fails, in the same audit log file as WordPress tool calls (see [Audit Log](../security/#audit-log))
 - **Timeout**: If the plugin does not answer within `call_timeout_seconds`, the call fails. A late answer is discarded
 - **Cancellation**: When an MCP client cancels a plugin tool call in STDIO mode (`notifications/cancelled`), mcp-rs does not send the answer to the client. From v0.32.0, it also tells the plugin: when the request was already sent, mcp-rs sends the plugin `notifications/cancelled` with the id that mcp-rs gave the request, and stops waiting for the answer, so the next request does not wait for it; an answer that comes later is skipped. When the request was not sent yet (it was waiting for an earlier call to the same plugin), mcp-rs does not send it. The call is recorded in the audit log with the result `CANCELLED`. mcp-rs never stops in the middle of sending a request, which would cut the connection to the plugin. A plugin that does not handle `notifications/cancelled` keeps working on the call. Other tools that are not marked read-only (`readOnlyHint: true`, from a handler whose marks mcp-rs trusts), such as WordPress tools that change content, run to the end, so that a change is never left out of the audit log; read-only tools are stopped right away. While such a call runs, `ping` is still answered at once (as long as the client keeps reading mcp-rs's output); other requests wait until the call ends (v0.30.0 and later)
 - **Response size**: A message larger than `max_response_bytes` is discarded and the call fails
-- **Output separation**: The plugin's standard error is written to the mcp-rs log. From v0.32.0, values that mcp-rs passed to the plugin (`env` and its `keyring` entry, 6 characters or longer; not `MCP_RS_WORDPRESS_SITES`, whose site names are not secret) are replaced with `***` there, in case the plugin writes them in an error message. A line longer than 8 KB is not logged (only a note that it was left out), because a value cut at the limit could not be replaced. A value with line breaks is also hidden line by line (but, as with other values, a line shorter than 6 characters is not hidden, because hiding it would also hide unrelated text). This hides only the values as they were passed: a plugin that changes or encodes a value before writing it is not covered, so check the log before sharing it. Anything on its standard output that is not JSON-RPC is logged and ignored, so it never reaches your MCP client
+- **Output separation**: The plugin's standard error is written to the mcp-rs log (at the `info` level). From v0.32.0, values that mcp-rs passed to the plugin (`env` and its `keyring` entry, 6 characters or longer; not `MCP_RS_WORDPRESS_SITES` or `MCP_RS_API_SITES`, whose site names are not secret) are replaced with `***` there, in case the plugin writes them in an error message. From v0.33.0, every non-empty value of the `keyring` entry is hidden whatever its length, and so are values in the plugin's `args` that are 6 characters or longer: the part after the first `=` of an argument (such as `--token=...`), and the argument right after an option whose name contains `token`, `key`, `secret`, `password`, `passwd`, `auth` or `credential` (such as `--api-key <value>`; the whole argument, even if it contains `=`). A value with line breaks is also hidden line by line, as below. Other arguments, such as a folder or package name, are not hidden. A line longer than 8 KB is not logged (only a note that it was left out), because a value cut at the limit could not be replaced. A value with line breaks is also hidden line by line (but, as with other values, a line shorter than 6 characters is not hidden, because hiding it would also hide unrelated text). This hides only the values as they were passed: a plugin that changes or encodes a value before writing it is not covered, so check the log before sharing it. Anything on its standard output that is not JSON-RPC is logged and ignored, so it never reaches your MCP client
 
 ## When something goes wrong
 
 - **The plugin cannot start** (the command is not found, or it does not answer `initialize` and `tools/list` within `call_timeout_seconds`): mcp-rs logs a warning and starts without that plugin
 - **The plugin exits or stops responding later**: mcp-rs keeps running. Calls to that plugin's tools return an error that says the plugin is not running. Restart mcp-rs to start the plugin again. mcp-rs does not restart plugins automatically
-- **Requests from the plugin** (such as sampling): mcp-rs answers that they are not supported, except `mcp-rs/wordpress/request` from a plugin with `wordpress_sites` (see [Using a WordPress site registered in mcp-rs](#using-a-wordpress-site-registered-in-mcp-rs))
+- **Requests from the plugin** (such as sampling): mcp-rs answers that they are not supported, except `mcp-rs/wordpress/request` from a plugin with `wordpress_sites` (see [Using a WordPress site registered in mcp-rs](#using-a-wordpress-site-registered-in-mcp-rs)) and `mcp-rs/api/request` from a plugin with `api_sites` (see [Using another site's API without giving the plugin its key](#using-another-sites-api-without-giving-the-plugin-its-key))
 
 ## Notes
 

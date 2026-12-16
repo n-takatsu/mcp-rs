@@ -167,8 +167,8 @@ function Test-HttpToolCall {
         "jsonrpc" = "2.0"
         "method" = "tools/call"
         "params" = @{
-            "name" = "wordpress_get_categories"
-            "arguments" = @{}
+            "name" = "get_terms"
+            "arguments" = @{ "taxonomy" = "category" }
         }
         "id" = 5
     } | ConvertTo-Json -Depth 3 -Compress

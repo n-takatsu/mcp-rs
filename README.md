@@ -6,16 +6,16 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 > 📖 **[English](README.md)** | **[日本語](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/Version-v0.32.0-blue)](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.32.0)
+[![Version](https://img.shields.io/badge/Version-v0.33.0-blue)](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.33.0)
 [![Rust](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FRedRing2020%2FRedRing%2Fdevelop%2Frust-toolchain.toml&query=%24.toolchain.channel&label=rust&logo=rust&color=orange)](rust-toolchain.toml)
-![Implementation](https://img.shields.io/badge/WordPress_Tools-41_Available-green)
+![Implementation](https://img.shields.io/badge/WordPress_Tools-56_Available-green)
 ![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-green)
 
 ## Overview
 
 `mcp-rs` is an MCP server written in Rust. MCP clients such as Claude Desktop and Claude Code connect to it over STDIO, and other clients over HTTP. It offers:
 
-- 41 WordPress tools (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
+- 56 WordPress tools, and one more for copying posts between sites when you use more than one site (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
 - Read-only tools for one PostgreSQL, MySQL, MariaDB, SQLite, Redis, or MongoDB database (writes only when allowed)
 - The tools of external MCP servers, started as plugins (child process, Docker container, or Kubernetes Job)
 - For HTTP mode: API key or OAuth 2.1 authentication, per-caller tool limits, TLS/mTLS, rate limiting, and an audit log
@@ -30,12 +30,23 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **Configuration**: One TOML file, with `${VAR}` for values from environment variables
 - **Status Tool**: `mcp_rs_status` shows the version, config file, log files, and what failed to start
 
-## **WordPress Integration (41 Tools)**
+## **WordPress Integration (56 Tools)**
 
 - **Posts & Pages Management**: Create, read (full editable source), update, and delete posts and pages, with SEO metadata and scheduling; list revisions and restore one
-- **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images
+- **Blocks and Markdown**: Read a post as editor blocks and change one block without sending the whole body; write posts in Markdown, converted to editor blocks
+- **Bulk Replace**: Replace a text (an old URL, a product name) in many posts at once, after a dry run that lists the posts to change with up to three places each (applying it also replaces the places not shown)
+- **Checking Before Publishing**: Get a draft's preview URL, check the title, description and image that social media will show (`check_social_preview`), and draft announcements for each platform (the `announce_post` prompt)
+- **Abilities API**: List and run the abilities that WordPress 6.9 and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as reading and writing a post's SEO title, meta description and noindex with Yoast SEO, or Rank Math's SEO data. Abilities that change data run only when allowed in `abilities` in the config ([docs](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#abilities))
+- **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), such as Redirection's redirects or Rank Math's SEO values. Only the namespaces and methods allowed in `rest_namespaces` in the config are used; by default none ([docs](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#plugin-rest-api))
+- **Site Search, Plugins and Themes**: Search the published posts, pages and other post types at once (`search_site`), for example to find posts to link to; list the plugins and themes, to know which features the site has (`get_plugins`, `get_themes`; read-only)
+- **Reusable Blocks and Patterns**: List and read the reusable blocks (synced and unsynced patterns), create one from block markup or Markdown (`get_reusable_blocks`, `create_reusable_block`), and read the block patterns that the theme and plugins offer (`get_block_patterns`)
+- **Navigation Menus**: List the menus and their items, and add, rename, move and remove items, for example to put a new page in the header menu (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`)
+- **SEO Checks**: Check a post's headings, internal links (broken and redirected ones, and the post each goes to) and images without alt text (`check_post_structure`); list the images without alt text (`get_media` with `missing_alt`) and the posts not updated for a long time (`get_posts` with `modified_before`)
+- **Page Speed**: Measure how fast a published page of the site loads with Google PageSpeed Insights, and get only the key points: the performance score, Core Web Vitals (lab and real-user data) and the largest opportunities (`measure_page_speed`; an API key is optional) ([docs](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#page-speed))
+- **Media Management**: Upload with base64 (type, extension, and content validation), list, update metadata, delete, and set featured images. Shrink images and convert them to WebP before upload (`max_width`, `convert_to`)
 - **Categories & Tags Management**: Create, update, and delete, with hierarchical categories
-- **Comments**: List by status (awaiting moderation, spam and others), approve, mark as spam, reply, and delete
+- **Comments**: List by status (awaiting moderation, spam and others), approve, mark as spam, reply, and delete; sort many comments awaiting moderation into approved, spam and trash at once (`update_comments`)
+- **Site Maintenance**: Run the WordPress Site Health checks (`get_site_health`), list media that no post seems to use (`get_unused_media`; deletes nothing), list the authors with their IDs (`get_users`; no email addresses), and export a post as Markdown with front matter (`get_post_markdown`)
 - **YouTube & Social Embeds**: Rich media integration with security validation
 - **Site Settings**: Read and update site settings and the front page configuration
 - **Health Check**: Verify connectivity, authentication, permissions, and media upload capability

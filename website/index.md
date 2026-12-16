@@ -43,7 +43,7 @@ MCP-RS is a Model Context Protocol (MCP) server written in Rust. MCP clients suc
 
 See [Security](docs/security/) for the settings.
 
-## 🎯 WordPress MCP Tools (41 tools available)
+## 🎯 WordPress MCP Tools (56 tools available, 57 with more than one site)
 
 **📝 Content Management:**
 
@@ -51,6 +51,13 @@ See [Security](docs/security/) for the settings.
 - List revisions and restore a post or page to one of them
 - Custom post types (products, events, ...) allowed in the config, and their own taxonomies
 - Advanced post creation with SEO and scheduling
+- Abilities API: list and run what WordPress 6.9 and its plugins offer, such as SEO plugin values (Yoast SEO, Rank Math)
+- Plugin REST APIs: read and change data through the routes plugins add (Redirection, Rank Math and others), only in the namespaces allowed in the config
+- Site search across post types, and the lists of plugins and themes
+- Reusable blocks and block patterns: list, read, and create reusable blocks
+- Navigation menus: list menus and add, rename, reorder and remove their items
+- SEO checks: headings, broken internal links and images without alt text in a post, and posts not updated for a long time
+- Page speed: the performance score, Core Web Vitals and the largest opportunities of a published page, from Google PageSpeed Insights
 - YouTube and social media embeds
 - Category and tag management
 
@@ -86,14 +93,25 @@ See [Database Integration](docs/database/) for the settings.
 
 ## Current Status
 
-## ✅ Recently Completed (v0.32.0)
+## ✅ Recently Completed (v0.33.0)
+
+More for WordPress. Two things to check before updating: a plugin whose `env` has a `${...}` value no longer starts (move API keys to the OS credential store), and WordPress tools that did the same thing were merged (the old names still work in v0.33.0 and will be removed in the next version). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.33.0) before updating.
+
+- **✍️ Writing and editing**: Write the body in Markdown (`content_format`), change one block of a post, compare two versions, replace a text in many posts after a dry run, shrink images and convert them to WebP, and copy a post to another registered site. See [WordPress](docs/wordpress/)
+- **🔍 Before and after publishing**: Preview URLs, the title and image that social media will show, headings, broken internal links and images without alt text, and the page speed from Google PageSpeed Insights
+- **🧰 Running a site**: Sort many comments at once, read Site Health, find media that no post uses, search the site, and work with menus, reusable blocks and block patterns
+- **🧩 WordPress plugins**: Use the abilities (WordPress 6.9 and later) and the REST APIs that WordPress plugins add. Abilities that change data and REST namespaces work only when you allow them in the config
+- **🔌 APIs of other sites for mcp-rs plugins**: `api_sites` lets a plugin use an API such as microCMS without getting its key, and the repository has a [microCMS plugin](docs/plugins/#the-microcms-plugin) to build and use
+- **🔧 Fixes**: The reason a plugin stopped is shown in `mcp_rs_status`, a security update of `serde_json`, and fixes from the review of the changes since v0.32.0
+
+## ✅ v0.32.0
 
 Plugins. mcp-rs now reads changes to `[[plugins]]` while it runs, so anyone who can write the config file can start a plugin without a restart: keep the file writable only by you. See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.32.0) before updating.
 
 - **🔌 Find and add plugins**: `mcp-rs plugin` lists, enables, disables and removes plugins, and `mcp-rs plugin add` adds a server from the official MCP Registry (in a container with the image pinned by digest when there is one). `mcp-rs plugin ui` does the same in your browser. See [Plugins](docs/plugins/)
 - **🔑 API keys from the OS credential store**: `keyring = "<name>"` in `[[plugins]]` passes a plugin's API keys from the OS credential store, only to a plugin that runs what they were stored for
-- **🛡️ Outbound allowlist**: `network = "allowlist"` and `allowed_hosts` let a plugin in a container or on Kubernetes reach only the hosts you allow, through an egress proxy
-- **📝 WordPress sites for plugins**: `wordpress_sites` lets a plugin use a WordPress site of mcp-rs without getting its password; mcp-rs sends the plugin's requests to the site's REST API and records each one in the audit log
+- **🛡️ Outbound allowlist**: `network = "allowlist"` and `allowed_hosts` let a plugin in a container or on Kubernetes reach only the hosts you allow, through an egress proxy. On Kubernetes, this needs a cluster that enforces NetworkPolicy, and even then it does not guarantee that only the allowed hosts are reached: traffic to the node the plugin runs on may still be allowed, and other NetworkPolicies that select the plugin's pod may allow more; see [Reaching only some hosts on Kubernetes](docs/plugins/#reaching-only-some-hosts-on-kubernetes)
+- **📝 WordPress sites for plugins**: `wordpress_sites` lets a plugin use a WordPress site of mcp-rs without getting its password; mcp-rs sends the plugin's requests to the site's REST API and records them in the audit log (a request still running when the plugin stops may not be recorded; see [Plugins](docs/plugins/))
 - **🔄 Changes while running**: Changes to `[[plugins]]` are applied without a restart, and MCP clients are told that the tools changed (STDIO mode)
 - **🔧 Fixes**: Fixes from the review of the changes since v0.31.0
 
@@ -112,7 +130,7 @@ More databases. Library users: some changes are not backward compatible (for exa
 A stronger core for WordPress, MCP and setup. Some changes affect existing settings (for example, `ssl_mode` is now required for remote databases); see the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.30.0) before updating.
 
 - **🌐 Several WordPress sites**: One mcp-rs serves several sites, each under `[handlers.wordpress.sites.<name>]`, with a `site` argument on each tool (the default site when left out). The single-site form still works, and `mcp-rs init` can add more sites. See [WordPress](docs/wordpress/#sites)
-- **📝 Comments, revisions and custom post types**: Create, moderate and delete comments, view revisions and restore one, and use the custom post types you allow in `post_types`, with their taxonomies (`terms`). `create_post_with_embeds` also embeds YouTube Shorts. See [Comments](docs/wordpress/#comments), [Revisions](docs/wordpress/#revisions) and [Custom post types](docs/wordpress/#custom-post-types)
+- **📝 Comments, revisions and custom post types**: Create, moderate and delete comments, view revisions and restore one, and use the custom post types you allow in `post_types`, with their taxonomies (`terms`). `create_post` also embeds YouTube videos (including Shorts) and social media posts (WordPress itself does not embed Instagram or Facebook, so those stay plain links unless the site has a plugin for them). See [Comments](docs/wordpress/#comments), [Revisions](docs/wordpress/#revisions) and [Custom post types](docs/wordpress/#custom-post-types)
 - **💬 MCP prompts and resource templates**: Ready-made prompts in the client's menu (`draft_post`, `review_post_seo`, `moderate_comments`, `summarize_table`), and `wordpress://post/{id}`, `wordpress://page/{id}` and `wordpress://media/{id}` to read one item. See [Prompts](docs/wordpress/#prompts) and [API](docs/api/)
 - **🧩 Claude Desktop extension**: Each release has `mcp-rs-<version>.mcpb`, with mcp-rs for Windows, macOS (Apple Silicon) and Linux. The site URL, username and Application Password are entered in Claude Desktop. See [Getting Started](docs/guides/#claude-desktop-extension)
 - **🧭 Setup**: `mcp-rs init` can set up a database without WordPress. Without a config file, mcp-rs starts in STDIO mode with only `mcp_rs_status`, which says how to set it up. Tool descriptions were rewritten so AI clients pick the right tool. See [Getting Started](docs/guides/#mcp-rs-init)
@@ -127,7 +145,7 @@ Easier to set up and to use. Some changes affect existing settings; see the [rel
 - **🧭 `mcp-rs init` with databases**: `init` also sets up `[database]` (PostgreSQL, MySQL, MariaDB), with the password in the OS credential store (`keyring` in `[database]`). `mcp-rs database-keyring` stores it without `init`. See [Database Integration](docs/database/#keyring)
 - **🧹 `mcp-rs uninstall`**: Removes the registrations in Claude Desktop, Claude Code and Copilot, and the credentials, asking before each step. See [Getting Started](docs/guides/#uninstall)
 - **🔔 New versions**: `mcp-rs check` and `mcp_rs_status` say when a new version is available, with the update command for the way you installed mcp-rs
-- **🔎 Searching posts**: `get_posts` and `get_pages` take a keyword, categories, tags, dates and a page, and show the total. `update_post` can schedule an existing post (`date`). See [WordPress](docs/wordpress/)
+- **🔎 Searching posts**: `get_posts` lists posts and pages, and takes a keyword, categories, tags, dates and a page, and show the total. `update_post` can schedule an existing post (`date`). See [WordPress](docs/wordpress/)
 - **🔒 Hardening**: Limits on the size of WordPress responses, checks on plugin tool names, and plugin paths relative to the config file. Unused database modules (about 17,000 lines) were removed
 
 ## ✅ v0.28.0

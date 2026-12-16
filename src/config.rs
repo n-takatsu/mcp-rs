@@ -58,6 +58,14 @@ pub struct McpConfig {
     /// データベース（`[database]`、#453）。省略時は使わない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<DatabaseSettings>,
+    /// プラグインに使わせる、WordPress以外のサイトのAPI（`[api_sites.<名前>]`、
+    /// #841）。APIキーは資格情報ストアに置き、本体が付けて送る
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_sites: BTreeMap<String, ApiSiteConfig>,
+    /// ページの表示の速さを測るツール`measure_page_speed`の設定
+    /// （`[pagespeed]`、#838）。省略時は、APIキー無しで測る
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagespeed: Option<PageSpeedConfig>,
     /// 読み込んだ設定ファイルのパス（絶対パス）。監査ログの既定の書き込み先や、
     /// 相対パスの基準に使う。設定ファイルには書かない
     #[serde(skip)]
@@ -550,7 +558,7 @@ impl PluginConfig {
     /// イメージのタグ・ダイジェスト（版を上げても入れ直さなくてよい）だけ
     pub fn keyring_binding(&self) -> String {
         /// `[[plugins]]`で、結び付けない項目
-        const NOT_BOUND: [&str; 8] = [
+        const NOT_BOUND: [&str; 9] = [
             "name",
             "enabled",
             "keyring",
@@ -558,8 +566,9 @@ impl PluginConfig {
             "max_response_bytes",
             "rate_limit",
             "trust_annotations",
-            // 動かすもの・場所は変えない（資格情報は本体が持つ、#787）
+            // 動かすもの・場所は変えない（資格情報は本体が持つ、#787・#841）
             "wordpress_sites",
+            "api_sites",
         ];
         /// `[plugins.container]`・`[plugins.kubernetes]`で、結び付けない
         /// 項目（資源の上限と、待つ時間）
@@ -693,7 +702,9 @@ pub struct PluginConfig {
     #[serde(default)]
     pub args: Vec<String>,
     /// プラグインに渡す環境変数。本体の環境変数は引き継がず、ここに
-    /// 書いたものだけを渡す。値の`${VAR}`は本体の環境変数で展開する
+    /// 書いたものだけを、書いた値のまま渡す。値の`${...}`（本体の環境変数の
+    /// 参照）は、v0.33.0で使えなくした。あれば、プラグインを起動しない
+    /// （APIキーは`keyring`へ。#866）
     #[serde(default)]
     pub env: HashMap<String, String>,
     /// OSの資格情報ストアの項目の名前（#616）。書くと、その項目の環境変数
@@ -738,6 +749,12 @@ pub struct PluginConfig {
     /// `/wp-json/`へ送る。使えるのは、本体で使っているサイトだけ
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wordpress_sites: Vec<String>,
+    /// プラグインに使わせる、WordPress以外のサイトのAPIの名前（#841。
+    /// `[api_sites.<名前>]`の名前）。APIキーはプラグインに渡さず、プラグインが
+    /// ツールの呼び出しの最中に送る`mcp-rs/api/request`を、本体がヘッダーを
+    /// 付けて送る
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_sites: Vec<String>,
 }
 
 impl fmt::Debug for PluginConfig {
@@ -760,6 +777,7 @@ impl fmt::Debug for PluginConfig {
             .field("rate_limit", &self.rate_limit)
             .field("trust_annotations", &self.trust_annotations)
             .field("wordpress_sites", &self.wordpress_sites)
+            .field("api_sites", &self.api_sites)
             .finish()
     }
 }
@@ -1392,6 +1410,20 @@ pub struct WordPressConfig {
     /// `post`・`page`だけにする（#684）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_types: Option<Vec<String>>,
+    /// `run_ability`で実行してよい、読むだけでないability（#885。例:
+    /// `["yoast-seo/update-post-seo-data"]`、名前空間ごとなら
+    /// `["yoast-seo/*"]`）。省略か空なら、読むだけのabilityだけを使う。
+    /// `sites`では、サイトで省くと`[handlers.wordpress]`のものを使い、
+    /// `[]`と書くと、そのサイトでは読むだけのものだけにする
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<Vec<String>>,
+    /// 汎用のRESTツール（`get_rest_data`・`run_rest_request`）で使ってよい、
+    /// プラグインのREST APIの名前空間と、そのメソッド（#788。例:
+    /// `[{ namespace = "redirection/v1" }]`）。省略か空なら、どれも使わない。
+    /// `sites`では、サイトで省くと`[handlers.wordpress]`のものを使い、
+    /// `[]`と書くと、そのサイトでは使わない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_namespaces: Option<Vec<RestNamespaceConfig>>,
     /// ツールの`site`の引数を省いたときに使うサイトの名前（#640）。
     /// `[handlers.wordpress]`にだけ書く。使うサイトが1つなら省ける
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1401,6 +1433,56 @@ pub struct WordPressConfig {
     /// ツールは増やさず、`site`の引数で選ぶ
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sites: BTreeMap<String, WordPressConfig>,
+}
+
+/// プラグインに使わせる、WordPress以外のサイトのAPI（`[api_sites.<名前>]`、
+/// #841）。プラグインには、APIキーもURLも渡さない。プラグインがツールの
+/// 呼び出しの最中に送る`mcp-rs/api/request`を、本体が資格情報ストアの
+/// ヘッダーを付けて、`url`の`path_prefix`の下へ送る
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSiteConfig {
+    /// APIのURL（`https://`だけ。例: `https://example.microcms.io`）
+    pub url: String,
+    /// 資格情報ストアの項目の名前（`mcp-rs api-site-keyring set <名前>`で
+    /// 入れる）。項目には、送るヘッダーの名前と値、使ってよいオリジンが入る
+    pub keyring: String,
+    /// `false`で、このサイトを使わない。省けば使う
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// 送ってよいパスの範囲（例: `/api/v1/`）。省けば`/`（URLの下のすべて）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// 1回の要求を待つ秒数。省けば30
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// 回数の制限（プラグインごとに数える）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitConfig>,
+}
+
+/// Google PageSpeed Insightsの設定（`[pagespeed]`、#838）
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageSpeedConfig {
+    /// APIキーの、資格情報ストアの項目の名前（`mcp-rs api-site-keyring set
+    /// <名前>`で、URL `https://www.googleapis.com`、ヘッダー
+    /// `X-Goog-Api-Key`として入れる）。省けば、APIキー無しで送る（Googleが
+    /// APIキー無しの呼び出しに共有する回数の枠を使う）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring: Option<String>,
+}
+
+/// 汎用のRESTツールで使ってよい、1つの名前空間（#788）
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestNamespaceConfig {
+    /// 名前空間（例: `redirection/v1`）。その下のすべての経路を使える
+    pub namespace: String,
+    /// 許すメソッド（`GET`・`POST`・`PUT`・`PATCH`・`DELETE`）。省くと
+    /// `GET`だけ（読むだけ）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<String>>,
 }
 
 /// `sites`を使わない（今までの形の）サイトの名前（#640）
@@ -1441,6 +1523,8 @@ impl fmt::Debug for WordPressConfig {
             .field("keyring", &self.keyring)
             .field("upload_allowed_dirs", &self.upload_allowed_dirs)
             .field("post_types", &self.post_types)
+            .field("abilities", &self.abilities)
+            .field("rest_namespaces", &self.rest_namespaces)
             .field("default_site", &self.default_site)
             .field("sites", &self.sites)
             .finish()
@@ -1498,6 +1582,8 @@ impl WordPressConfig {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         })
@@ -1674,7 +1760,7 @@ impl WordPressConfig {
     /// - `sites`が無ければ、`[handlers.wordpress]`の1つ（名前は`default`）
     /// - `sites`があれば、使うサイトを、既定のサイト、残りを名前の順に。
     ///   全サイト共通の設定（`timeout_seconds`・`rate_limit`・
-    ///   `upload_allowed_dirs`・`post_types`）は、サイトに無ければ
+    ///   `upload_allowed_dirs`・`post_types`・`abilities`）は、サイトに無ければ
     ///   `[handlers.wordpress]`のものを使う（`[]`と書いたサイトは受け継がない）。
     ///   使うサイトが2つ以上なら、`default_site`が要る
     ///
@@ -1712,6 +1798,12 @@ impl WordPressConfig {
             }
             if site.post_types.is_none() {
                 site.post_types = self.post_types.clone();
+            }
+            if site.abilities.is_none() {
+                site.abilities = self.abilities.clone();
+            }
+            if site.rest_namespaces.is_none() {
+                site.rest_namespaces = self.rest_namespaces.clone();
             }
             list.push((name.clone(), site));
         }
@@ -1817,7 +1909,8 @@ impl Default for McpConfig {
                     size_mb: Some(100),
                 }),
                 log_module: Some(LogModuleConfig {
-                    separation: Some("separated".to_string()), // 本番推奨：モジュール分離
+                    // 分離ログはまだ作っていないので、単一ファイル（#898）
+                    separation: Some("single".to_string()),
                 }),
             },
             transport: TransportConfig {
@@ -1828,6 +1921,8 @@ impl Default for McpConfig {
             plugins: Vec::new(),
             audit: None,
             database: None,
+            api_sites: BTreeMap::new(),
+            pagespeed: None,
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
@@ -2035,6 +2130,8 @@ fn apply_wordpress_env_overrides(
                 keyring: None,
                 upload_allowed_dirs: None,
                 post_types: None,
+                abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             });
@@ -2665,7 +2762,8 @@ impl McpConfig {
                     size_mb: Some(100),                   // リソース制約環境用：100MB制限
                 }),
                 log_module: Some(LogModuleConfig {
-                    separation: Some("separated".to_string()), // 本番推奨：モジュール分離
+                    // 分離ログはまだ作っていないので、単一ファイル（#898）
+                    separation: Some("single".to_string()),
                 }),
             },
             transport: TransportConfig {
@@ -2720,6 +2818,8 @@ impl McpConfig {
                     keyring: None,
                     upload_allowed_dirs: None,
                     post_types: None,
+                    abilities: None,
+                    rest_namespaces: None,
                     default_site: None,
                     sites: Default::default(),
                 }),
@@ -2727,6 +2827,8 @@ impl McpConfig {
             plugins: Vec::new(),
             audit: None,
             database: None,
+            api_sites: BTreeMap::new(),
+            pagespeed: None,
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
@@ -4406,6 +4508,8 @@ mod additional_tests {
             keyring: keyring.map(str::to_string),
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4453,6 +4557,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         });
@@ -4488,6 +4594,8 @@ mod additional_tests {
                 keyring: None,
                 upload_allowed_dirs: None,
                 post_types: None,
+                abilities: None,
+                rest_namespaces: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -4506,6 +4614,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4525,6 +4635,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4557,6 +4669,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4599,6 +4713,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4626,6 +4742,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4649,6 +4767,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4673,6 +4793,8 @@ mod additional_tests {
             keyring: None,
             upload_allowed_dirs: None,
             post_types: None,
+            abilities: None,
+            rest_namespaces: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4785,12 +4907,16 @@ mod additional_tests {
 default_site = \"blog\"
              upload_allowed_dirs = [\"/shared\"]
 post_types = [\"product\"]
+abilities = [\"yoast-seo/*\"]
+rest_namespaces = [{ namespace = \"redirection/v1\" }]
              [sites.blog]
 url = \"https://blog.example.com\"
              [sites.shop]
 url = \"https://shop.example.com\"
              upload_allowed_dirs = []
 post_types = []
+abilities = []
+rest_namespaces = []
 ",
         );
         let list = config.site_list().unwrap();
@@ -4798,6 +4924,22 @@ post_types = []
         assert_eq!(list[1].0, "shop");
         assert_eq!(shop.upload_allowed_dirs.as_deref(), Some(&[][..]));
         assert_eq!(shop.post_types.as_deref(), Some(&[][..]));
+        // 実行してよいabilityも、同じく受け継ぐ（#885）
+        assert_eq!(shop.abilities.as_deref(), Some(&[][..]));
+        assert_eq!(shop.rest_namespaces.as_deref(), Some(&[][..]));
+        assert_eq!(
+            blog.rest_namespaces.as_deref(),
+            Some(
+                &[RestNamespaceConfig {
+                    namespace: "redirection/v1".to_string(),
+                    methods: None,
+                }][..]
+            )
+        );
+        assert_eq!(
+            blog.abilities.as_deref(),
+            Some(&["yoast-seo/*".to_string()][..])
+        );
         assert_eq!(
             blog.upload_allowed_dirs.as_deref(),
             Some(&["/shared".to_string()][..])
@@ -5635,6 +5777,7 @@ context = \"prod\"
             rate_limit: None,
             trust_annotations: None,
             wordpress_sites: Vec::new(),
+            api_sites: Vec::new(),
         };
 
         let mut relative = plugin("./server", Some("data"));
@@ -5791,5 +5934,25 @@ context = \"prod\"
         let wordpress = config.handlers.wordpress.unwrap();
         assert_eq!(wordpress.enabled, Some(true));
         assert_eq!(wordpress.url, "${WORDPRESS_URL}");
+    }
+
+    /// `[pagespeed]`を読む。知らない項目は断る（#838）
+    #[test]
+    fn test_pagespeed_config() {
+        let base = "[transport]\n[server]\n[handlers]\n";
+        let config: McpConfig = toml::from_str(base).unwrap();
+        assert!(config.pagespeed.is_none());
+        let config: McpConfig =
+            toml::from_str(&format!("{base}[pagespeed]\nkeyring = \"pagespeed\"\n")).unwrap();
+        assert_eq!(
+            config.pagespeed.unwrap().keyring.as_deref(),
+            Some("pagespeed")
+        );
+        let config: McpConfig = toml::from_str(&format!("{base}[pagespeed]\n")).unwrap();
+        assert!(config.pagespeed.unwrap().keyring.is_none());
+        let error = toml::from_str::<McpConfig>(&format!("{base}[pagespeed]\napi_key = \"x\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field"), "{error}");
     }
 }

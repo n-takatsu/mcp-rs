@@ -119,6 +119,10 @@ Commands:
                    Keep the password of [database] in the OS credential
                    store, for `keyring = \"<name>\"` in [database] (run
                    with --help for details)
+  {api_site_keyring} set|show|delete <name>
+                   Keep the API key of a site that plugins use through
+                   mcp-rs ([api_sites.<name>]) in the OS credential store
+                   (run with --help for details)
   {plugin} list|enable|disable|remove|search|add|ui|keyring
                    Manage the plugins ([[plugins]]) in the config file (also
                    from a page in your browser), search the MCP Registry for
@@ -140,6 +144,7 @@ Commands:
         credentials = crate::security::credential_tool::SUBCOMMAND,
         keyring = crate::security::keyring_tool::SUBCOMMAND,
         database_keyring = crate::database_keyring::SUBCOMMAND,
+        api_site_keyring = crate::security::api_site_keyring_tool::SUBCOMMAND,
         egress = crate::egress_proxy::SUBCOMMAND,
         plugin = crate::plugin_command::SUBCOMMAND,
     )
