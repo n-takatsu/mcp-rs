@@ -350,7 +350,7 @@ A plugin that calls an outside API needs the network, but with `network = "bridg
 image = "example/search-mcp@sha256:..."   # pin the image by digest
 network = "allowlist"
 allowed_hosts = ["api.example.com:443"]   # host:port; "*.example.com:443" also allows its subdomains
-# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.33.0"   # default: the image of this mcp-rs version
 # allow_unisolated_gateway = true   # only for Docker older than 28 or Podman; see below
 ```
 
@@ -490,7 +490,7 @@ From v0.32.0, `network = "allowlist"` works on Kubernetes as well, with the same
 image = "registry.example.com/search-mcp@sha256:..."   # pin the image by digest
 network = "allowlist"
 allowed_hosts = ["api.example.com:443"]
-# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.32.0"   # default: the image of this mcp-rs version
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.33.0"   # default: the image of this mcp-rs version
 ```
 
 mcp-rs then, before the plugin's pod starts (the Job is created suspended):

@@ -4,6 +4,115 @@
 
 Our project follows a detailed 0.01 increment versioning strategy to provide granular tracking of development progress and feature implementation.
 
+## 📝 v0.33.0 - WordPressの強化
+
+**Release Date:** 2026-12-16
+**Focus:** WordPressの道具を広げ、整理する。記事をMarkdownで書く・ブロック単位で直す・まとめて置き換える・サイトの間で写す道具、公開の前の確認・SEO・表示の速さ・サイトの運用の道具、プラグインのREST APIとAbilities APIを使う道具を足し、同じことをするツールは1つにまとめる。プラグインに、WordPress以外のサイトのAPIを、APIキーを渡さずに使わせる。v0.32.0からの変更のレビューの指摘も直す
+
+### ⚠️ 互換性（更新の前に確かめる）
+
+- **プラグインの`env`の`${VAR}`を使えなくした**（#866。互換性の無い変更）:
+  値に`${...}`があるプラグインは起動しない。更新の前に`env`を確かめ、APIキーは
+  `env`から消して`mcp-rs plugin keyring set <name>`で資格情報ストアへ入れ、
+  秘密でない値は値そのものを書く。更新した後は、`mcp-rs check`と
+  `mcp_rs_status`が、どの変数かを示す。WordPress・`[database]`・HTTPの
+  APIキーの`${VAR}`は、今までどおり使える
+- **WordPressのツールの名前**（#795・#876）: 似たツールをまとめ、16個の古い
+  名前（`create_advanced_post`・`get_categories`・`get_pages`等）を一覧から
+  外した。v0.33.0のあいだは古い名前でも動き、結果に新しい名前を書き添える。
+  次の版でなくなるので、プロンプト・スクリプト・APIキーの`tools`を新しい
+  名前に替える。対応の表は[WordPressの文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#tools-renamed-in-v0330)にある
+- **HTTPモードのAPIキー・アクセストークンの`tools`**（#795・#876）: まとめた
+  ツールは、できることが増えている。`create_post`を許したキーは、固定ページの
+  作成・予約投稿等もできる。`get_posts`は固定ページ、`get_terms`等はどの
+  タクソノミーにも使える。`set_front_page`は、トップページを最新の投稿にも
+  できる。公開させたくないときは、WordPressのユーザーを寄稿者にする。
+  プロンプト`draft_post`には`create_post`と`get_terms`、リソース
+  `wordpress://categories`・`wordpress://tags`には`get_terms`が要る
+- **ログの分け方の既定**（`[server.log_module] separation`。#898）: 単一
+  ファイルにした。書き先は今までと同じで、起動のたびに出ていたWARNが
+  出なくなる
+- **ログの`target`**（#858・#867）: ファイルを分けたので、
+  `mcp_rs::handlers::wordpress::client`等になる。`target`で絞り込んでいる
+  場合は、`mcp_rs::handlers::wordpress`で始まるものを選ぶ
+- **プラグインのWordPressの中継**: WooCommerceの顧客
+  （`/wp-json/wc/<版>/customers`）への`GET`以外を断る（顧客のパスワードを
+  変えて、中継を通らずに入れるようになるため）
+- **プラグインの標準エラー**（#909）: 資格情報ストアの値は、短くても伏せる。
+  `args`の秘密らしい値（`--token=...`の`=`の後ろ、`--api-key`等の次の引数）も
+  伏せる
+- **ライブラリとして使う場合**: `plugin_proxy::PluginWordPressSites`を
+  `plugin_proxy::PluginSites`に替えた（WordPressのサイトと`api_sites`を
+  合わせて持つ）。`start_plugins_until`等は、これを受け取る。`serde_json`の
+  下限を1.0.157に上げた
+
+### ✍️ 記事を書く・直す
+
+- **Markdownで書く**（#835・#875）: `create_post`・`update_post`・
+  `update_post_block`に`content_format: "markdown"`を渡すと、ブロックエディター
+  と同じ形のブロックに変える。画像は、メディアライブラリの画像と結び付ける
+- **ブロック単位で直す**（#812）: `get_post_blocks`で番号と版を読み、
+  `update_post_block`で1つだけ差し替え・足し・消す
+- **2つの版の差分**（#811）: `compare_revisions`
+- **まとめて置き換える**（#837）: `replace_in_posts`。既定は確かめるだけで、
+  確かめた記事だけを、1回に50件まで置き換える
+- **画像の縮小とWebP**（#834）: `upload_media`の`max_width`・`max_height`・
+  `convert_to`・`quality`
+- **サイトの間で写す**（#813）: `copy_post_between_sites`（サイトが2つ以上の
+  とき）。画像・カテゴリー・タグも写し、既定は下書き。パスワードで保護した
+  記事は写さない
+
+### 🔍 公開の前の確認・SEO・表示の速さ
+
+- **公開の前**（#836）: 下書きのプレビューのURL、`check_social_preview`（SNSで
+  出る題・説明・画像）、告知文を書くプロンプト`announce_post`
+- **SEO**（#783）: `check_post_structure`（見出し・サイトの中の切れたリンク・
+  altの無い画像）、`get_media`の`missing_alt`、`get_posts`の更新日での絞り込み
+- **表示の速さ**（#838）: `measure_page_speed`（Google PageSpeed Insights）。
+  公開したページのURLをGoogleへ送る。APIキーは任意で、資格情報ストアに入れる
+
+### 🧰 サイトの運用
+
+- **小さな道具**（#814）: コメントの一括処理（`update_comments`）、サイトヘルス
+  （`get_site_health`）、使われていないメディアの候補（`get_unused_media`）、
+  投稿者（`get_users`）、Markdownの書き出し（`get_post_markdown`）
+- **WordPress本体の機能**（#786）: サイト内検索、プラグインとテーマの一覧、
+  再利用ブロック、ブロックパターン、ナビゲーションメニューの項目
+- **Abilities API**（#885。WordPress 6.9から）: `get_abilities`・
+  `get_ability_result`・`run_ability`。Yoast SEOのSEOタイトル等も読み書き
+  できる。データを変えるabilityは、設定の`abilities`で許したものだけ
+- **プラグインのREST API**（#788）: `get_rest_data`・`run_rest_request`。設定の
+  `rest_namespaces`で許した名前空間とメソッドだけ。既定は何も使わない
+
+### 🔌 プラグイン
+
+- **WordPress以外のサイトのAPI**（#841）: `[api_sites.<名前>]`と`[[plugins]]`の
+  `api_sites`で、APIキーを渡さずに使わせる。キーは`mcp-rs api-site-keyring set`で
+  OSの資格情報ストアに入れ、本体が要求に付けて送る
+- **microCMSのプラグイン**（#841）: 上の仕組みを使い、microCMSのコンテンツを
+  読み、下書きで作る・変える。リリースのファイルには入らないので、
+  `plugins/microcms`をビルドして使う
+- **止まった理由**（#897）: 終了コードと標準エラーの最後の行を、ログと
+  `mcp_rs_status`に出す。起動できなかったプラグインがあれば、MCP
+  クライアントに知らせる
+- **`mcp-rs check`**（#866）: `env`に直接書いたAPIキーらしい値を警告する
+
+### 🔧 レビューの指摘とセキュリティ
+
+- **v0.32.0からの変更のレビュー**（#907・#908。#909で直した）: WebPへの変換の
+  失敗でmcp-rs全体が止まる、保護した記事を写す、監査ログ・標準エラーに値が
+  残る等
+- **`serde_json`**: RUSTSEC-2026-0650（信頼できない入力で、スタックが溢れうる）と
+  RUSTSEC-2026-0649の修正版1.0.157に上げた
+
+### 🛠️ 開発
+
+- `src/handlers/wordpress.rs`（#858）と`src/plugin_proxy/mod.rs`（#867）を、
+  役割ごとのファイルに分けた（処理は変えない）
+- CIで、`plugins/`のパッケージも確かめる
+
+詳しくは[CHANGELOG](CHANGELOG.md)を参照。
+
 ## 🔌 v0.32.0 - プラグイン
 
 **Release Date:** 2026-12-01

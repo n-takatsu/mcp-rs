@@ -220,7 +220,7 @@ The content the AI client writes comes partly from what it reads: a web page, a 
 
 ### Tools renamed in v0.33.0
 
-v0.33.0 merged tools that do the same thing, so that the AI client does not have to choose between them. The WordPress tools went from 41 in v0.32.0 to 31:
+v0.33.0 merged tools that do the same thing, so that the AI client does not have to choose between them. This took the WordPress tools from 41 in v0.32.0 to 31; with the tools added in v0.33.0, there are 56:
 
 | Up to v0.32.0 | From v0.33.0 |
 |---------------|--------------|

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-16
+
 ### Added
 
 - ツール`measure_page_speed`で、設定したWordPressのサイトの公開したページの
