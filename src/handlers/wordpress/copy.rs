@@ -231,6 +231,30 @@ impl WordPressHandler {
         let post = self
             .get_post(options.post_id, &options.post_type, true)
             .await?;
+        // パスワードで保護した記事は写さない。パスワードは写せないので、
+        // 写しは誰でも読めてしまう。編集の文脈で読めなければ、本文も空になる
+        // （#909）
+        // 本文の無い投稿タイプでも、抜粋で保護が分かる。本文も抜粋も無い
+        // 投稿タイプは、編集の文脈で返る`password`で見る。それも無ければ
+        // （編集の文脈で読めなければ）、保護されているかが分からないので
+        // 写さない（PR #911のレビュー）
+        let password = post.extra.get("password").and_then(|p| p.as_str());
+        let protected = [&post.content, &post.excerpt]
+            .iter()
+            .any(|part| part.as_ref().is_some_and(|c| c.protected))
+            || password.is_some_and(|p| !p.is_empty());
+        if post.content.is_none() && post.excerpt.is_none() && password.is_none() {
+            return Err(McpError::InvalidParams(format!(
+                "{} {} on '{from_name}' was not copied: it has no content or excerpt, and whether it is password-protected could not be checked (that needs reading it with edit rights on '{from_name}')",
+                options.post_type, options.post_id
+            )));
+        }
+        if protected {
+            return Err(McpError::InvalidParams(format!(
+                "{} {} on '{from_name}' is password-protected, so it was not copied: the password cannot be copied, and the copy would be readable without it. Remove the password on '{from_name}' first if the copy may be read by anyone",
+                options.post_type, options.post_id
+            )));
+        }
 
         let raw_or_rendered = |content: Option<&WordPressContent>,
                                what: &str,
@@ -403,13 +427,27 @@ impl WordPressHandler {
         if ids.is_empty() {
             return Ok(None);
         }
-        let names: Vec<String> = self
-            .term_names_and_ids(kind)
-            .await?
-            .into_iter()
+        let source = self.term_names_and_ids(kind).await?;
+        let names: Vec<String> = source
+            .iter()
             .filter(|(_, id)| ids.contains(id))
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.clone())
             .collect();
+        // 写す元で名前の分からないIDは、黙って落とさず結果に書く（#909）
+        let mut unknown: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !source.iter().any(|(_, s)| s == id))
+            .collect();
+        unknown.sort_unstable();
+        unknown.dedup();
+        if !unknown.is_empty() {
+            report.lines.push(format!(
+                "Not set, because these {} IDs were not found on the source site, so their names are unknown: {}",
+                kind.singular(),
+                join_ids(&unknown)
+            ));
+        }
         let existing = target.term_names_and_ids(kind).await?;
         let mut matched = Vec::new();
         let mut missing = Vec::new();
@@ -980,10 +1018,13 @@ mod tests {
             "categories": [3],
             "tags": [4],
             "featured_media": 7
-        })
-        .to_string();
+        });
+        source_site_from(post).await
+    }
+
+    async fn source_site_from(post: serde_json::Value) -> WordPressHandler {
         let base = spawn_routing_server(vec![
-            ("/wp-json/wp/v2/posts/5", "200 OK", post),
+            ("/wp-json/wp/v2/posts/5", "200 OK", post.to_string()),
             (
                 "/wp-json/wp/v2/categories",
                 "200 OK",
@@ -1164,6 +1205,136 @@ mod tests {
             "{content}"
         );
         assert!(content.contains("/missing/cat-300x200.gif"), "{content}");
+    }
+
+    /// パスワードで保護した記事は、写す先に何も作らずに断る（#909）
+    #[tokio::test]
+    async fn test_password_protected_post_is_not_copied() {
+        let source = source_site_from(serde_json::json!({
+            "id": 5,
+            "slug": "secret",
+            "status": "publish",
+            "type": "post",
+            "title": { "rendered": "Secret", "raw": "Secret" },
+            "content": { "rendered": "", "protected": true },
+            "featured_media": 7
+        }))
+        .await;
+        let (target_base, captured) = spawn_routing_capturing_server(target_routes("[]")).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let error = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("post 5 on 'staging' is password-protected, so it was not copied"),
+            "{error}"
+        );
+        let requests = captured.lock().await;
+        assert!(
+            !requests
+                .iter()
+                .any(|(request, _)| request.starts_with("POST")),
+            "{requests:?}"
+        );
+    }
+
+    /// 本文の無い投稿タイプでも、抜粋が保護されていれば写さない（PR #911の
+    /// レビュー）
+    #[tokio::test]
+    async fn test_post_with_protected_excerpt_is_not_copied() {
+        let source = source_site_from(serde_json::json!({
+            "id": 5,
+            "slug": "secret",
+            "status": "publish",
+            "type": "post",
+            "title": { "rendered": "Secret", "raw": "Secret" },
+            "excerpt": { "rendered": "", "protected": true }
+        }))
+        .await;
+        let (target_base, captured) = spawn_routing_capturing_server(target_routes("[]")).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let error = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is password-protected"), "{error}");
+        let requests = captured.lock().await;
+        assert!(
+            !requests
+                .iter()
+                .any(|(request, _)| request.starts_with("POST")),
+            "{requests:?}"
+        );
+    }
+
+    /// 本文も抜粋も無い投稿タイプは、`password`で保護を見る。`password`も
+    /// 無ければ、分からないので写さない（PR #911のレビュー）
+    #[tokio::test]
+    async fn test_post_without_content_or_excerpt_needs_password_field() {
+        for post in [
+            serde_json::json!({ "id": 5, "slug": "s", "status": "publish", "type": "post",
+                "title": { "rendered": "S", "raw": "S" }, "password": "pw" }),
+            serde_json::json!({ "id": 5, "slug": "s", "status": "publish", "type": "post",
+                "title": { "rendered": "S", "raw": "S" } }),
+        ] {
+            let source = source_site_from(post.clone()).await;
+            let (target_base, captured) = spawn_routing_capturing_server(target_routes("[]")).await;
+            let target = with_credentials(handler_for_local_server(target_base));
+            let error = source
+                .copy_post_to(&target, "staging", "production", &options())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("is password-protected")
+                    || error.contains("whether it is password-protected could not be checked"),
+                "{post}: {error}"
+            );
+            assert!(
+                !captured
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|(request, _)| request.starts_with("POST")),
+                "{post}"
+            );
+        }
+    }
+
+    /// 写す元で見つからないカテゴリー・タグのIDは、結果に書く（#909）
+    #[tokio::test]
+    async fn test_unknown_source_term_ids_are_reported() {
+        let source = source_site_from(serde_json::json!({
+            "id": 5,
+            "slug": "hello-world",
+            "status": "publish",
+            "type": "post",
+            "title": { "rendered": "Hello", "raw": "Hello" },
+            "content": { "rendered": "<p>x</p>", "raw": "<p>x</p>" },
+            "categories": [3],
+            "tags": [4, 99]
+        }))
+        .await;
+        let (target_base, _) = spawn_routing_capturing_server(target_routes("[]")).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let report = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap();
+        let text = report.lines.join("\n");
+        assert!(
+            text.contains(
+                "these tag IDs were not found on the source site, so their names are unknown: 99"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("category IDs"), "{text}");
     }
 
     /// 写す先の応答に新しい記事のIDが無ければ、成功にしない

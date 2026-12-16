@@ -435,8 +435,14 @@ impl PluginHandler {
 
         let mut env = plugin_env(config)?;
         // プラグインの標準エラーで伏せる値（#861）。本体が足すサイトの名前は
-        // 秘密ではないので、足す前の値から作る
-        let secrets = secrets_to_redact(&env);
+        // 秘密ではないので、足す前の値から作る。`env`に無い名前は、資格情報
+        // ストアの項目から読んだ値なので、短くても伏せる。`args`の値も伏せる
+        // （#909）
+        let secrets = secrets_to_redact(
+            &env,
+            |name| !config.env.keys().any(|key| same_env_name(key, name)),
+            &config.args,
+        );
         // `wordpress_sites`（#787）・`api_sites`（#841）。資格情報は渡さず、
         // 使えるサイトの名前だけを知らせる
         let mut relays: Vec<Arc<dyn SiteRelay>> = Vec::new();

@@ -45,7 +45,8 @@ pub const CAPABILITY: &str = "mcp-rs/api";
 /// プラグインに返す、サイトの応答のヘッダー
 const RESPONSE_HEADERS: &[&str] = &["content-type", "link", "retry-after", "x-total-count"];
 
-/// 監査ログに、そのまま残すパスの区切りの数（`path_prefix`より後ろ）
+/// 監査ログに、そのまま残すパスの区切りの数（サイトのフォルダより後ろ。
+/// `path_prefix`の区切りも数に入れる）
 const KEPT_SEGMENTS: usize = 3;
 
 /// 資格情報を解決した、1つのサイト
@@ -417,21 +418,29 @@ impl SiteRelay for PluginApi {
     }
 }
 
-/// 監査ログに残すパス。サイトのフォルダと`path_prefix`を除いた後ろの、
-/// 最初の`KEPT_SEGMENTS`個の区切り（`api/v1/blogs`等）と、その後の数字だけの
-/// 区切り（ID）を残し、ほかの区切りは`*`にする（パスで受け取る値を残さない
-/// ように。WordPressの中継と同じ考え）
+/// 監査ログに残すパス。サイトのフォルダを除いた後ろの、最初の`KEPT_SEGMENTS`個の
+/// 区切り（`api/v1/blogs`等。`path_prefix`の区切りも数に入れるので、`path_prefix`
+/// を長くしても、残す区切りは増えない）と、数字だけの区切り（ID）を残し、ほかの
+/// 区切りは`*`にする。`@`を含む区切り（メールアドレス等）は、最初の区切りでも
+/// 残さない（パスで受け取る値を残さないように。WordPressの中継と同じ考え）。
+/// `path_prefix`は設定の値なので、そのまま残す
 fn audit_path(path: &str, site: &ResolvedSite) -> String {
     let base = site.base.path().trim_end_matches('/');
     let path = path.strip_prefix(base).unwrap_or(path);
     let rest = path.strip_prefix(&site.path_prefix).unwrap_or("");
+    // `path_prefix`の区切りの数（`/`は0個、`/api/v1/`は2個）
+    let prefix_segments = site
+        .path_prefix
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .count();
     let segments: Vec<&str> = rest
         .split('/')
         .enumerate()
         .map(|(i, segment)| {
-            if i < KEPT_SEGMENTS
-                || segment.is_empty()
+            if segment.is_empty()
                 || segment.bytes().all(|b| b.is_ascii_digit())
+                || (prefix_segments + i < KEPT_SEGMENTS && !has_at_sign(segment))
             {
                 segment
             } else {
@@ -440,6 +449,12 @@ fn audit_path(path: &str, site: &ResolvedSite) -> String {
         })
         .collect();
     format!("{}{}", site.path_prefix, segments.join("/"))
+}
+
+/// パスの区切りに`@`があるか。パスはエンコードした形なので、`%40`も見る
+/// （PR #911のレビュー）
+fn has_at_sign(segment: &str) -> bool {
+    segment.contains('@') || segment.to_ascii_lowercase().contains("%40")
 }
 
 /// 確かめたプラグインの要求
@@ -803,13 +818,25 @@ pub(crate) mod tests {
             audit_path("/api/v1/blogs/abc123/x/42", site),
             "/api/v1/blogs/*/*/42"
         );
+        assert_eq!(audit_path("/users/alice@example.com/7", site), "/users/*/7");
+        assert_eq!(audit_path("/a@b/c", site), "/*/c");
+        assert_eq!(
+            audit_path("/users/alice%40example.com/7", site),
+            "/users/*/7"
+        );
+        // `path_prefix`の区切りも数に入れるので、`path_prefix`を長くしても、
+        // 残す区切りは増えない
         let api = microcms(Some("/api/v1/"));
         let site = &api.sites["blog"].resolved;
+        assert_eq!(audit_path("/api/v1/blogs/abc123", site), "/api/v1/blogs/*");
         assert_eq!(
-            audit_path("/api/v1/blogs/abc123", site),
-            "/api/v1/blogs/abc123"
+            audit_path("/api/v1/users/alice@example.com", site),
+            "/api/v1/users/*"
         );
-        assert_eq!(audit_path("/api/v1/a/b/c/d", site), "/api/v1/a/b/c/*");
+        assert_eq!(audit_path("/api/v1/a/b/c/d", site), "/api/v1/a/*/*/*");
+        let api = microcms(Some("/a/b/c/d/"));
+        let site = &api.sites["blog"].resolved;
+        assert_eq!(audit_path("/a/b/c/d/x/42", site), "/a/b/c/d/*/42");
     }
 
     #[test]

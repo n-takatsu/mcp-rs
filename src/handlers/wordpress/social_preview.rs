@@ -85,13 +85,19 @@ fn yoast_preview(post: &WordPressPost) -> Option<SocialPreview> {
 /// 記事の値から組み立てる（テーマ・SEOプラグインが普通に使う値）。
 /// 画像は`featured_image`（アイキャッチの、読めたメディア）から
 fn post_preview(post: &WordPressPost, featured_image: Option<PreviewImage>) -> SocialPreview {
+    // `html_to_plain_text`は`&amp;`等を戻さないので、文字参照も戻す（#909）
+    let plain = |html: &str| {
+        squeeze_whitespace(&super::post_structure::decode_entities(
+            &html_to_plain_text(html),
+        ))
+    };
     SocialPreview {
         source: "the post's title, excerpt and featured image",
-        title: squeeze_whitespace(&html_to_plain_text(&post.title.rendered)),
+        title: plain(&post.title.rendered),
         description: post
             .excerpt
             .as_ref()
-            .map(|excerpt| squeeze_whitespace(&html_to_plain_text(&excerpt.rendered)))
+            .map(|excerpt| plain(&excerpt.rendered))
             .unwrap_or_default(),
         image: featured_image,
     }
@@ -126,7 +132,7 @@ fn preview_warnings(preview: &SocialPreview, has_featured_image: bool) -> Vec<St
     let (min_width, min_height) = RECOMMENDED_IMAGE_SIZE;
     if preview.image.is_some() && !has_featured_image {
         warnings.push(
-            "The post has no featured image: the image above is a default one (such as the SEO plugin's), the same for every post without one. To show an image for this post, set a featured image (set_featured_image, or featured_media_id in update_post).".to_string(),
+            "The post has no featured image: the image above may be a default one (such as the SEO plugin's), the same for every post without one. To show an image for this post, set a featured image (set_featured_image, or featured_media_id in update_post).".to_string(),
         );
     }
     match &preview.image {
@@ -272,6 +278,16 @@ mod tests {
         assert_eq!(preview.title, "Rust\u{2019}s MCP");
         assert_eq!(preview.description, "Build an MCP server.");
         assert!(preview_warnings(&preview, true).is_empty());
+        // `&amp;`も文字に戻す（#909）
+        let preview = post_preview(
+            &post(serde_json::json!({
+                "title": {"rendered": "Q&amp;A"},
+                "excerpt": {"rendered": "<p>Tips &amp; tricks</p>"}
+            })),
+            None,
+        );
+        assert_eq!(preview.title, "Q&A");
+        assert_eq!(preview.description, "Tips & tricks");
     }
 
     #[test]

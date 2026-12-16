@@ -96,10 +96,11 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
             "Review a post's SEO",
             "Check a post's title, slug, excerpt, headings and links, and suggest improvements. The post is changed only after you approve",
             vec![argument("post_id", "ID of the post to review", true)],
-            // abilityのツールは、使えるときだけ使う手順なので、ここには入れない。
-            // 入れると、それを許されていない呼び出し元に、基本のレビューまで
-            // 出なくなる（PR #886のレビュー）
-            &["get_post", "check_post_structure"],
+            // abilityのツールと`check_post_structure`は、使えるときだけ使う
+            // 手順なので、ここには入れない。入れると、それを許されていない
+            // 呼び出し元に、基本のレビューまで出なくなる（PR #886のレビュー・
+            // #909）
+            &["get_post"],
         ),
         spec(
             "moderate_comments",
@@ -161,7 +162,7 @@ pub fn wordpress_prompt(
                 .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
             format!(
                 "Review the SEO of post {post_id} on my WordPress site.\n\n\
-                 1. Read it with get_post (format \"raw\"), and check its headings, links and images with check_post_structure. If the site has an SEO plugin and you can use get_abilities and get_ability_result, also read the post's SEO title, meta description and robots with the plugin's ability (get_abilities lists them; run read-only ones such as yoast-seo/get-post-seo-data or rank-math/get-post-seo-meta with get_ability_result).\n\
+                 1. Read it with get_post (format \"raw\"), and check its headings, links and images: with check_post_structure if you can use it, otherwise from the content. If the site has an SEO plugin and you can use get_abilities and get_ability_result, also read the post's SEO title, meta description and robots with the plugin's ability (get_abilities lists them; run read-only ones such as yoast-seo/get-post-seo-data or rank-math/get-post-seo-meta with get_ability_result).\n\
                  2. Check the title and SEO title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the meta description or the excerpt used as one (about 120 characters), the heading structure, internal links (broken or redirected ones, and other posts worth linking to), image alt text and readability.\n\
                  3. List concrete improvements, with a proposed title, slug, excerpt and meta description.\n\n\
                  Do not change the post. If I approve changes, make them with update_post and keep its status as it is; change SEO plugin values with run_ability if you can use it and the mcp-rs config allows it.\n\n\
@@ -342,17 +343,23 @@ mod tests {
         assert!(err.to_string().contains("longer than"));
     }
 
-    /// SEOの見直しは、abilityのツールを許されていなくても出す（PR #886の
-    /// レビュー）。abilityの手順は、使えるときだけ
+    /// SEOの見直しは、abilityのツール・`check_post_structure`を許されて
+    /// いなくても出す（PR #886のレビュー・#909）。それらの手順は、使える
+    /// ときだけ
     #[test]
     fn test_review_post_seo_does_not_need_abilities() {
         let spec = wordpress_prompts()
             .into_iter()
             .find(|spec| spec.prompt.name == "review_post_seo")
             .unwrap();
-        assert_eq!(spec.tools, ["get_post", "check_post_structure"]);
+        assert_eq!(spec.tools, ["get_post"]);
         let result = wordpress_prompt("review_post_seo", &args(&[("post_id", "483")])).unwrap();
         let text = serde_json::to_string(&result).unwrap();
+        // check_post_structureも、使えるときだけ（#909）
+        assert!(
+            text.contains("with check_post_structure if you can use it"),
+            "{text}"
+        );
         assert!(
             text.contains("you can use get_abilities and get_ability_result"),
             "{text}"

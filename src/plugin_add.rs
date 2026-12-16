@@ -643,9 +643,23 @@ fn ask_arguments(
     Ok(())
 }
 
+/// プラグインの資格情報を入れるコマンド。`-`で始まる名前（`-a`等）は、
+/// オプションと取られないよう`--`の後ろに書く（PR #911のレビュー）
+fn keyring_set_command(plugin: &str) -> String {
+    if plugin.starts_with('-') {
+        format!("mcp-rs plugin keyring set --config <path> -- {plugin}")
+    } else {
+        format!("mcp-rs plugin keyring set {plugin} --config <path>")
+    }
+}
+
 /// 聞き終えた中身
 #[derive(Default)]
 struct Collected {
+    /// 足すプラグインの名前（案内に書く。#909）
+    plugin: String,
+    /// 足す先の設定ファイル（案内に書く。PR #911のレビュー）
+    config: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, Zeroizing<String>>,
@@ -668,9 +682,24 @@ impl Collected {
         // 設定ファイルの`env`の`${...}`は、v0.33.0で使えなくした。書くと、
         // プラグインは起動しないので、書かない（PR #845のレビュー・#866）
         if !answer.secret && answer.value.contains("${") {
+            let plugin = if self.plugin.is_empty() {
+                "<plugin name>".to_string()
+            } else {
+                printable(&self.plugin)
+            };
+            // パスは引用符で囲まず、別に示す（シェルごとに引用の仕方が違うため）
+            let config = if self.config.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", with this config file as <path> (one argument, quoted as your shell needs): {}",
+                    printable(&self.config)
+                )
+            };
             io.say(&format!(
-                "{} was not added: its value contains ${{...}}, and a plugin with ${{...}} in env is not started. Add it to env yourself with the value itself, or with `mcp-rs plugin keyring set` for an API key.",
-                printable(name)
+                "{} was not added: its value contains ${{...}}, and a plugin with ${{...}} in env is not started. Add it to env yourself with the value itself, or with `{}` for an API key{config}.",
+                printable(name),
+                keyring_set_command(&plugin)
             ));
             return;
         }
@@ -947,7 +976,11 @@ pub(crate) fn add(
         printable(&shorten(text(server, "description"), MAX_DESCRIPTION_CHARS))
     ));
     io.say("Anyone can publish to the MCP Registry, and mcp-rs does not check this server. A plugin runs someone else's program, and what it returns reaches the AI: add only servers you trust.");
-    let mut collected = Collected::default();
+    let mut collected = Collected {
+        plugin: plugin.to_string(),
+        config: path.display().to_string(),
+        ..Collected::default()
+    };
     let mut runner_env = None;
     let (image, command) = match &runs {
         Runs::Container { image } => {
@@ -1132,7 +1165,8 @@ pub(crate) fn add(
         // パスは引用符で囲まず、別に示す。シェルごとに引用の仕方が違うため
         // （PR #845のレビュー）
         let keyring_set = format!(
-            "mcp-rs plugin keyring set {plugin} --config <path>, with this config file as <path> (one argument, quoted as your shell needs): {}",
+            "{}, with this config file as <path> (one argument, quoted as your shell needs): {}",
+            keyring_set_command(plugin),
             path.display()
         );
         // 読めなかったときも、上書きしないよう止める（PR #845のレビュー）
@@ -1600,7 +1634,10 @@ mod tests {
         assert!(answer.secret);
         assert_eq!(*answer.value, "Bearer t");
         assert!(io.shown[0].contains("(not shown)"), "{:?}", io.shown);
-        let mut collected = Collected::default();
+        let mut collected = Collected {
+            plugin: "github".to_string(),
+            ..Collected::default()
+        };
         let mut io = Script::new(&[]);
         let fixed = |value: &str, secret| Answer {
             value: Zeroizing::new(value.to_string()),
@@ -1609,6 +1646,13 @@ mod tests {
         collected.put(&mut io, "HOME_TOKEN", fixed("${GITHUB_TOKEN}", false));
         assert!(collected.env.is_empty());
         assert!(io.shown.join("\n").contains("was not added"));
+        assert!(
+            io.shown
+                .join("\n")
+                .contains("`mcp-rs plugin keyring set github --config <path>`"),
+            "{:?}",
+            io.shown
+        );
         // 起動するプログラムの動きを変える名前は書かない
         for name in [
             "LD_PRELOAD",

@@ -383,6 +383,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- v0.32.0からの変更のレビュー（#907）の指摘を直した（#909）
+  - `copy_post_between_sites`は、パスワードで保護した記事を写さずに断る。
+    パスワードは写せないので、写しは誰でも読めてしまい、編集の文脈で
+    読めなければ空の本文を写していた。写す先に何かを作る前に断る。本文も
+    抜粋も無い投稿タイプで、編集の権限で読めず保護を確かめられないときも断る
+  - `copy_post_between_sites`は、写す元で見つからないカテゴリー・タグの
+    IDを、黙って落とさず結果に書く。引数は、受付の枠を取る前に確かめる
+  - 画像をWebPに変えるとき、libwebpが失敗するとmcp-rs全体が止まっていた
+    （webp 0.3.1の`Encoder::encode`は中で`unwrap`する）。失敗はエラーにする
+  - `replace_in_posts`の`apply`で、保存に失敗した・保存したか分からない
+    記事があれば、`isError: true`を返す（監査ログにも失敗として残る）。
+    以前は成功と返していた
+  - `replace_in_posts`の説明に、版の確かめと保存は別の要求で、その間の
+    ほかの人の保存は上書きしうることを書いた（`update_post_block`と同じ）
+  - `replace_in_posts`の確かめで、WordPressの検索に渡す語を、WordPressと
+    同じくタブ・空白・`"`・`,`・`+`で分けてから選ぶ。`alpha,-beta`のような
+    文字列で、除外の語として読まれ、対象の記事が漏れていた。`-`で始まる語は
+    使わない
+  - `get_site_health`で、検査が1つも動かなかったときは、エラーを返す。
+    以前は成功と返し、認証ヘッダーが届くとも書いていた
+  - プロンプト`review_post_seo`は、v0.32.0と同じく`get_post`だけで使える。
+    `check_post_structure`は、使えるときだけ使うよう頼む
+  - `get_terms`の説明で、`get_posts`が受けない`terms`の引数を案内していた
+  - タームのIDの誤りのエラーで、古い`get_tags`・`get_categories`ではなく、
+    `get_terms`と`taxonomy`を案内する
+  - `check_social_preview`で、記事の題・抜粋の`&amp;`等を文字に戻す。
+    アイキャッチが無いときの警告で、出る画像を既定の画像と言い切らない
+  - `set_front_page`の`show: "posts"`と、古い`set_front_page_to_posts`で、
+    `posts_page_id: 0`（投稿の一覧のページの割り当てを外す）を受け付ける
+    （v0.32.0と同じ）
+  - プラグインの`api_sites`の中継の監査ログで、`path_prefix`があると、その
+    後ろの3つの区切りをそのまま残していた（`/api/v1/users/<メールアドレス>`
+    等）。`path_prefix`の区切りも数に入れて残す区切りを数え、`@`を含む区切りは
+    残さない
+  - プラグインの標準エラーで、資格情報ストアから渡した値は、短くても伏せる
+    （以前は6文字未満の値を伏せず、止まった理由・ツールのエラー・
+    `mcp_rs_status`・監査ログに出えた）。`args`の、`--token=...`の`=`の
+    後ろと、名前が秘密らしいオプション（`--api-key`等）の次の引数も伏せる
+    （フォルダ等、ほかの引数は伏せない）
+  - `api_sites`の中継の答えを待つ間にツールの呼び出しが終わったとき、
+    止まった理由に、WordPressではなく、APIサイトへの要求と書く
+  - microCMSのプラグインは、APIの要求の答えを待つ間に、その呼び出しの
+    `notifications/cancelled`が届けば、待つのをやめる（以前はmcp-rsに
+    止められるまで待っていた）。遅れて届いた答えは読み捨てる
+  - `mcp-rs plugin add`で`${...}`のある値を足さなかったときの案内に、
+    `mcp-rs plugin keyring set`へ渡すプラグインの名前を書く
 - プラグインが止まったとき、なぜ止まったかを知らせる（#897）。以前は
   ログに「the plugin process exited」としか出ず、プラグインの標準エラーは
   infoでしか書かれないため、`log_level = "warn"`では原因が分からなかった

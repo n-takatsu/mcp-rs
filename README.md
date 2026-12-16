@@ -8,7 +8,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 [![Version](https://img.shields.io/badge/Version-v0.32.0-blue)](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.32.0)
 [![Rust](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FRedRing2020%2FRedRing%2Fdevelop%2Frust-toolchain.toml&query=%24.toolchain.channel&label=rust&logo=rust&color=orange)](rust-toolchain.toml)
-![Implementation](https://img.shields.io/badge/WordPress_Tools-32_Available-green)
+![Implementation](https://img.shields.io/badge/WordPress_Tools-56_Available-green)
 ![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-green)
 
 ## Overview
@@ -34,7 +34,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 - **Posts & Pages Management**: Create, read (full editable source), update, and delete posts and pages, with SEO metadata and scheduling; list revisions and restore one
 - **Blocks and Markdown**: Read a post as editor blocks and change one block without sending the whole body; write posts in Markdown, converted to editor blocks
-- **Bulk Replace**: Replace a text (an old URL, a product name) in many posts at once, after a dry run that shows each place
+- **Bulk Replace**: Replace a text (an old URL, a product name) in many posts at once, after a dry run that lists the posts to change with up to three places each (applying it also replaces the places not shown)
 - **Checking Before Publishing**: Get a draft's preview URL, check the title, description and image that social media will show (`check_social_preview`), and draft announcements for each platform (the `announce_post` prompt)
 - **Abilities API**: List and run the abilities that WordPress 6.9 and its plugins offer (`get_abilities`, `get_ability_result`, `run_ability`), such as reading and writing a post's SEO title, meta description and noindex with Yoast SEO, or Rank Math's SEO data. Abilities that change data run only when allowed in `abilities` in the config ([docs](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#abilities))
 - **Plugin REST APIs**: Read and change data through the REST API routes that plugins add (`get_rest_data`, `run_rest_request`), such as Redirection's redirects or Rank Math's SEO values. Only the namespaces and methods allowed in `rest_namespaces` in the config are used; by default none ([docs](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#plugin-rest-api))

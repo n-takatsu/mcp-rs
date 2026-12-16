@@ -1707,7 +1707,9 @@ impl WordPressHandler {
                 };
                 const FILTERS: [&str; 6] =
                     ["status", "categories", "tags", "author", "after", "before"];
-                let text = if apply {
+                // 保存に失敗した・結果の分からない記事があれば、`isError`にする
+                // （監査ログにも失敗として残す。#909）
+                let (text, is_error) = if apply {
                     if let Some(filter) = FILTERS.iter().find(|key| args.contains_key(**key)) {
                         return Err(McpError::InvalidParams(format!(
                             "{filter} is used only in the dry run; with apply true, the posts are the targets from the dry run"
@@ -1751,12 +1753,14 @@ impl WordPressHandler {
                         )
                         .await?;
                     }
-                    self.replace_in_posts_preview(&replacement, post_type, query)
-                        .await?
+                    let text = self
+                        .replace_in_posts_preview(&replacement, post_type, query)
+                        .await?;
+                    (text, false)
                 };
                 Ok(serde_json::json!({
                     "content": [{"type": "text", "text": text}],
-                    "isError": false
+                    "isError": is_error
                 }))
             }
             "compare_revisions" => {
@@ -2035,7 +2039,13 @@ impl WordPressHandler {
             "set_front_page" => {
                 let args = params.arguments.unwrap_or_default();
                 let page_id = positive_id_arg(&args, "page_id")?;
-                let posts_page_id = positive_id_arg(&args, "posts_page_id")?;
+                // `posts_page_id: 0`は、投稿の一覧のページの割り当てを外す
+                // （v0.32.0の`set_front_page_to_posts`と同じ。`show: "posts"`
+                // のときだけ使える。#909）
+                let posts_page_id = match args.get("posts_page_id") {
+                    Some(value) if value.as_u64() == Some(0) => Some(0),
+                    _ => positive_id_arg(&args, "posts_page_id")?,
+                };
                 // 固定ページ（`page_id`）か、最新の投稿（`show: "posts"`）か
                 // （#876。以前の`set_front_page_to_posts`をまとめた）。サイトの
                 // 表示を変えるので、どちらかを必ず選ばせる
@@ -2081,9 +2091,11 @@ impl WordPressHandler {
                     self.set_front_page_to_posts(posts_page_id).await?;
                     format!(
                         "Front page set to latest posts{}",
-                        posts_page_id
-                            .map(|id| format!(" (Posts page ID: {id})"))
-                            .unwrap_or_default()
+                        match posts_page_id {
+                            Some(0) => " (no posts page)".to_string(),
+                            Some(id) => format!(" (Posts page ID: {id})"),
+                            None => String::new(),
+                        }
                     )
                 };
                 Ok(serde_json::json!({
