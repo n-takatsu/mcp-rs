@@ -99,7 +99,7 @@ More for WordPress. Two things to check before updating: a plugin whose `env` ha
 
 - **✍️ Writing and editing**: Write the body in Markdown (`content_format`), change one block of a post, compare two versions, replace a text in many posts after a dry run, shrink images and convert them to WebP, and copy a post to another registered site. See [WordPress](docs/wordpress/)
 - **🔍 Before and after publishing**: Preview URLs, the title and image that social media will show, headings, broken internal links and images without alt text, and the page speed from Google PageSpeed Insights
-- **🧰 Running a site**: Sort many comments at once, read Site Health, find media that no post uses, search the site, and work with menus, reusable blocks and block patterns
+- **🧰 Running a site**: Sort many comments at once, read Site Health, list media that no post seems to use (candidates to check before deleting), search the site, and work with menus, reusable blocks and block patterns
 - **🧩 WordPress plugins**: Use the abilities (WordPress 6.9 and later) and the REST APIs that WordPress plugins add. Abilities that change data and REST namespaces work only when you allow them in the config
 - **🔌 APIs of other sites for mcp-rs plugins**: `api_sites` lets a plugin use an API such as microCMS without getting its key, and the repository has a [microCMS plugin](docs/plugins/#the-microcms-plugin) to build and use
 - **🔧 Fixes**: The reason a plugin stopped is shown in `mcp_rs_status`, a security update of `serde_json`, and fixes from the review of the changes since v0.32.0
