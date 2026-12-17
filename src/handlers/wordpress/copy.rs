@@ -189,6 +189,17 @@ impl Created {
     }
 }
 
+/// 上げる前に待機をやめた場合には、残存メディアの確認を案内しない
+fn stopped_rehosting(created: &Created, url: &str) -> String {
+    if created.unconfirmed_media.iter().any(|sent| sent == url) {
+        format!(
+            "{STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media"
+        )
+    } else {
+        STOPPED_WAITING.to_string()
+    }
+}
+
 /// 写す先に記事ができたかの確かめ方。既定の写しは下書きで、`get_posts`は
 /// `status`が無ければ公開済みだけを返すので、写したときの`post_type`・
 /// `status`を添える（PR #900のレビュー）
@@ -591,12 +602,8 @@ impl WordPressHandler {
                 crate::mcp::until_deadline_is_near(self.rehost_one(target, url, rehosted, created))
                     .await
             else {
-                // 送った後なら上がっているかもしれない。後で記事を作れなかった
-                // ときのエラーにも出す（PR #918のレビュー）
-                created.unconfirmed_media.push(url.to_string());
-                failed.push(format!(
-                    "{url} ({STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media)"
-                ));
+                let note = stopped_rehosting(created, url);
+                failed.push(format!("{url} ({note})"));
                 continue;
             };
             match result {
@@ -693,12 +700,10 @@ impl WordPressHandler {
             crate::mcp::until_deadline_is_near(self.rehost_one(target, &url, rehosted, created))
                 .await
         else {
-            if !rehosted.contains_key(&url) && !created.unconfirmed_media.contains(&url) {
-                created.unconfirmed_media.push(url.clone());
-            }
-            report.lines.push(format!(
-                "The featured image was not copied: {STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media"
-            ));
+            let note = stopped_rehosting(created, &url);
+            report
+                .lines
+                .push(format!("The featured image was not copied: {note}"));
             return None;
         };
         match result {
@@ -749,11 +754,13 @@ impl WordPressHandler {
             ));
         }
         let (bytes, filename, mime_type) = self.download_site_file(url).await?;
+        // 応答を待っている間に打ち切られても、記事作成のエラーに添える
+        created.unconfirmed_media.push(url.to_string());
         let media = match target.upload_media(&bytes, &filename, mime_type).await {
             Ok(media) => media,
             Err(error) => {
-                if outcome_unknown(&error) {
-                    created.unconfirmed_media.push(url.to_string());
+                if !outcome_unknown(&error) {
+                    created.unconfirmed_media.pop();
                 }
                 return Err(error);
             }
@@ -761,12 +768,12 @@ impl WordPressHandler {
         // IDが無ければ、上げ直せたとしない（PR #900のレビュー）。URLが無ければ
         // IDだけを覚え、本文は書き換えない（アイキャッチには、そのIDを使う）
         let Some(id) = media.id.filter(|id| *id > 0) else {
-            created.unconfirmed_media.push(url.to_string());
             return Err(McpError::ExternalApi(
                 "the target site answered without the media ID; it may have been uploaded"
                     .to_string(),
             ));
         };
+        created.unconfirmed_media.pop();
         created.media.push(id);
         let new_url = media.source_url.filter(|u| !u.is_empty());
         rehosted.insert(url.to_string(), (id, new_url));
@@ -1505,9 +1512,61 @@ mod tests {
             error.contains("Media uploaded to 'production' for this copy were kept: IDs 50"),
             "{error}"
         );
+        assert!(!error.contains("without a confirmed ID"), "{error}");
         // 下書きも見つかるよう、写したときのpost_type・statusを添える
         assert!(
             error.contains("get_posts with site 'production', post_type 'post' and status 'draft'"),
+            "{error}"
+        );
+    }
+
+    /// アップロードの応答を待つのをやめても、記事作成エラーに確認先を添える
+    #[tokio::test]
+    async fn test_cancelled_upload_is_reported_with_post_error() {
+        let source = source_site().await;
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().route(
+            "/wp-json/wp/v2/media",
+            axum::routing::post({
+                let received = received.clone();
+                move |_: axum::body::Bytes| {
+                    let received = received.clone();
+                    async move {
+                        received.notify_one();
+                        std::future::pending::<axum::http::StatusCode>().await
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = with_credentials(handler_for_local_server(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let url = format!("{}/wp-content/uploads/feat.gif", source.base_url);
+        let mut created = Created::default();
+        let mut rehosted = Rehosted::new();
+        tokio::select! {
+            () = received.notified() => {}
+            result = source.rehost_one(&target, &url, &mut rehosted, &mut created) => {
+                panic!("upload completed before cancellation: {result:?}");
+            }
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("upload did not reach target"),
+        }
+        server.abort();
+
+        let error = created
+            .error(
+                McpError::ExternalApi("post failed".into()),
+                "production",
+                &options(),
+            )
+            .to_string();
+        assert!(error.contains("post failed"), "{error}");
+        assert!(
+            error.contains("1 image(s) may also have been uploaded to 'production' without a confirmed ID: check with get_media"),
             "{error}"
         );
     }

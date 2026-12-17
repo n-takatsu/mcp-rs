@@ -790,18 +790,15 @@ fn ws_request_error(id: Option<&Value>, code: i32, message: &str) -> Option<Mess
     Some(Message::Text(body.to_string().into()))
 }
 
-/// `/ws`の要求が期限までに終わらなかったときのエラー（#774）
-/// `/ws`の要求を、期限を過ぎたので止めたときのエラー（#916）。チャンネル
-/// 経由と違い、処理は続かない
+/// `/ws`の要求の応答を期限までに作れなかったときのエラー（#916）
 fn ws_stopped_error(id: Option<&Value>) -> Option<Message> {
     ws_request_error(id, -32001, REQUEST_STOPPED_MESSAGE)
 }
 
-/// `with_request_handler`の要求を、期限を過ぎたので止めたときのエラーの文
-/// （#916）
+/// `with_request_handler`の応答の待機が期限切れになったときのエラーの文（#916）
 /// 別のタスクで最後まで続く処理（記事の複製）もあるので、止めたとは言い
 /// 切らない（PR #918のレビュー）
-const REQUEST_STOPPED_MESSAGE: &str = "Request timed out: mcp-rs stopped waiting for it and stopped it, except for work that finishes on its own (such as copying a post between sites). Changes made before then are kept, and a change in progress may or may not have been made. Check the result before trying again";
+const REQUEST_STOPPED_MESSAGE: &str = "Request timed out: mcp-rs stopped waiting for the result. Some work, such as copying a post between sites, can continue after the timeout. Changes already made are kept, and a change in progress may or may not have been made. Check the result before trying again";
 
 fn ws_timeout_error(id: Option<&Value>) -> Option<Message> {
     ws_request_error(
@@ -4540,11 +4537,11 @@ async fn respond_with_request_handler(
         }
         None => {
             warn!(
-                "JSON-RPC request did not finish within {} seconds; stopped waiting for it",
+                "JSON-RPC response deadline reached after {} seconds; stopped waiting for the result",
                 limit.as_secs()
             );
             state.stats.lock().total_errors += 1;
-            // 止めたことを本文に書く（#916。以前は本文の無い408）。通知には
+            // 待機をやめたことを本文に書く（#916。以前は本文の無い408）。通知には
             // 応答しないので、本文を付けない（PR #918のレビュー）
             let request = serde_json::from_str::<Value>(request_str).ok();
             if request
@@ -4712,7 +4709,7 @@ impl MessageHandler for JsonRpcWsHandler {
                 }
                 None => {
                     warn!(
-                        "WebSocket JSON-RPC request did not finish within {} seconds; stopped waiting for it",
+                        "WebSocket JSON-RPC response deadline reached after {} seconds; stopped waiting for the result",
                         limit.as_secs()
                     );
                     self.stats.lock().total_errors += 1;
@@ -9102,7 +9099,7 @@ mod tests {
     }
 
     /// `/mcp`の要求は、`response_timeout_secs`を期限としてツールに伝え、
-    /// 過ぎたら止めて、止めたことを書いた408を返す（#916。以前は期限が
+    /// 過ぎたら待機をやめたことを書いた408を返す（#916。以前は期限が
     /// 120秒に決まっていて、本文の無い408だった）
     #[tokio::test]
     async fn test_request_handler_timeout_is_configurable_and_explained() {
