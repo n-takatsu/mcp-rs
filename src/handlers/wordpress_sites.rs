@@ -156,7 +156,10 @@ impl WordPressSites {
                 .await;
             result
         };
-        // 監査ログに書く呼び出し元は、タスクをまたいで引き継ぐ
+        // 監査ログに書く呼び出し元と、要求の期限（#916）は、タスクをまたいで
+        // 引き継ぐ。HTTPの期限を過ぎて応答を待つのをやめても、複製は最後まで
+        // 続く（途中で止めると、作ったものが分からなくなる）
+        let task = crate::mcp::carry_call_deadline(task);
         let handle = match crate::mcp::current_caller() {
             Some(caller) => tokio::spawn(crate::mcp::with_caller(caller, task)),
             None => tokio::spawn(task),

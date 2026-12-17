@@ -1286,6 +1286,13 @@ pub struct HttpTransportConfig {
     /// the limit (and the pings). Defaults to 300.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub websocket_idle_timeout_seconds: Option<u64>,
+    /// Time limit in seconds for answering one request over `/mcp` and `/ws`
+    /// (#916). When it passes, the request is stopped where it is and the
+    /// client gets 408 (`/ws`: error `-32001`). Tools that change items one
+    /// after another (such as `update_comments`) stop before it and return
+    /// the results so far. Between 1 and 86400. Defaults to 120.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_timeout_seconds: Option<u64>,
     /// Start even when listening on a non-loopback address without any
     /// authentication (API keys, OAuth, or mTLS), #540. Only for
     /// deployments where something in front of mcp-rs authenticates
@@ -2803,6 +2810,7 @@ impl McpConfig {
                     request_timeout_seconds: None,
                     max_connections: None,
                     websocket_idle_timeout_seconds: None,
+                    response_timeout_seconds: None,
                     allow_unauthenticated_external: None,
                 }),
             },
@@ -3055,6 +3063,7 @@ impl McpConfig {
                 allowed_origins: http.allowed_origins.clone().unwrap_or_default(),
                 max_connections: http.max_connections.filter(|n| *n > 0).unwrap_or(1024),
                 websocket_idle_timeout_secs: http.websocket_idle_timeout_seconds.unwrap_or(300),
+                response_timeout_secs: http.response_timeout_seconds.unwrap_or(120),
                 allow_unauthenticated_external: http
                     .allow_unauthenticated_external
                     .unwrap_or(false),

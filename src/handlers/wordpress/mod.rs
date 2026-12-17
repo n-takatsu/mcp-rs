@@ -343,6 +343,13 @@ fn is_loggable_pattern_name(name: &str) -> bool {
 /// 対象の形をしていない値の、監査ログでの書き方
 const NOT_A_TARGET: &str = "(not a target)";
 
+/// 一括の処理を、要求の期限の前に止めたときの文（#916）
+const STOPPED_BEFORE_LIMIT: &str =
+    "Stopped before the time limit of the request (response_timeout_seconds in the HTTP settings).";
+
+/// 1つの項目の途中で、要求の期限の前に待つのをやめたときの文（#916）
+const STOPPED_WAITING: &str = "stopped waiting for WordPress before the time limit of the request";
+
 #[derive(Clone)]
 pub struct WordPressHandler {
     client: Client,

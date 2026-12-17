@@ -576,12 +576,27 @@ impl WordPressHandler {
         urls.dedup();
         let mut failed = Vec::new();
         let mut skipped = 0;
+        // 要求の期限が近く、上げ直さなかった画像（#916）。記事を作る時間を残す
+        let mut not_tried = 0;
         for (index, url) in urls.iter().enumerate() {
             if index >= MAX_COPIED_IMAGES {
                 skipped += 1;
                 continue;
             }
-            match self.rehost_one(target, url, rehosted, created).await {
+            if crate::mcp::deadline_is_near() {
+                not_tried += 1;
+                continue;
+            }
+            let Ok(result) =
+                crate::mcp::until_deadline_is_near(self.rehost_one(target, url, rehosted, created))
+                    .await
+            else {
+                failed.push(format!(
+                    "{url} ({STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media)"
+                ));
+                continue;
+            };
+            match result {
                 Ok(id) if rehosted.get(*url).is_some_and(|(_, u)| u.is_none()) => failed.push(
                     format!("{url} (the target site answered without the file URL of media {id})"),
                 ),
@@ -604,6 +619,11 @@ impl WordPressHandler {
         if skipped > 0 {
             report.lines.push(format!(
                 "Only the first {MAX_COPIED_IMAGES} images were uploaded again; {skipped} kept the source URL"
+            ));
+        }
+        if not_tried > 0 {
+            report.lines.push(format!(
+                "{STOPPED_BEFORE_LIMIT} Images not uploaded again (they kept the source URL): {not_tried}"
             ));
         }
 
@@ -644,6 +664,13 @@ impl WordPressHandler {
         created: &mut Created,
         report: &mut CopyReport,
     ) -> Option<u64> {
+        // 要求の期限が近ければ写さない。記事を作る時間を残す（#916）
+        if crate::mcp::deadline_is_near() {
+            report.lines.push(format!(
+                "The featured image was not copied: {STOPPED_BEFORE_LIMIT}"
+            ));
+            return None;
+        }
         let media = match self.get_media_item(media_id).await {
             Ok(media) => media,
             Err(e) => {
@@ -659,7 +686,16 @@ impl WordPressHandler {
                 .push("The featured image was not copied: it has no file URL".to_string());
             return None;
         };
-        match self.rehost_one(target, &url, rehosted, created).await {
+        let Ok(result) =
+            crate::mcp::until_deadline_is_near(self.rehost_one(target, &url, rehosted, created))
+                .await
+        else {
+            report.lines.push(format!(
+                "The featured image was not copied: {STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media"
+            ));
+            return None;
+        };
+        match result {
             Ok(new_id) => {
                 // 本文の画像として上げ直したものを使うときも、代替テキストを写す
                 // （本文の画像の上げ直しでは、送らない。PR #900のレビュー）
@@ -1176,6 +1212,51 @@ mod tests {
         assert!(!requests
             .iter()
             .any(|(request, _)| request.starts_with("POST /wp-json/wp/v2/categories")));
+    }
+
+    /// 要求の期限が近ければ、画像を上げ直さずに記事を作る（#916）
+    #[tokio::test]
+    async fn test_copy_near_the_deadline_keeps_the_source_images() {
+        let source = source_site().await;
+        let (target_base, captured) = spawn_routing_capturing_server(target_routes("[]")).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let report = crate::mcp::with_call_deadline(
+            Duration::ZERO,
+            source.copy_post_to(&target, "staging", "production", &options()),
+        )
+        .await
+        .unwrap();
+        let text = report.lines.join("\n");
+        assert_eq!(report.new_post_id, Some(7), "{text}");
+        assert!(
+            text.contains(&format!(
+                "{STOPPED_BEFORE_LIMIT} Images not uploaded again (they kept the source URL): 1"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "The featured image was not copied: {STOPPED_BEFORE_LIMIT}"
+            )),
+            "{text}"
+        );
+        let requests = captured.lock().await;
+        assert!(
+            !requests
+                .iter()
+                .any(|(request, _)| request.starts_with("POST /wp-json/wp/v2/media")),
+            "{requests:?}"
+        );
+        let (_, body) = requests
+            .iter()
+            .find(|(request, _)| request == "POST /wp-json/wp/v2/posts")
+            .expect("the post should be created");
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(
+            body.get("featured_media").is_none_or(|m| m.is_null()),
+            "{body}"
+        );
     }
 
     /// プラグインが足した状態の記事も、写しがあるかの確かめで探す（#910）

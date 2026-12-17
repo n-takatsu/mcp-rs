@@ -407,7 +407,9 @@ impl WordPressHandler {
 
     /// 置き換える。確かめた後に変わった記事は飛ばす。記事ごとに保存する
     /// ので、途中で失敗しても、それまでの記事は置き換わっている。返す
-    /// `bool`は、保存に失敗した（保存したか分からない）記事があったか（#909）
+    /// `bool`は、保存に失敗した（保存したか分からない）記事があったか（#909）。
+    /// 要求の期限が近づいたら、残りの記事を始めずに止め、それも`true`にする
+    /// （#916）
     pub(super) async fn replace_in_posts_apply(
         &self,
         replacement: &Replacement,
@@ -426,8 +428,21 @@ impl WordPressHandler {
         // 保存の応答が得られなかった記事。WordPressが保存したかは分からない
         let mut unknown: Vec<String> = Vec::new();
         let mut places = 0;
-        for (post_id, expected_version) in targets {
-            let (post, source) = match self.read_post_source(*post_id, post_type).await {
+        // 期限の前に止めて、始めなかった記事（#916）
+        let mut not_tried: &[(u64, String)] = &[];
+        for (index, (post_id, expected_version)) in targets.iter().enumerate() {
+            if crate::mcp::deadline_is_near() {
+                not_tried = &targets[index..];
+                break;
+            }
+            let Ok(read) =
+                crate::mcp::before_deadline(self.read_post_source(*post_id, post_type)).await
+            else {
+                // 読む途中で止めた。まだ何も変えていない
+                not_tried = &targets[index..];
+                break;
+            };
+            let (post, source) = match read {
                 Ok(read) => read,
                 Err(e) => {
                     skipped.push(format!("ID {post_id}: could not be read ({e})"));
@@ -472,7 +487,15 @@ impl WordPressHandler {
             );
             // 再送しない。再送を待つ間にほかの人が保存した内容を、確かめた
             // 時点の内容で上書きしないように（update_post_blockと同じ）
-            match self.execute_request_once::<WordPressPost>(request).await {
+            let Ok(saved) =
+                crate::mcp::before_deadline(self.execute_request_once::<WordPressPost>(request))
+                    .await
+            else {
+                unknown.push(format!("ID {post_id}: {STOPPED_WAITING}"));
+                not_tried = &targets[index + 1..];
+                break;
+            };
+            match saved {
                 Ok(saved) => {
                     places += count;
                     let adjusted = saved
@@ -515,7 +538,18 @@ impl WordPressHandler {
                 unknown.join("\n")
             ));
         }
-        Ok((text, !unknown.is_empty()))
+        if !not_tried.is_empty() {
+            let rest: Vec<serde_json::Value> = not_tried
+                .iter()
+                .map(|(id, version)| serde_json::json!({"post_id": id, "version": version}))
+                .collect();
+            text.push_str(&format!(
+                "\n{STOPPED_BEFORE_LIMIT} Not tried: {} posts. To go on, call replace_in_posts again with the same arguments and these targets:\n{}",
+                not_tried.len(),
+                serde_json::Value::Array(rest)
+            ));
+        }
+        Ok((text, !unknown.is_empty() || !not_tried.is_empty()))
     }
 }
 
@@ -808,6 +842,45 @@ mod tests {
             sent,
             serde_json::json!({"content": "<!-- wp:paragraph -->\n<p>See new.example and new.example.</p>\n<!-- /wp:paragraph -->"})
         );
+    }
+
+    /// 要求の期限が近ければ、残りの記事を始めずに止め、続けるための`targets`を
+    /// 返す（#916）
+    #[tokio::test]
+    async fn test_replace_in_posts_stops_before_the_deadline() {
+        let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let replacement = Replacement::parse(&args(
+            serde_json::json!({"find": "old.example", "replace": "new.example"}),
+        ))
+        .unwrap();
+        let targets = [(1, "v1".to_string()), (2, "v2".to_string())];
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::ZERO,
+            handler_for_local_server(base).replace_in_posts_apply(
+                &replacement,
+                "post",
+                &replacement.plan(),
+                &targets,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(is_error);
+        assert!(
+            text.starts_with("Replaced 'old.example' with 'new.example' in 0 of 2 posts"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "{STOPPED_BEFORE_LIMIT} Not tried: 2 posts. To go on, call replace_in_posts again with the same arguments and these targets:\n[{{\"post_id\":1,\"version\":\"v1\"}},{{\"post_id\":2,\"version\":\"v2\"}}]"
+            )),
+            "{text}"
+        );
+        assert!(!captured
+            .lock()
+            .await
+            .iter()
+            .any(|(request, _)| request.contains("/posts/")),);
     }
 
     /// 保存に失敗した記事があれば、`isError`にする（監査ログにも失敗として
