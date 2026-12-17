@@ -21,9 +21,11 @@ struct CallDeadline {
 }
 
 impl CallDeadline {
-    /// 結果を書いて返すために残す時間。期限の長さの1/10で、5秒まで
+    /// 結果を書いて返すために残す時間。期限の長さの1/10で、10秒まで。監査
+    /// ログのファイルのロックを待つ時間（5秒）より長くとる（PR #918の
+    /// レビュー）
     fn reserve(&self) -> Duration {
-        (self.limit / 10).min(Duration::from_secs(5))
+        (self.limit / 10).min(Duration::from_secs(10))
     }
 
     /// 項目の処理を打ち切る時刻
@@ -139,8 +141,8 @@ mod tests {
             let started = Instant::now();
             let result = before_deadline(tokio::time::sleep(Duration::from_secs(300))).await;
             assert_eq!(result, Err(DeadlineReached));
-            // 5秒を残して止める
-            assert_eq!(started.elapsed(), Duration::from_secs(115));
+            // 10秒を残して止める
+            assert_eq!(started.elapsed(), Duration::from_secs(110));
         })
         .await;
         with_call_deadline(Duration::from_secs(10), async {

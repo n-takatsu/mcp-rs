@@ -193,7 +193,7 @@ impl Created {
 fn stopped_rehosting(created: &Created, url: &str) -> String {
     if created.unconfirmed_media.iter().any(|sent| sent == url) {
         format!(
-            "{STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media"
+            "{STOPPED_WAITING}; the target site may have the uploaded file: check it with get_media on the target site"
         )
     } else {
         STOPPED_WAITING.to_string()
