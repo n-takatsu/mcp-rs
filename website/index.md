@@ -95,7 +95,7 @@ See [Database Integration](docs/database/) for the settings.
 
 ## ✅ Recently Completed (v0.33.0)
 
-More for WordPress. Two things to check before updating: a plugin whose `env` has a `${...}` value no longer starts (move API keys to the OS credential store), and WordPress tools that did the same thing were merged (the old names still work in v0.33.0 and will be removed in the next version). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.33.0) before updating.
+More for WordPress. Two things to check before updating: a plugin whose `env` has a `${...}` value no longer starts (move API keys to the OS credential store), and WordPress tools that did the same thing were merged (the old names still work in v0.33.0 and are removed in v0.34.0). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.33.0) before updating.
 
 - **✍️ Writing and editing**: Write the body in Markdown (`content_format`), change one block of a post, compare two versions, replace a text in many posts after a dry run, shrink images and convert them to WebP, and copy a post to another registered site. See [WordPress](docs/wordpress/)
 - **🔍 Before and after publishing**: Preview URLs, the title and image that social media will show, headings, broken internal links and images without alt text, and the page speed from Google PageSpeed Insights
