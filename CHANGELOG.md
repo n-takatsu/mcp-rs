@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- HTTPモード（`/mcp`・`/ws`）で、要求1件を処理する時間の上限を
+  `[transport.http]`の`response_timeout_seconds`で変えられるようにした（#916）。
+  既定は今までどおり120秒（1〜86400）
+- 項目を1つずつ順に変えるツール（`update_comments`、`apply`の
+  `replace_in_posts`、メニューの並べ替え）は、HTTPモードで要求の上限が近づくと、
+  次の項目を始めずに止め、そこまでの結果と、始めなかった項目を返す（#916）。
+  以前は上限を過ぎると408だけが返り、どこまで変わったかが分からなかった。
+  `replace_in_posts`は、続けるための`targets`を返す。`copy_post_between_sites`は、
+  残りの画像を上げ直さずに元のURLのまま記事を作る。読み取りだけのツールは
+  早めに止めない。STDIOには上限が無いので、今までどおり
+- ライブラリとして使う場合: 要求の期限をツールに伝える
+  `crate::mcp::with_call_deadline`・`call_deadline`・`deadline_is_near`・
+  `before_deadline`・`until_deadline_is_near`・`carry_call_deadline`を足した
+  （#916）
 - `mcp-rs check`が、HTTPモードのAPIキーの`tools`・OAuthの`scope_tools`に残った、
   なくしたツールの名前（下の「Removed」）を、どのキー・スコープかと、代わりの
   名前と合わせて警告する（#914）。`*`のある項目（`*_tag`等）は、代わりの
@@ -34,6 +48,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- HTTPモードで、要求が上限を過ぎたときの408に、応答の待機をやめたことを
+  示すJSON-RPCエラー（`-32001`、要求の`id`付き。通知には付けない）を付けた
+  （#916。以前は本文が無かった）。`/ws`も同じ文を返し、記事の複製のように
+  待機が終わっても続く処理があることを伝える（`with_request_handler`を
+  使う場合。本体はいつも使う）
+- **互換性のない変更（ライブラリ）**: `HttpConfig`に`response_timeout_secs`
+  （既定120）を、`HttpTransportConfig`に`response_timeout_seconds`を足した
+  （#916）。構造体の式で作っているなら、`HttpConfig`は
+  `..HttpConfig::default()`で、`HttpTransportConfig`は`None`で補う
 - `create_menu_item`の`destructiveHint`を`true`にした。`position`を渡すと、
   ほかの項目の順も書き換えるため（#910）
 - ライブラリとして使う場合: `StatusInfo`に`handler_failures`（使えない組み込みの

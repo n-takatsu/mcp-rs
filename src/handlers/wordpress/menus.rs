@@ -456,21 +456,43 @@ impl WordPressHandler {
         Ok((item, menu_id))
     }
 
-    /// 項目の親・順を書き換える。途中で失敗したら、どこまで変えたかを言う
+    /// 項目の親・順を書き換える。途中で失敗したら、どこまで変えたかを言う。
+    /// 要求の期限が近づいたら、残りを始めずに止める（#916）
     async fn apply_menu_order(&self, changes: &[MenuOrderChange]) -> Result<(), McpError> {
         for (done, change) in changes.iter().enumerate() {
+            let id = change.id;
+            if crate::mcp::deadline_is_near() {
+                let state = if done == 0 {
+                    "The menu's order was not changed".to_string()
+                } else {
+                    format!(
+                        "The menu's order is now partly changed: {done} of {} changes were confirmed, and the rest were not tried. Check it with get_menu_items",
+                        changes.len()
+                    )
+                };
+                return Err(McpError::ExternalApi(format!(
+                    "{STOPPED_BEFORE_LIMIT} {state}"
+                )));
+            }
             let body = serde_json::json!({
                 "parent": change.parent,
                 "menu_order": change.menu_order,
             });
-            let url = self.menu_url(&format!("menu-items/{}", change.id));
-            let result: Result<serde_json::Value, McpError> = self
-                .execute_request_with_retry(self.authed(self.client.post(&url).json(&body)))
-                .await;
+            let url = self.menu_url(&format!("menu-items/{id}"));
+            let Ok(result) =
+                crate::mcp::before_deadline(self.execute_request_with_retry::<serde_json::Value>(
+                    self.authed(self.client.post(&url).json(&body)),
+                ))
+                .await
+            else {
+                return Err(McpError::ExternalApi(format!(
+                    "{STOPPED_BEFORE_LIMIT} {done} of {} changes to the menu's order were confirmed, whether menu item ID {id} was changed is not known ({STOPPED_WAITING}), and the rest were not tried. Check it with get_menu_items",
+                    changes.len()
+                )));
+            };
             if let Err(error) = result {
                 // WordPressが断ったのか、変えたかもしれないのかを分ける（#910）
                 let refused = was_refused(&error);
-                let id = change.id;
                 let state = match (refused, done) {
                     (true, 0) => format!(
                         "WordPress refused the change to menu item ID {id}, so the menu's order was not changed"
@@ -1023,6 +1045,41 @@ mod tests {
             assert!(error.contains("1 of 2 changes"), "{error}");
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    /// 要求の期限が近ければ、残りの並べ替えを始めずに止める（#916）
+    #[tokio::test]
+    async fn test_menu_order_stops_before_the_deadline() {
+        let changes = [change(10, 0, 2), change(11, 0, 1)];
+        let (base_url, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let error = crate::mcp::with_call_deadline(
+            Duration::ZERO,
+            handler_for_local_server(base_url).apply_menu_order(&changes),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            error,
+            format!("External API error: {STOPPED_BEFORE_LIMIT} The menu's order was not changed")
+        );
+        assert!(captured.lock().await.is_empty());
+
+        // 応答が来ないまま期限が近づいた
+        let (base_url, _) = spawn_silent_server().await;
+        let error = crate::mcp::with_call_deadline(
+            Duration::from_secs(1),
+            handler_with_timeout(base_url, Duration::from_secs(30)).apply_menu_order(&changes),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("0 of 2 changes"), "{error}");
+        assert!(
+            error.contains("whether menu item ID 10 was changed is not known"),
+            "{error}"
+        );
+        assert!(error.contains("the rest were not tried"), "{error}");
     }
 
     /// 削除の前の並べ替えが、どこで失敗しても、やり直した後の順は同じ（#910）

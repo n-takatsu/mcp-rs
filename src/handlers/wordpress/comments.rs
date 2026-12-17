@@ -234,12 +234,28 @@ impl WordPressHandler {
     }
 
     /// `update_comments`（#814）。1件ずつ順に変え、失敗しても残りを続ける。
-    /// どれかが失敗したら、結果を`isError`にする（成功したものも書く）
+    /// どれかが失敗したら、結果を`isError`にする（成功したものも書く）。
+    /// 要求の期限が近づいたら、残りを始めずに止める（#916）
     pub(super) async fn update_comments_text(&self, changes: &[(u64, String)]) -> (String, bool) {
         let mut lines = Vec::new();
         let (mut failed, mut unknown) = (0, 0);
-        for (id, status) in changes {
-            match self.update_comment(*id, Some(status), None).await {
+        let mut not_tried: &[(u64, String)] = &[];
+        for (index, (id, status)) in changes.iter().enumerate() {
+            if crate::mcp::deadline_is_near() {
+                not_tried = &changes[index..];
+                break;
+            }
+            let Ok(result) =
+                crate::mcp::before_deadline(self.update_comment(*id, Some(status), None)).await
+            else {
+                unknown += 1;
+                lines.push(format!(
+                    "- ID {id}: may or may not have changed to {status}: {STOPPED_WAITING}"
+                ));
+                not_tried = &changes[index + 1..];
+                break;
+            };
+            match result {
                 // 成功の応答でも、求めた状態になったかを確かめる（#910）
                 Ok(comment) => match comment.status.as_deref() {
                     Some(now) if now == saved_comment_status(status) => {
@@ -273,8 +289,8 @@ impl WordPressHandler {
                 }
             }
         }
-        let changed = changes.len() - failed - unknown;
-        let head = if failed == 0 && unknown == 0 {
+        let changed = changes.len() - failed - unknown - not_tried.len();
+        let head = if failed == 0 && unknown == 0 && not_tried.is_empty() {
             format!("Changed {} comments:", changes.len())
         } else {
             let unknown_note = if unknown > 0 {
@@ -282,15 +298,28 @@ impl WordPressHandler {
             } else {
                 String::new()
             };
+            let not_tried_note = if not_tried.is_empty() {
+                String::new()
+            } else {
+                format!("; {} not tried", not_tried.len())
+            };
             format!(
-                "Changed {changed} of {} comments; {failed} failed{unknown_note} (check them with get_comments before trying again):",
+                "Changed {changed} of {} comments; {failed} failed{unknown_note}{not_tried_note} (check them with get_comments before trying again):",
                 changes.len()
             )
         };
-        (
-            format!("{head}\n{}", lines.join("\n")),
-            failed > 0 || unknown > 0,
-        )
+        let mut text = format!("{head}\n{}", lines.join("\n"));
+        if !not_tried.is_empty() {
+            let rest: Vec<String> = not_tried
+                .iter()
+                .map(|(id, status)| format!("ID {id} ({status})"))
+                .collect();
+            text.push_str(&format!(
+                "\n{STOPPED_BEFORE_LIMIT} Not tried: {}. Call update_comments again with them",
+                rest.join(", ")
+            ));
+        }
+        (text, failed > 0 || unknown > 0 || !not_tried.is_empty())
     }
 
     /// コメントを消す（#639）。`force`が偽ならゴミ箱へ
@@ -434,6 +463,47 @@ X-WP-TotalPages: 1",
                 r#"POST /wp-json/wp/v2/comments/3 {"status":"spam"}"#,
             ]
         );
+    }
+
+    /// 要求の期限が近ければ、残りを始めずに止め、始めなかったIDを返す（#916）
+    #[tokio::test]
+    async fn test_update_comments_stops_before_the_deadline() {
+        let changes = [(1, "approve".to_string()), (2, "spam".to_string())];
+        let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::ZERO,
+            handler_for_local_server(base).update_comments_text(&changes),
+        )
+        .await;
+        assert!(is_error);
+        assert!(
+            text.starts_with("Changed 0 of 2 comments; 0 failed; 2 not tried"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "{STOPPED_BEFORE_LIMIT} Not tried: ID 1 (approve), ID 2 (spam). Call update_comments again with them"
+            )),
+            "{text}"
+        );
+        assert!(captured.lock().await.is_empty());
+
+        // 応答が来ないまま期限が近づいた: 送ったものは分からない、残りは始めない
+        let (base, count) = spawn_silent_server().await;
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::from_secs(1),
+            handler_with_timeout(base, Duration::from_secs(30)).update_comments_text(&changes),
+        )
+        .await;
+        assert!(is_error);
+        assert!(
+            text.contains(&format!(
+                "- ID 1: may or may not have changed to approve: {STOPPED_WAITING}"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("Not tried: ID 2 (spam)."), "{text}");
+        assert_eq!(request_count(&count), 1);
     }
 
     /// 成功の応答でも、求めた状態と違えば、変えたと数えない（#910）

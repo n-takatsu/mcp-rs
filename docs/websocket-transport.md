@@ -20,6 +20,7 @@ transport_type = "http"
 enable_websocket_upgrade = true
 # websocket_max_connections = 1000       # more upgrades get 503
 # websocket_idle_timeout_seconds = 300   # close when the client answers nothing for this long
+# response_timeout_seconds = 120         # stop a request that takes longer; it gets error -32001
 ```
 
 In library code:
