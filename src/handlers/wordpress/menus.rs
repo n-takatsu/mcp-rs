@@ -243,44 +243,55 @@ pub(super) fn move_menu_item(
 /// 番号が木の順と合っていれば（ふつうはそう）、子の親だけを変え、番号は
 /// 変えない。最後の子から繰り上げるので、途中で失敗しても、どの時点でも
 /// 木の順と番号が合い、やり直すと同じ順になる（PR #890のレビュー）。
-/// 合っていなければ、番号を振り直す
+///
+/// 合っていなければ、先に、合わなくなる項目から後ろの番号を振り直す。消す
+/// 項目が残っている間の順でも比べる（#910。以前は消した後の順だけを見て
+/// いたので、子が親より小さい番号のとき、途中の失敗の後のやり直しで、子の
+/// 順が入れ替わった）。今の一番大きい番号より大きい番号を、後ろの項目から
+/// 付けるので、振り直しの途中で失敗しても、順は変わらない
 pub(super) fn remove_menu_item(
     items: &[MenuItem],
     id: u64,
 ) -> Result<Vec<MenuOrderChange>, McpError> {
-    let mut children = children_map(items);
+    let children = children_map(items);
     check_tree(items, &children)?;
-    let kids = children.remove(&id).unwrap_or_default();
-    for siblings in children.values_mut() {
-        if let Some(index) = siblings.iter().position(|&kid| kid == id) {
-            siblings.splice(index..=index, kids.iter().copied());
-            break;
+    let kids = children.get(&id).cloned().unwrap_or_default();
+    // 動かす子が無ければ、番号も変えない
+    if kids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut orders: HashMap<u64, u64> = items
+        .iter()
+        .map(|item| (item.id, item.menu_order))
+        .collect();
+    let order = |orders: &HashMap<u64, u64>, id: u64| orders.get(&id).copied().unwrap_or(0);
+    let flat = flatten(&children);
+    let mut changes = Vec::new();
+    if let Some(index) = flat
+        .windows(2)
+        .position(|pair| order(&orders, pair[0].0) >= order(&orders, pair[1].0))
+    {
+        let base = orders.values().copied().max().unwrap_or(0) + 1;
+        for (offset, (item, parent, _)) in flat[index + 1..].iter().enumerate().rev() {
+            let menu_order = base + offset as u64;
+            orders.insert(*item, menu_order);
+            changes.push(MenuOrderChange {
+                id: *item,
+                parent: *parent,
+                menu_order,
+            });
         }
     }
-    let remaining: Vec<MenuItem> = items.iter().filter(|item| item.id != id).cloned().collect();
-    let order = |id: u64| {
-        remaining
-            .iter()
-            .find(|item| item.id == id)
-            .map_or(0, |item| item.menu_order)
-    };
-    let flat = flatten(&children);
-    let order_kept = flat
-        .windows(2)
-        .all(|pair| order(pair[0].0) < order(pair[1].0));
-    if !order_kept {
-        return Ok(changes_after(&remaining, &children));
-    }
-    Ok(flat
-        .into_iter()
-        .filter(|(kid, _, _)| kids.contains(kid))
-        .rev()
-        .map(|(kid, parent, _)| MenuOrderChange {
-            id: kid,
-            parent,
-            menu_order: order(kid),
-        })
-        .collect())
+    let new_parent = flat
+        .iter()
+        .find(|(item, _, _)| *item == id)
+        .map_or(0, |(_, parent, _)| *parent);
+    changes.extend(kids.iter().rev().map(|kid| MenuOrderChange {
+        id: *kid,
+        parent: new_parent,
+        menu_order: order(&orders, *kid),
+    }));
+    Ok(changes)
 }
 
 /// 項目のリンク先
@@ -383,11 +394,11 @@ fn explain_menu_error(error: McpError) -> McpError {
     }
 }
 
-/// 削除が、WordPressに届かなかったか、WordPressが断ったか（項目は残って
-/// いる）。4xxの応答と、接続できなかったときだけ。送った後で応答が失われた
+/// 変更・削除が、WordPressに届かなかったか、WordPressが断ったか（項目は
+/// 元のまま）。4xxの応答と、接続できなかったときだけ。送った後で応答が失われた
 /// ときと、5xx（処理した後のこともある）は、消えたかどうかが分からない
 /// （PR #890のレビュー）
-fn delete_was_refused(error: &McpError) -> bool {
+fn was_refused(error: &McpError) -> bool {
     match error {
         McpError::ExternalApi(message) => message.starts_with("WordPress API error 4"),
         McpError::Http(error) => error.is_connect(),
@@ -457,10 +468,25 @@ impl WordPressHandler {
                 .execute_request_with_retry(self.authed(self.client.post(&url).json(&body)))
                 .await;
             if let Err(error) = result {
+                // WordPressが断ったのか、変えたかもしれないのかを分ける（#910）
+                let refused = was_refused(&error);
+                let id = change.id;
+                let state = match (refused, done) {
+                    (true, 0) => format!(
+                        "WordPress refused the change to menu item ID {id}, so the menu's order was not changed"
+                    ),
+                    (true, _) => format!(
+                        "The menu's order is now partly changed: {done} of {} changes were confirmed, and WordPress refused the one to menu item ID {id}. Check it with get_menu_items",
+                        changes.len()
+                    ),
+                    (false, _) => format!(
+                        "{done} of {} changes to the menu's order were confirmed, and whether menu item ID {id} was changed is not known. Check it with get_menu_items",
+                        changes.len()
+                    ),
+                };
                 return Err(McpError::ExternalApi(format!(
-                    "{}. The menu's order is now partly changed ({done} of {} items moved): check it with get_menu_items",
-                    explain_menu_error(error),
-                    changes.len()
+                    "{}. {state}",
+                    explain_menu_error(error)
                 )));
             }
         }
@@ -469,24 +495,23 @@ impl WordPressHandler {
 
     /// `get_menus`（#786）
     pub(super) async fn get_menus_text(&self) -> Result<String, McpError> {
-        let menus = self
-            .get_menu_json("menus?per_page=100&context=edit")
-            .await?;
-        let menus: Vec<serde_json::Value> = menus
-            .as_array()
-            .map(|menus| {
-                menus
-                    .iter()
-                    .map(|menu| {
-                        serde_json::json!({
-                            "id": menu.get("id"),
-                            "name": menu.get("name"),
-                            "locations": menu.get("locations"),
-                        })
-                    })
-                    .collect()
+        // 101個目からも読む（#910）
+        let (menus, _) = self
+            .fetch_all_pages::<serde_json::Value>(|page| {
+                self.menu_url(&format!("menus?per_page=100&context=edit&page={page}"))
             })
-            .unwrap_or_default();
+            .await
+            .map_err(explain_menu_error)?;
+        let menus: Vec<serde_json::Value> = menus
+            .iter()
+            .map(|menu| {
+                serde_json::json!({
+                    "id": menu.get("id"),
+                    "name": menu.get("name"),
+                    "locations": menu.get("locations"),
+                })
+            })
+            .collect();
         let locations = self.get_menu_json("menu-locations").await?;
         let locations: Vec<serde_json::Value> = locations
             .as_object()
@@ -807,7 +832,7 @@ impl WordPressHandler {
             .execute_request_with_retry(self.authed(self.client.delete(&url)))
             .await;
         if let Err(error) = deleted {
-            let refused = delete_was_refused(&error);
+            let refused = was_refused(&error);
             let error = explain_menu_error(error);
             return Err(if !refused {
                 // 送った後で応答が失われたら、消えたかどうかは分からない
@@ -952,12 +977,106 @@ mod tests {
             vec![change(11, 0, 2)]
         );
 
-        // 番号が木の順と合っていなければ、振り直す
+        // 番号が木の順と合っていなければ、合わない項目から後ろを振り直して
+        // から、子を繰り上げる
         let unordered = vec![item(1, 0, 1), item(2, 0, 3), item(3, 1, 4)];
         assert_eq!(
             remove_menu_item(&unordered, 1).unwrap(),
-            vec![change(3, 0, 1), change(2, 0, 2)]
+            vec![change(2, 0, 5), change(3, 0, 4)]
         );
+    }
+
+    /// 並べ替えの途中の失敗は、確かめた件数と、失敗した項目を分けて言う（#910）
+    #[tokio::test]
+    async fn test_partial_menu_order_names_the_failed_item() {
+        let changes = [change(10, 0, 2), change(11, 0, 1)];
+        // 1つ目で断られた: 何も変わっていない
+        let (base_url, _) = spawn_routing_capturing_server(Vec::new()).await;
+        let error = handler_for_local_server(base_url)
+            .apply_menu_order(&changes)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("menu item ID 10"), "{error}");
+        assert!(error.contains("order was not changed"), "{error}");
+        // 2つ目で断られた / 応答を読めなかった
+        for (second, expected) in [
+            (None, "refused the one to menu item ID 11"),
+            (
+                Some("not json"),
+                "whether menu item ID 11 was changed is not known",
+            ),
+        ] {
+            let mut routes = vec![(
+                "/wp-json/wp/v2/menu-items/10",
+                serde_json::json!({"id": 10}).to_string(),
+            )];
+            if let Some(second) = second {
+                routes.push(("/wp-json/wp/v2/menu-items/11", second.to_string()));
+            }
+            let (base_url, _) = spawn_routing_capturing_server(routes).await;
+            let error = handler_for_local_server(base_url)
+                .apply_menu_order(&changes)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("1 of 2 changes"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// 削除の前の並べ替えが、どこで失敗しても、やり直した後の順は同じ（#910）
+    #[test]
+    fn test_remove_menu_item_can_be_retried_at_any_point() {
+        let roots = |items: &[MenuItem]| -> Vec<u64> {
+            flatten(&children_map(items))
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect()
+        };
+        let apply = |items: &mut Vec<MenuItem>, changes: &[MenuOrderChange]| {
+            for change in changes {
+                let target = items.iter_mut().find(|item| item.id == change.id).unwrap();
+                target.parent = change.parent;
+                target.menu_order = change.menu_order;
+            }
+        };
+        for (items, id, expected) in [
+            // 子（11・12）の番号が、親（10）より小さい
+            (
+                vec![
+                    item(10, 0, 3),
+                    item(11, 10, 1),
+                    item(12, 10, 2),
+                    item(13, 0, 4),
+                ],
+                10,
+                vec![11, 12, 13],
+            ),
+            // 番号がすべて同じ
+            (
+                vec![
+                    item(10, 0, 0),
+                    item(11, 0, 0),
+                    item(12, 11, 0),
+                    item(13, 11, 0),
+                    item(14, 12, 0),
+                    item(15, 0, 0),
+                ],
+                11,
+                vec![10, 12, 14, 13, 15],
+            ),
+        ] {
+            let plan = remove_menu_item(&items, id).unwrap();
+            for stop in 0..=plan.len() {
+                let mut now = items.clone();
+                apply(&mut now, &plan[..stop]);
+                let retry = remove_menu_item(&now, id).unwrap();
+                apply(&mut now, &retry);
+                now.retain(|item| item.id != id);
+                assert_eq!(roots(&now), expected, "stopped after {stop}: {plan:?}");
+            }
+        }
     }
 
     /// 親子が輪になったメニューは、止まらずに断る（PR #890のレビュー）
@@ -977,9 +1096,9 @@ mod tests {
     }
 
     #[test]
-    fn test_delete_was_refused() {
+    fn test_was_refused() {
         let api = |message: &str| McpError::ExternalApi(message.to_string());
-        assert!(delete_was_refused(&api(
+        assert!(was_refused(&api(
             "WordPress API error 403 Forbidden: No. (rest_cannot_delete)"
         )));
         for message in [
@@ -987,7 +1106,7 @@ mod tests {
             "WordPress accepted the request (200 OK), but receiving its response failed: x",
             "Request failed: timed out",
         ] {
-            assert!(!delete_was_refused(&api(message)), "{message}");
+            assert!(!was_refused(&api(message)), "{message}");
         }
     }
 

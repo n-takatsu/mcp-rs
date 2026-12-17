@@ -31,7 +31,10 @@ pub struct StatusInfo {
     /// 設定ファイルが無いまま、設定なしで起動したときの案内（#667）
     pub missing_config_file: Option<String>,
     pub started_at: Instant,
-    /// 起動できなかったプラグインと、データベースのハンドラー（名前、理由、#453）
+    /// 使えない組み込みのハンドラー等（データベース等。名前、理由、#453）。
+    /// 同じ名前のプラグインと取り違えないよう、プラグインと分ける（#910）
+    pub handler_failures: Vec<(String, String)>,
+    /// 起動できなかったプラグイン（名前、理由、#453）
     pub plugin_failures: Vec<(String, String)>,
     /// 新しい版があるかを、GitHubに問い合わせて確かめるか（#635）。STDIO
     /// モードで、`[server] check_updates`が`false`でないとき
@@ -45,6 +48,7 @@ impl Default for StatusInfo {
             config_file: None,
             missing_config_file: None,
             started_at: Instant::now(),
+            handler_failures: Vec::new(),
             plugin_failures: Vec::new(),
             check_updates: false,
         }
@@ -67,9 +71,9 @@ impl StatusInfo {
     /// 書かず（パス等を含みうる）、`mcp_rs_status`で見るよう案内する。認証して
     /// いないHTTPの呼び出し元と、使えるツールを制限した呼び出し元（ほかの
     /// ハンドラーの状態を見せない、#596）には書かない。同じ名前の設定が
-    /// 重なって2つ目だけ起動しなかったときは、1つ目が動いている
-    /// （`handlers`にある）ので、使えないとは書かない（PR #899のレビュー）
-    pub(crate) fn startup_failure_instructions(
+    /// 重なって2つ目だけ起動しなかったときは、1つ目が動いている間は、使えない
+    /// とは書かない（PR #899のレビュー）。1つ目が後で止まれば書く（#910）
+    pub(crate) async fn startup_failure_instructions(
         &self,
         caller: &Caller,
         handlers: &[(String, Arc<dyn McpHandler>)],
@@ -81,14 +85,25 @@ impl StatusInfo {
         // 登録されるので、その名前とだけ比べる。組み込みのハンドラー
         // （`wordpress`等）と同じ名前のプラグインを、同じものとみなさない
         // （PR #899のレビュー）
-        let running = |name: &str| {
-            handlers
-                .iter()
-                .any(|(handler, _)| handler.strip_prefix("plugin:") == Some(name))
-        };
+        // 組み込みの失敗は、プラグインが動いているかに関わらず書く（#910）
         let mut names: Vec<&str> = Vec::new();
+        for (name, _) in &self.handler_failures {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
         for (name, _) in &self.plugin_failures {
-            if !running(name) && !names.contains(&name.as_str()) {
+            if names.contains(&name.as_str()) {
+                continue;
+            }
+            let plugin = handlers
+                .iter()
+                .find(|(handler, _)| handler.strip_prefix("plugin:") == Some(name.as_str()));
+            let running = match plugin {
+                Some((_, handler)) => handler.is_running().await,
+                None => false,
+            };
+            if !running {
                 names.push(name);
             }
         }
@@ -96,7 +111,7 @@ impl StatusInfo {
             return None;
         }
         Some(format!(
-            "These mcp-rs plugins or handlers failed to start, so their tools are not available: {}. Call {} to see why, and tell the user if they ask for one of those tools.",
+            "These mcp-rs plugins or handlers failed to start or have stopped, so their tools are not available: {}. Call {} to see why, and tell the user if they ask for one of those tools.",
             names.join(", "),
             STATUS_TOOL_NAME
         ))
@@ -211,9 +226,9 @@ pub async fn render_status(
             None => format!("- {}", name),
         });
     }
-    if !info.plugin_failures.is_empty() {
+    if !info.handler_failures.is_empty() || !info.plugin_failures.is_empty() {
         lines.push("Handlers and plugins that failed to start:".to_string());
-        for (name, reason) in &info.plugin_failures {
+        for (name, reason) in info.handler_failures.iter().chain(&info.plugin_failures) {
             lines.push(format!("- {}: {}", name, reason));
         }
     }

@@ -23,12 +23,12 @@ pub(super) struct Block {
 
 /// 区切りのコメント1つ
 pub(super) struct Delimiter {
-    start: usize,
-    end: usize,
-    name: String,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) name: String,
     attrs: serde_json::Value,
     closer: bool,
-    void: bool,
+    pub(super) void: bool,
 }
 
 /// ブロックの名前の1つの部分（`[a-z][a-z0-9_-]*`）の長さ
@@ -82,6 +82,12 @@ fn parse_delimiter_body(body: &str) -> Option<(String, serde_json::Value, bool, 
             .is_empty()
             .then_some((name, serde_json::json!({}), true, false));
     }
+    // 名前の後が、属性（`{`）でも`/`1つでもなければ、区切りではない。後ろの
+    // 空白を見る前に断る（区切りでないものが多く並ぶ本文で、同じ終わりの
+    // 空白を何度も読まない、#910）
+    if !(rest.is_empty() || rest.starts_with('{') || rest == "/") {
+        return None;
+    }
     // `/-->`で閉じる（中身の無い）ブロック。`/`の前には空白が要る
     let (rest, void) = match rest.strip_suffix('/') {
         Some("") => ("", true),
@@ -120,19 +126,32 @@ pub(super) fn delimiters(content: &str) -> Vec<Delimiter> {
     let mut found = Vec::new();
     let mut from = 0;
     let mut attr_ends: Option<Vec<usize>> = None;
+    // 前に見つけた`-->`の位置と、それが属性の終わりになりうるか。まだ先に
+    // あれば、探し直さない（#910）
+    let mut close = 0;
+    let mut closes_attrs = false;
     while let Some(offset) = content[from..].find("<!--") {
         let start = from + offset;
         let body_start = start + 4;
-        let Some(close) = content[body_start..].find("-->") else {
-            break;
+        if close < body_start {
+            let Some(found) = content[body_start..].find("-->") else {
+                break;
+            };
+            close = body_start + found;
+            closes_attrs = ends_attrs(content, close);
+        }
+        let mut body_end = close;
+        let with_attrs = looks_like_opener_with_attrs(&content[body_start..body_end]);
+        let mut parsed = if with_attrs && !closes_attrs {
+            None
+        } else {
+            parse_delimiter_body(&content[body_start..body_end])
         };
-        let mut body_end = body_start + close;
-        let mut parsed = parse_delimiter_body(&content[body_start..body_end]);
         // 属性のJSONの文字列の中の`-->`で切れたかもしれない。WordPressの
         // 正規表現では、属性は最初の「`}`・空白・（`/`）・`-->`」で終わる
         // ので、その`-->`まで延ばして読めるか試す（PR #874のレビュー）。
         // その位置は、本文を1回だけ見て集めておき、二分探索で探す
-        if parsed.is_none() && looks_like_opener_with_attrs(&content[body_start..body_end]) {
+        if parsed.is_none() && with_attrs {
             let ends = attr_ends.get_or_insert_with(|| attrs_end_positions(content));
             let next = ends.partition_point(|&p| p <= body_end);
             if let Some(&candidate) = ends.get(next) {
@@ -142,17 +161,21 @@ pub(super) fn delimiters(content: &str) -> Vec<Delimiter> {
                 }
             }
         }
+        let Some((name, attrs, closer, void)) = parsed else {
+            // 区切りでなければ、WordPressと同じく、すぐ後ろから探し直す
+            // （その`-->`までの間に、区切りが始まることがある、#910）
+            from = body_start;
+            continue;
+        };
         let end = body_end + 3;
-        if let Some((name, attrs, closer, void)) = parsed {
-            found.push(Delimiter {
-                start,
-                end,
-                name,
-                attrs,
-                closer,
-                void,
-            });
-        }
+        found.push(Delimiter {
+            start,
+            end,
+            name,
+            attrs,
+            closer,
+            void,
+        });
         from = end;
     }
     found
@@ -161,20 +184,11 @@ pub(super) fn delimiters(content: &str) -> Vec<Delimiter> {
 /// 属性の終わりになりうる`-->`の位置（`}`・1つ以上の空白・`/`（無くて
 /// よい）の直後）を、出てくる順に集める
 fn attrs_end_positions(content: &str) -> Vec<usize> {
-    let bytes = content.as_bytes();
     let mut positions = Vec::new();
     let mut from = 0;
     while let Some(offset) = content[from..].find("-->") {
         let at = from + offset;
-        let mut i = at;
-        if i > 0 && bytes[i - 1] == b'/' {
-            i -= 1;
-        }
-        let spaces_end = i;
-        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-            i -= 1;
-        }
-        if i < spaces_end && i > 0 && bytes[i - 1] == b'}' {
+        if ends_attrs(content, at) {
             positions.push(at);
         }
         from = at + 3;
@@ -182,10 +196,33 @@ fn attrs_end_positions(content: &str) -> Vec<usize> {
     positions
 }
 
-/// 属性の付いた開始の区切り（`wp:name {`）で始まるか
+/// `at`の`-->`が、属性の終わりになりうるか（`}`・1つ以上の空白・`/`
+/// （無くてよい）の直後か）
+fn ends_attrs(content: &str, at: usize) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = at;
+    if i > 0 && bytes[i - 1] == b'/' {
+        i -= 1;
+    }
+    let spaces_end = i;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    i < spaces_end && i > 0 && bytes[i - 1] == b'}'
+}
+
+/// 属性の付いた開始の区切り（`wp:name {`）で始まるか。`{`が名前のすぐ後に
+/// あるものだけ（ほかの所にある`{`は属性ではない、#910）
 fn looks_like_opener_with_attrs(body: &str) -> bool {
     let body = body.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    body.starts_with("wp:") && body.contains('{')
+    let Some(rest) = body.strip_prefix("wp:") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(|c: char| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '/')
+    });
+    let attrs = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    attrs.len() < rest.len() && attrs.starts_with('{')
 }
 
 /// ブロックの入れ子の深さの上限。これより深い本文は読まない（読むのに
@@ -641,7 +678,7 @@ impl WordPressHandler {
         };
         let updated = splice_block(&source, block, path.len(), action, &new_blocks);
         // 書き換えた本文も、ブロックとして読めること
-        let after = parse_blocks(&updated).map_err(|e| {
+        parse_blocks(&updated).map_err(|e| {
             McpError::InvalidParams(format!(
                 "the content would not be valid block markup after this change ({e}); nothing was changed"
             ))
@@ -677,15 +714,21 @@ impl WordPressHandler {
         };
         let new_version =
             content_version(saved.modified.as_deref(), saved_source.unwrap_or(&updated));
+        // ブロックの数は、保存された原文から数える（#910）。原文が無いか、
+        // 読めなければ、数を書かない
+        let count = match saved_source.map(parse_blocks) {
+            Some(Ok(blocks)) => format!("It now has {} top-level blocks, and its", blocks.len()),
+            _ => "Its".to_string(),
+        };
         Ok(format!(
-            "{} block {} of {} {} ({}). Status: {}. It now has {} top-level blocks, and its version is {}: pass it to the next update_post_block. Block numbers after this block may have changed, so read them again with get_post_blocks.{}",
+            "{} block {} of {} {} ({}). Status: {}. {} version is {}: pass it to the next update_post_block. Block numbers after this block may have changed, so read them again with get_post_blocks.{}",
             action.done(),
             path_label(path),
             post_type,
             post_id,
             block.name,
             saved.status,
-            after.len(),
+            count,
             new_version,
             note
         ))
@@ -724,6 +767,52 @@ mod tests {
             "<!-- wp:separator /-->"
         );
         assert_eq!(blocks[4].attrs, serde_json::json!({"color": "red"}));
+    }
+
+    /// 区切りでない`<!--`の後ろの区切りも読む（#910）
+    #[test]
+    fn test_delimiters_after_a_failed_candidate() {
+        let names = |content: &str| -> Vec<String> {
+            delimiters(content).into_iter().map(|d| d.name).collect()
+        };
+        assert_eq!(
+            names("<script>const s = \"<!--\";</script><!-- wp:paragraph --><p>a</p><!-- /wp:paragraph -->"),
+            ["core/paragraph", "core/paragraph"]
+        );
+        assert_eq!(
+            names("<!-- wp:x bad{ <!-- wp:separator /-->"),
+            ["core/separator"]
+        );
+        assert!(names("<!-- wp:x bad{\"a\":1} -->").is_empty());
+        // 属性の中の`-->`・`<!--`は、今までどおり属性の一部
+        assert_eq!(
+            names(r#"<!-- wp:a {"t":"x --> <!-- wp:b /-->"} /--><!-- wp:c /-->"#),
+            ["core/a", "core/c"]
+        );
+    }
+
+    /// 区切りでないものが多く並んでも、読む時間は長さに比例する（#910）
+    #[test]
+    fn test_delimiters_do_not_rescan_the_same_text() {
+        const COUNT: usize = 200_000;
+        let spaces = " ".repeat(COUNT);
+        for opener in [
+            "<!--",
+            "<!-- wp:x ",
+            "<!-- wp:x bad{ ",
+            "<!-- wp:x / ",
+            "<!-- wp:x { ",
+        ] {
+            for tail in [format!("{spaces}-->"), format!("}}{spaces}-->")] {
+                let content = format!("{}{tail}", opener.repeat(COUNT));
+                let started = std::time::Instant::now();
+                delimiters(&content);
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(20),
+                    "{opener}"
+                );
+            }
+        }
     }
 
     /// 区切りでないコメント、区切りの外の文字、そろわない区切り
@@ -992,6 +1081,29 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("check it with get_post_blocks."), "{text}");
+    }
+
+    /// ブロックの数は、送った本文ではなく、保存された本文から数える（#910）
+    #[tokio::test]
+    async fn test_update_post_block_counts_the_saved_blocks() {
+        let (base_url, _) =
+            spawn_body_capturing_server(post_with_content(CONTENT, "2026-11-20T10:00:00")).await;
+        let handler = handler_for_local_server(base_url);
+        // 消したブロックが、保存された本文には残っている（応答は5個のまま）
+        let result = call_tool_with(
+            &handler,
+            "update_post_block",
+            serde_json::json!({
+                "post_id": 7,
+                "block": 1,
+                "action": "delete",
+                "version": version_of(CONTENT, "2026-11-20T10:00:00")
+            }),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(text.contains("It now has 5 top-level blocks"), "{text}");
     }
 
     /// 読んだ後に変わっていたら、書き換えない

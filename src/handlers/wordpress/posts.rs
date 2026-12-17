@@ -2071,10 +2071,6 @@ mod tests {
     /// `set_front_page`は、固定ページか最新の投稿かを選ぶ
     #[tokio::test]
     async fn test_set_front_page_chooses_page_or_posts() {
-        let settings = serde_json::json!({"show_on_front": "page"}).to_string();
-        let (base, captured) =
-            spawn_routing_capturing_server(vec![("/wp-json/wp/v2/settings", settings)]).await;
-        let handler = handler_for_local_server(base);
         for (tool, args, expected_body, expected_text) in [
             (
                 "set_front_page",
@@ -2102,7 +2098,13 @@ mod tests {
                 "Front page set to latest posts (no posts page)",
             ),
         ] {
-            captured.lock().await.clear();
+            // WordPressは、保存した設定を返す
+            let (base, captured) = spawn_routing_capturing_server(vec![(
+                "/wp-json/wp/v2/settings",
+                expected_body.to_string(),
+            )])
+            .await;
+            let handler = handler_for_local_server(base);
             let result = call_tool_with(&handler, tool, args).await.unwrap();
             assert!(
                 tool_text(&result).starts_with(expected_text),
@@ -2113,6 +2115,35 @@ mod tests {
                 serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
             assert_eq!(sent, expected_body, "{tool}");
         }
+        // 応答が、求めたものと違えば、できたとは言わない（#910）
+        for (args, saved) in [
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
+            ),
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+            ),
+            (
+                serde_json::json!({"page_id": 9}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 3}),
+            ),
+        ] {
+            let (base, _) = spawn_routing_capturing_server(vec![(
+                "/wp-json/wp/v2/settings",
+                saved.to_string(),
+            )])
+            .await;
+            let handler = handler_for_local_server(base);
+            let result = call_tool_with(&handler, "set_front_page", args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::ExternalApi(ref msg)) if msg.contains("did not save the front page as asked")),
+                "{args}: {result:?}"
+            );
+        }
+        let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let handler = handler_for_local_server(base);
         for (args, message) in [
             (serde_json::json!({}), "Missing page_id"),
             (serde_json::json!({"show": "page"}), "Missing page_id"),

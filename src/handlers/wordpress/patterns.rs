@@ -62,6 +62,28 @@ fn limited_content(content: &str) -> String {
     }
 }
 
+/// `max_chars`文字に収まるだけの項目を、途中で切らずにJSONの配列にする
+/// （#910）。返すのは、入れた項目の数とJSON
+fn whole_items(items: &[serde_json::Value], max_chars: usize) -> (usize, String) {
+    let mut listed = 0;
+    let mut chars = 0;
+    for item in items {
+        // 字下げ・区切りの分も数えるため、1つの項目の配列として数える
+        chars += serde_json::to_string_pretty(std::slice::from_ref(item))
+            .unwrap_or_default()
+            .chars()
+            .count();
+        if chars > max_chars {
+            break;
+        }
+        listed += 1;
+    }
+    (
+        listed,
+        serde_json::to_string_pretty(&items[..listed]).unwrap_or_default(),
+    )
+}
+
 /// 再利用ブロックの`{raw, rendered}`の値の、原文
 fn raw_field(block: &serde_json::Value, key: &str) -> String {
     block
@@ -315,12 +337,18 @@ impl WordPressHandler {
                 })
             })
             .collect();
-        let listing = serde_json::to_string_pretty(&summary).unwrap_or_default();
+        let (listed, listing) = whole_items(&summary, MAX_PATTERN_CONTENT_CHARS);
+        let more = if listed < summary.len() {
+            format!(
+                " Only the first {listed} are listed here: narrow them with category or search."
+            )
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "Found {} block patterns (of {}). Use get_block_patterns with name for one pattern's content:\n{}",
+            "Found {} block patterns (of {}).{more} Use get_block_patterns with name for one pattern's content:\n{listing}",
             summary.len(),
             patterns.len(),
-            limited_content(&listing)
         ))
     }
 }
@@ -328,6 +356,22 @@ impl WordPressHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一覧は、項目の途中で切らない（#910）
+    #[test]
+    fn test_whole_items() {
+        let items: Vec<serde_json::Value> = (0..10)
+            .map(|n| serde_json::json!({"name": format!("theme/pattern-{n}")}))
+            .collect();
+        let read = |json: &str| serde_json::from_str::<Vec<serde_json::Value>>(json).unwrap();
+        let (listed, json) = whole_items(&items, 100_000);
+        assert_eq!(listed, 10);
+        assert_eq!(read(&json), items);
+        let (listed, json) = whole_items(&items, 150);
+        assert!((1..10).contains(&listed), "{listed}");
+        assert!(json.chars().count() <= 150);
+        assert_eq!(read(&json), items[..listed]);
+    }
 
     #[test]
     fn test_pattern_matches() {

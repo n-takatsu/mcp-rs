@@ -451,7 +451,11 @@ impl WordPressHandler {
             looked_at,
             UNUSED_MEDIA_NOTE
         );
-        if statuses.is_none() {
+        // `/statuses`は、プラグインが内部用（internal）として足した状態を
+        // 返さない（#910）
+        if statuses.is_some() {
+            text.push_str("\nWordPress does not list statuses that plugins register as internal, so media used only by posts in such a status is listed too.");
+        } else {
             text.push_str("\nWordPress did not list its post statuses, so posts in statuses that status=any leaves out (some added by plugins) were not checked.");
         }
         if !logo_checked {
@@ -467,7 +471,7 @@ impl WordPressHandler {
     }
 
     /// ゴミ箱のほかの、記事の状態（`publish,draft,...`）。読めなければ`None`
-    async fn post_statuses_except_trash(&self) -> Option<String> {
+    pub(super) async fn post_statuses_except_trash(&self) -> Option<String> {
         let url = format!("{}/wp-json/wp/v2/statuses", self.base_url);
         let statuses: serde_json::Value = self
             .execute_request_with_retry(self.authed(self.client.get(&url)))
@@ -543,9 +547,9 @@ impl WordPressHandler {
         }
         let body = match post.content.as_ref() {
             Some(content) => match content.raw.as_deref() {
-                Some(raw) if raw.contains("<!-- wp:") => {
-                    html_to_markdown(&self.expand_synced_patterns(raw).await)
-                }
+                Some(raw) if raw.contains("<!-- wp:") => html_to_markdown(&mark_dynamic_blocks(
+                    &self.expand_synced_patterns(raw).await,
+                )),
                 _ => html_to_markdown(&content.rendered),
             },
             None => String::new(),
@@ -757,9 +761,72 @@ impl WordPressHandler {
     }
 }
 
+/// 1つの記事で、中身の無いブロックの場所に書く知らせの数の上限
+const MAX_DYNAMIC_BLOCK_NOTES: usize = 100;
+
+/// 本文に中身が保存されていないブロック（`<!-- wp:latest-posts /-->`等）の
+/// 場所に、知らせを入れる（#910）。中身はWordPressが表示のときに作るので、
+/// Markdownには書き出せない。黙って落とさない。区切り線等、中身が要らない
+/// ものは除く
+fn mark_dynamic_blocks(content: &str) -> String {
+    let mut marked = String::with_capacity(content.len());
+    let mut last = 0;
+    let (mut notes, mut more) = (0usize, 0usize);
+    for block in super::blocks::delimiters(content) {
+        if !block.void
+            || matches!(
+                block.name.as_str(),
+                "core/block" | "core/paragraph" | "core/separator" | "core/spacer"
+            )
+        {
+            continue;
+        }
+        if notes >= MAX_DYNAMIC_BLOCK_NOTES {
+            more += 1;
+            continue;
+        }
+        notes += 1;
+        marked.push_str(&content[last..block.start]);
+        marked.push_str(&format!(
+            "<p>(Block {} is not included: WordPress creates its content when the page is shown)</p>",
+            block.name
+        ));
+        last = block.end;
+    }
+    marked.push_str(&content[last..]);
+    if more > 0 {
+        marked.push_str(&format!(
+            "<p>({more} more blocks whose content WordPress creates when the page is shown are not included)</p>"
+        ));
+    }
+    marked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 中身の保存されていないブロックは、省いたことを書く（#910）
+    #[test]
+    fn test_mark_dynamic_blocks() {
+        let markdown = html_to_markdown(&mark_dynamic_blocks(
+            "<!-- wp:paragraph --><p>a</p><!-- /wp:paragraph -->\n<!-- wp:latest-posts {\"postsToShow\":3} /-->\n<!-- wp:separator /-->\n<!-- wp:my-plugin/list /-->",
+        ));
+        assert!(markdown.starts_with("a\n"), "{markdown}");
+        for name in ["core/latest-posts", "my-plugin/list"] {
+            assert!(
+                markdown.contains(&format!("Block {name} is not included")),
+                "{markdown}"
+            );
+        }
+        assert!(!markdown.contains("separator"), "{markdown}");
+        let marked = mark_dynamic_blocks(&"<!-- wp:a /-->".repeat(MAX_DYNAMIC_BLOCK_NOTES + 5));
+        assert_eq!(
+            marked.matches("Block core/a ").count(),
+            MAX_DYNAMIC_BLOCK_NOTES
+        );
+        assert!(marked.contains("(5 more blocks"));
+    }
 
     #[test]
     fn test_upload_key() {

@@ -147,6 +147,8 @@ pub(super) struct Connection {
     pub(super) next_id: u64,
     /// 終了・通信できなくなった理由
     pub(super) stopped: Option<String>,
+    /// 読み書きに失敗して止めたか（プラグインの側から通信が切れた）
+    pub(super) failed: bool,
     /// コンテナ・Kubernetesで起動した場合に、終了時に実行する後片付け
     pub(super) cleanup: Option<Cleanup>,
     /// `initialize`・`tools/list`を終えた（起動し終えた）
@@ -259,6 +261,7 @@ impl Connection {
     /// 取り消しで中断されても、`fallback`で止めたことは残す（PR #899の
     /// レビュー）
     pub(super) async fn stop_after_failure(&mut self, fallback: String) -> String {
+        self.failed = true;
         let mut stopping = StopOnDrop {
             connection: self,
             reason: Some(fallback),

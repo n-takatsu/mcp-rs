@@ -395,12 +395,8 @@ impl PluginReloader {
             self.plugin_failures.push(failure);
         }
         let mut status = self.registry.status().as_ref().clone();
-        status.plugin_failures = self
-            .other_failures
-            .iter()
-            .chain(&self.plugin_failures)
-            .cloned()
-            .collect();
+        status.handler_failures = self.other_failures.clone();
+        status.plugin_failures = self.plugin_failures.clone();
         self.registry.set_status(status);
         self.registry.notify_tools_changed();
     }
@@ -515,8 +511,9 @@ mod tests {
             .plugin_failures
             .iter()
             .any(|(name, _)| name == "missing"));
+        // プラグインのほかの知らせは、分けて残す（#910）
         assert!(status
-            .plugin_failures
+            .handler_failures
             .iter()
             .any(|(name, _)| name == "database"));
         assert!(registry.names().is_empty());

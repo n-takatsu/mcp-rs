@@ -15,7 +15,7 @@ const MAX_RESULT_CHARS: usize = 100_000;
 const LIST_DESCRIPTION_CHARS: usize = 300;
 
 /// abilityの名前か（`名前空間/名前`。英小文字・数字・`-`。WordPressの決まり）
-fn is_ability_name(name: &str) -> bool {
+pub(super) fn is_ability_name(name: &str) -> bool {
     let part = |s: &str| {
         !s.is_empty()
             && s.chars()
@@ -167,12 +167,30 @@ pub(super) fn php_query_pairs(
     Ok(())
 }
 
+/// `input[名前]`と書いたとき、PHPが名前をそのまま読むか（入れ子も）。PHPは、
+/// `]`で名前を切り、空の名前を配列の番号に変える（#910）
+fn php_keeps_names(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().all(|(name, value)| {
+            !name.is_empty()
+                && !name.starts_with(char::is_whitespace)
+                && !name.contains(|c: char| matches!(c, '[' | ']') || c.is_control())
+                && php_keeps_names(value)
+        }),
+        serde_json::Value::Array(items) => items.iter().all(php_keeps_names),
+        _ => true,
+    }
+}
+
 /// `GET`・`DELETE`の入力を、`input[...]`の問い合わせにする（WordPressは
 /// PHPの形で読む）。入れ子の`null`と空の配列・オブジェクトは問い合わせで
 /// 表せず、黙って落とすと、WordPressが入力を欠けたもの・既定値として読む
 /// ので、送らずに断る（PR #886のレビュー）。入力全体が`null`か`{}`なら、
 /// 入力なしで送る
 fn input_query(input: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+    if !php_keeps_names(input) {
+        return Err("a name in input is empty, starts with a space, or contains '[', ']' or a control character: this ability is run with GET or DELETE, where the input is sent in the URL query, and PHP would change such a name".to_string());
+    }
     let mut pairs = Vec::new();
     match input {
         serde_json::Value::Null => {}
@@ -240,9 +258,10 @@ pub(super) fn ability_name_arg(
         .map(str::trim)
         .ok_or_else(|| McpError::InvalidParams("Missing name".to_string()))?;
     if !is_ability_name(name) {
-        return Err(McpError::InvalidParams(format!(
-            "name '{name}' is not an ability name ('namespace/name', lowercase letters, digits and '-'); get_abilities lists them"
-        )));
+        // 確かめていない値は、エラー（監査ログに残る）に入れない（#910）
+        return Err(McpError::InvalidParams(
+            "name is not an ability name ('namespace/name', lowercase letters, digits and '-'); get_abilities lists them".to_string(),
+        ));
     }
     Ok(name.to_string())
 }
@@ -415,6 +434,17 @@ mod tests {
 
     #[test]
     fn test_input_query() {
+        // PHPが変える名前は、送る前に断る（#910）
+        for input in [
+            serde_json::json!({"a]b": "x"}),
+            serde_json::json!({"a[b": "x"}),
+            serde_json::json!({"": "x"}),
+            serde_json::json!({" a": "x"}),
+            serde_json::json!({"list": [{"a\u{0}b": "x"}]}),
+        ] {
+            let error = input_query(&input).unwrap_err();
+            assert!(error.contains("a name in input"), "{input}: {error}");
+        }
         let input = serde_json::json!({
             "post_id": 510,
             "flags": [true, false],

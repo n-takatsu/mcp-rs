@@ -26,6 +26,12 @@ pub trait McpHandler: Send + Sync {
         None
     }
 
+    /// このハンドラーが動いているか（#910）。プラグインは、プロセスが終わって
+    /// いれば`false`。既定は`true`
+    async fn is_running(&self) -> bool {
+        true
+    }
+
     /// `uri`のリソースと同じデータを返す、このハンドラーのツールの名前
     /// （#538）。APIキー・アクセストークンでツールを制限した呼び出し元は、
     /// このツールを使えるときだけ、そのリソースを一覧で見て読める。`None`
@@ -1203,7 +1209,8 @@ impl McpServer {
                             );
                         }
                         session.set_protocol_version(version);
-                        let instructions = status.startup_failure_instructions(caller, handlers);
+                        let instructions =
+                            status.startup_failure_instructions(caller, handlers).await;
                         Ok(Self::initialize_all(handlers, params, version, instructions).await)
                     }
                     Err(e) => Err(McpError::InvalidParams(e.to_string())),
@@ -2562,6 +2569,42 @@ mod tests {
         }
     }
 
+    /// 起動した後に止まったプラグインのモック（#910）
+    struct StoppedHandler;
+
+    #[async_trait]
+    impl McpHandler for StoppedHandler {
+        async fn initialize(
+            &self,
+            params: InitializeParams,
+        ) -> Result<serde_json::Value, McpError> {
+            BrokenHandler.initialize(params).await
+        }
+
+        async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
+            BrokenHandler.list_tools().await
+        }
+
+        async fn call_tool(&self, params: ToolCallParams) -> Result<serde_json::Value, McpError> {
+            BrokenHandler.call_tool(params).await
+        }
+
+        async fn list_resources(&self) -> Result<Vec<Resource>, McpError> {
+            BrokenHandler.list_resources().await
+        }
+
+        async fn read_resource(
+            &self,
+            params: ResourceReadParams,
+        ) -> Result<serde_json::Value, McpError> {
+            BrokenHandler.read_resource(params).await
+        }
+
+        async fn is_running(&self) -> bool {
+            false
+        }
+    }
+
     fn two_handlers() -> Handlers {
         vec![
             (
@@ -2891,7 +2934,10 @@ mod tests {
             "api_key:reader",
             crate::mcp::ToolAccess::from_patterns(Some(&["@read_only".to_string()])).unwrap(),
         );
-        assert_eq!(info.startup_failure_instructions(&restricted, &[]), None);
+        assert_eq!(
+            info.startup_failure_instructions(&restricted, &[]).await,
+            None
+        );
 
         // 同じ名前の2つ目だけ起動しなかったときは、動いている1つ目を
         // 使えないとは書かない
@@ -2901,6 +2947,7 @@ mod tests {
         )];
         let text = info
             .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+            .await
             .unwrap();
         assert!(text.contains("not available: git."), "{text}");
         assert!(!text.contains("fs"), "{text}");
@@ -2912,9 +2959,37 @@ mod tests {
             ("plugin:git".to_string(), Arc::new(BrokenHandler)),
         ];
         assert_eq!(
-            info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running),
+            info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+                .await,
             None
         );
+
+        // 動いていた1つ目が後で止まったら、知らせる（#910）
+        let stopped: Handlers = vec![
+            (
+                "plugin:fs".to_string(),
+                Arc::new(StoppedHandler) as Arc<dyn McpHandler>,
+            ),
+            ("plugin:git".to_string(), Arc::new(BrokenHandler)),
+        ];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &stopped)
+            .await
+            .unwrap();
+        assert!(text.contains("not available: fs."), "{text}");
+
+        // 起動しなかった組み込みのハンドラーと同じ名前のプラグインが動いて
+        // いても、組み込みのほうの知らせは消さない（#910）
+        let builtin_failed = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            handler_failures: vec![("git".to_string(), "refused".to_string())],
+            ..Default::default()
+        };
+        let text = builtin_failed
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+            .await
+            .unwrap();
+        assert!(text.contains("not available: git."), "{text}");
 
         // 組み込みのハンドラーと同じ名前のプラグインは、別のものとみなす
         let info = crate::mcp::StatusInfo {
@@ -2928,6 +3003,7 @@ mod tests {
         )];
         let text = info
             .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &builtin)
+            .await
             .unwrap();
         assert!(text.contains("not available: wordpress."), "{text}");
     }
@@ -3864,6 +3940,7 @@ mod tests {
             config_file: Some(std::path::PathBuf::from("C:/cfg/mcp-config.toml")),
             missing_config_file: None,
             started_at: std::time::Instant::now(),
+            handler_failures: Vec::new(),
             plugin_failures: vec![("fs".to_string(), "npx was not found".to_string())],
             // テストでGitHubに問い合わせない
             check_updates: false,
