@@ -584,7 +584,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "check_external_links".to_string(),
             title: Some("Check links to other sites".to_string()),
-            description: "Check the links to other sites in published posts or pages, and report, post by post, the broken ones (404 or 410), the redirected ones (with where they go) and the ones that could not be checked. Changes nothing. Each link is requested once without signing in, with HEAD (GET without reading the body when HEAD is refused); redirects are reported, not followed. For safety, only http and https links on port 80 or 443 to public addresses are requested (never this machine or a private network). Without post_id, it reads the published items of post_type in order of ID, oldest first: count items from offset; when it cannot finish them all (at most 100 links per call, one request at a time to each site with a pause between, and a time limit), it says which offset to use next. With post_id, it checks that item only. Links to this site are not checked here: use check_post_structure. Use update_post or replace_in_posts to fix links.".to_string(),
+            description: "Check the links to other sites in published posts or pages, and report, post by post, the broken ones (404 or 410), the redirected ones (with where they go) and the ones that could not be checked. Changes nothing. Each link is requested once without signing in, with HEAD (GET without reading the body when HEAD is refused); redirects are reported, not followed. For safety, only http and https links on port 80 or 443 to public addresses are requested (never this machine or a private network). Without post_id, it reads the published items of post_type in order of ID, oldest first: count items from offset; when it cannot finish them all (at most 100 links per call, one request at a time to each site with a pause between, and a time limit), it says which offset (and link_offset, when it stopped in the middle of an item) to use next. With post_id, it checks that item only. Links to this site are not checked here: use check_post_structure. Use update_post or replace_in_posts to fix links.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -609,6 +609,12 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                         "maximum": 100,
                         "description": "Without post_id: how many published items to read (1 to 100, default 20). Fewer are checked when they have more than 100 links in all",
                         "default": 20
+                    },
+                    "link_offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "How many links to other sites to skip in the first item (default 0). Use the link_offset the previous call gave, when it stopped in the middle of an item",
+                        "default": 0
                     }
                 }
             }),

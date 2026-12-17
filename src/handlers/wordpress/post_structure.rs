@@ -69,6 +69,9 @@ pub(super) struct ContentLink {
     /// 絶対URL（`#`の後を除く）
     pub(super) url: String,
     text: String,
+    /// 元のURLに利用者名・パスワードがあったか（`url`からは除いてある。
+    /// `check_external_links`は、これを送らない。#895）
+    pub(super) had_credentials: bool,
 }
 
 /// 本文の画像
@@ -204,6 +207,7 @@ pub(super) fn extract_structure(html: &str, page_url: Option<&url::Url>) -> Post
         url.set_fragment(None);
         // URLの中の利用者名・パスワードは使わない（確かめるときに、Basic認証
         // として送らない。PR #884のレビュー）
+        let had_credentials = !url.username().is_empty() || url.password().is_some();
         let _ = url.set_username("");
         let _ = url.set_password(None);
         let mut text = element_text(&caps[2]);
@@ -220,6 +224,7 @@ pub(super) fn extract_structure(html: &str, page_url: Option<&url::Url>) -> Post
         structure.links.push(ContentLink {
             url: url.to_string(),
             text,
+            had_credentials,
         });
     }
     for caps in IMG_RE.captures_iter(&html) {
@@ -587,14 +592,16 @@ fn link_check_client(site: &url::Url) -> Result<Client, McpError> {
 }
 
 /// 1つのページを`HEAD`で読み、状態を返す。`HEAD`を受け付けない
-/// サーバーには`GET`で送り直す（本文は読まない）
-pub(super) async fn check_link(client: &Client, url: &str) -> LinkStatus {
+/// サーバーには`GET`で送り直す（本文は読まない）。`GET`の前に
+/// `fallback_delay`だけ待つ（同じホストへの間隔。#895）
+pub(super) async fn check_link(client: &Client, url: &str, fallback_delay: Duration) -> LinkStatus {
     let send = |method: reqwest::Method| client.request(method, url).send();
     // `HEAD`から`GET`に切り替えても、合わせて`LINK_CHECK_TIMEOUT`まで
     // （PR #884のレビュー）
     let response = tokio::time::timeout(LINK_CHECK_TIMEOUT, async {
         match send(reqwest::Method::HEAD).await {
             Ok(response) if matches!(response.status().as_u16(), 405 | 501) => {
+                tokio::time::sleep(fallback_delay).await;
                 send(reqwest::Method::GET).await
             }
             other => other,
@@ -673,9 +680,10 @@ impl WordPressHandler {
         let deadline = tokio::time::Instant::now() + LINK_CHECK_TOTAL_TIMEOUT;
         let checked: Vec<(String, Option<LinkStatus>)> = futures::stream::iter(unique)
             .map(|url| async move {
-                let status = tokio::time::timeout_at(deadline, check_link(client, &url))
-                    .await
-                    .ok();
+                let status =
+                    tokio::time::timeout_at(deadline, check_link(client, &url, Duration::ZERO))
+                        .await
+                        .ok();
                 (url, status)
             })
             .buffer_unordered(LINK_CHECK_CONCURRENCY)

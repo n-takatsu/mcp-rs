@@ -36,12 +36,17 @@ const EXTERNAL_LINKS_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 /// 確かめる記事
 pub(super) enum ExternalLinksTarget {
     /// 1つの記事
-    Post { post_id: u64, post_type: String },
+    Post {
+        post_id: u64,
+        post_type: String,
+        link_offset: usize,
+    },
     /// 公開済みの記事を、IDの小さい順に`offset`件飛ばして`count`件
     Posts {
         post_type: String,
         offset: u64,
         count: u64,
+        link_offset: usize,
     },
 }
 
@@ -65,6 +70,9 @@ impl ExternalLinksTarget {
                 }),
             }
         };
+        // 1つ目の記事の、ほかのサイトへのリンクを、いくつ飛ばすか（前の
+        // 呼び出しが記事の途中で止まったとき）
+        let link_offset = number("link_offset")?.unwrap_or(0) as usize;
         match args.get("post_id") {
             None | Some(serde_json::Value::Null) => {}
             Some(value) => {
@@ -76,7 +84,11 @@ impl ExternalLinksTarget {
                         "{key} is used only without post_id"
                     )));
                 }
-                return Ok(Self::Post { post_id, post_type });
+                return Ok(Self::Post {
+                    post_id,
+                    post_type,
+                    link_offset,
+                });
             }
         }
         let count = number("count")?.unwrap_or(DEFAULT_POSTS_PER_CALL);
@@ -89,6 +101,7 @@ impl ExternalLinksTarget {
             post_type,
             offset: number("offset")?.unwrap_or(0),
             count,
+            link_offset,
         })
     }
 }
@@ -202,7 +215,12 @@ fn post_links(
             post.internal += 1;
             continue;
         }
-        if let Some(reason) = refusal(&url, allow_private) {
+        let reason = if link.had_credentials {
+            Some("it has a user name or password in it")
+        } else {
+            refusal(&url, allow_private)
+        };
+        if let Some(reason) = reason {
             if !post.refused.iter().any(|(u, _)| *u == link.url) {
                 post.refused.push((link.url, reason));
             }
@@ -309,6 +327,30 @@ fn select_posts(posts: &[PostLinks], limit: usize) -> (usize, Vec<String>, Vec<S
     (selected, urls, over_limit)
 }
 
+/// 次に続ける位置。確かめ終えていない最初の記事の、`posts`の中の位置と、
+/// その記事の中で確かめ終えたリンクの数（前から続けて）。`first_link_offset`
+/// は、1つ目の記事で飛ばしたリンクの数。すべて確かめ終えたら`None`
+fn resume_point(
+    posts: &[PostLinks],
+    statuses: &HashMap<String, LinkStatus>,
+    first_link_offset: usize,
+) -> Option<(usize, usize)> {
+    let done = |url: &String| {
+        statuses
+            .get(url)
+            .is_some_and(|s| !matches!(s, LinkStatus::NotChecked(_)))
+    };
+    posts.iter().enumerate().find_map(|(index, post)| {
+        let checked = post.urls.iter().take_while(|url| done(url)).count();
+        (checked < post.urls.len()).then(|| {
+            (
+                index,
+                checked + if index == 0 { first_link_offset } else { 0 },
+            )
+        })
+    })
+}
+
 /// `urls`を確かめる。ホストごとに1つずつ、間を空けて送る。期限（全体の
 /// 上限と、要求の期限 #916）を過ぎたものは、確かめていないとする
 async fn check_external_urls(
@@ -332,23 +374,31 @@ async fn check_external_urls(
         .map(|(_, urls)| async move {
             let mut statuses = Vec::new();
             for (index, url) in urls.into_iter().enumerate() {
-                if index > 0 {
-                    tokio::time::sleep(SAME_HOST_INTERVAL).await;
-                }
-                let status =
-                    if tokio::time::Instant::now() >= deadline || crate::mcp::deadline_is_near() {
-                        LinkStatus::NotChecked("time limit reached")
-                    } else {
-                        match tokio::time::timeout_at(
-                            deadline,
-                            crate::mcp::until_deadline_is_near(check_link(client, &url)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(status)) => status,
-                            _ => LinkStatus::NotChecked("time limit reached"),
-                        }
-                    };
+                // 同じホストへは間を空ける。間を空けると期限を過ぎるなら、
+                // 待たずに、残りを確かめていないとする
+                let wait = if index > 0 {
+                    SAME_HOST_INTERVAL
+                } else {
+                    Duration::ZERO
+                };
+                let status = if tokio::time::Instant::now() + wait >= deadline
+                    || crate::mcp::deadline_is_near()
+                {
+                    LinkStatus::NotChecked("time limit reached")
+                } else {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        crate::mcp::until_deadline_is_near(async {
+                            tokio::time::sleep(wait).await;
+                            check_link(client, &url, SAME_HOST_INTERVAL).await
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(status)) => status,
+                        _ => LinkStatus::NotChecked("time limit reached"),
+                    }
+                };
                 statuses.push((url, status));
             }
             statuses
@@ -367,8 +417,10 @@ impl WordPressHandler {
         allow_private: bool,
     ) -> Result<String, McpError> {
         let site = url::Url::parse(&self.base_url).ok();
-        let (posts, offset, total) = match target {
-            ExternalLinksTarget::Post { post_id, post_type } => {
+        let (mut posts, offset, total) = match target {
+            ExternalLinksTarget::Post {
+                post_id, post_type, ..
+            } => {
                 let post = self.get_post(*post_id, post_type, false).await?;
                 let value = serde_json::to_value(&post).map_err(McpError::Serialization)?;
                 let links = post_links_from_json(&value, site.as_ref(), allow_private).ok_or_else(
@@ -380,6 +432,7 @@ impl WordPressHandler {
                 post_type,
                 offset,
                 count,
+                ..
             } => {
                 let endpoint = self.post_type_endpoint(post_type).await?;
                 let url = format!(
@@ -403,6 +456,21 @@ impl WordPressHandler {
             }
         };
 
+        // 前の呼び出しが記事の途中で止まったなら、1つ目の記事の確かめた分を
+        // 飛ばす。送らないリンク・サイトの中へのリンクは、前に書いた
+        let link_offset = match target {
+            ExternalLinksTarget::Post { link_offset, .. }
+            | ExternalLinksTarget::Posts { link_offset, .. } => *link_offset,
+        };
+        let mut started_from = None;
+        if link_offset > 0 {
+            if let Some(first) = posts.first_mut() {
+                first.urls.drain(..link_offset.min(first.urls.len()));
+                first.refused.clear();
+                first.internal = 0;
+                started_from = Some(first.id);
+            }
+        }
         let (selected, urls, over_limit) = select_posts(&posts, MAX_LINKS_PER_CALL);
         let posts = &posts[..selected];
 
@@ -416,18 +484,10 @@ impl WordPressHandler {
             statuses.insert(url, LinkStatus::NotChecked("too many links in one call"));
         }
 
-        // 期限で確かめ終えなかった記事は、次に回す
-        let finished = posts
-            .iter()
-            .take_while(|post| {
-                post.urls.iter().all(|url| {
-                    !matches!(
-                        statuses.get(url),
-                        Some(LinkStatus::NotChecked("time limit reached")) | None
-                    )
-                })
-            })
-            .count();
+        // 期限・数の上限で確かめ終えなかった記事は、確かめ終えたリンクの
+        // 次から続ける
+        let resume = resume_point(posts, &statuses, link_offset);
+        let finished = resume.map_or(posts.len(), |(index, _)| index);
 
         let mut counts = [0usize; 4];
         let mut sections = Vec::new();
@@ -489,6 +549,11 @@ impl WordPressHandler {
             ),
             _ => format!("Checked the links to other sites: {checked} links checked."),
         };
+        if let Some(id) = started_from {
+            text.push_str(&format!(
+                " In post {id}, the first {link_offset} links to other sites were skipped (checked before)."
+            ));
+        }
         text.push_str(&format!(
             " Broken: {}. Redirected: {}. Could not tell: {}. Not checked: {}.",
             counts[Problem::Broken as usize],
@@ -510,15 +575,35 @@ impl WordPressHandler {
                 "\n\nLinks to this site ({internal}) are not checked here: use check_post_structure"
             ));
         }
-        if let (Some(offset), Some(total)) = (offset, total) {
-            let next = offset + finished as u64;
-            if next < total && !posts.is_empty() {
+        match (target, resume) {
+            (ExternalLinksTarget::Post { post_id, .. }, Some((_, next_link))) => {
                 text.push_str(&format!(
-                    "\n\nTo go on, call check_external_links again with offset {next}"
+                    "\n\nTo go on, call check_external_links again with post_id {post_id} and link_offset {next_link}"
                 ));
-            } else if !posts.is_empty() {
-                text.push_str("\n\nAll published items were checked.");
             }
+            (ExternalLinksTarget::Posts { offset, .. }, Some((index, next_link))) => {
+                let next = offset + index as u64;
+                if next_link > 0 {
+                    text.push_str(&format!(
+                        "\n\nTo go on, call check_external_links again with offset {next} and link_offset {next_link}"
+                    ));
+                } else {
+                    text.push_str(&format!(
+                        "\n\nTo go on, call check_external_links again with offset {next}"
+                    ));
+                }
+            }
+            (ExternalLinksTarget::Posts { offset, .. }, None) if !posts.is_empty() => {
+                let next = offset + finished as u64;
+                if next < total.unwrap_or(0) {
+                    text.push_str(&format!(
+                        "\n\nTo go on, call check_external_links again with offset {next}"
+                    ));
+                } else {
+                    text.push_str("\n\nAll published items were checked.");
+                }
+            }
+            _ => {}
         }
         text.push_str("\n\nA redirect is not always a problem (for example, http:// to https://). \"Could not tell\" includes sites that refuse automated requests (403, 429): open them in a browser.");
         Ok(text)
@@ -585,7 +670,12 @@ mod tests {
         let (base, count) = spawn_silent_server().await;
         let port = url(&base).port().unwrap();
         let client = external_link_client(false).unwrap();
-        let status = check_link(&client, &format!("http://localhost:{port}/")).await;
+        let status = check_link(
+            &client,
+            &format!("http://localhost:{port}/"),
+            Duration::ZERO,
+        )
+        .await;
         assert!(matches!(status, LinkStatus::Failed(_)), "{status:?}");
         assert_eq!(request_count(&count), 0);
     }
@@ -605,7 +695,18 @@ mod tests {
         ));
         assert!(matches!(
             ExternalLinksTarget::from_args(&args(serde_json::json!({"post_id": 5, "post_type": "page"}))).unwrap(),
-            ExternalLinksTarget::Post { post_id: 5, ref post_type } if post_type == "page"
+            ExternalLinksTarget::Post { post_id: 5, ref post_type, link_offset: 0 } if post_type == "page"
+        ));
+        assert!(matches!(
+            ExternalLinksTarget::from_args(&args(
+                serde_json::json!({"offset": 3, "link_offset": 40})
+            ))
+            .unwrap(),
+            ExternalLinksTarget::Posts {
+                offset: 3,
+                link_offset: 40,
+                ..
+            }
         ));
         for (value, message) in [
             (
@@ -637,7 +738,8 @@ mod tests {
         let site = url("https://blog.example/");
         let html = r#"<p><a href="https://other.example/a#x">a</a> <a href="https://other.example/a">again</a>
             <a href="/about/">about</a> <a href="https://www.blog.example/b">b</a>
-            <a href="http://127.0.0.1/admin">local</a> <a href="https://other.example:8443/">port</a></p>"#;
+            <a href="http://127.0.0.1/admin">local</a> <a href="https://other.example:8443/">port</a>
+            <a href="https://user:pw@other.example/c">credentials</a></p>"#;
         let links = post_links(
             1,
             "T".to_string(),
@@ -656,8 +758,112 @@ mod tests {
                     "https://other.example:8443/".to_string(),
                     "a port other than 80 or 443"
                 ),
+                // 利用者名・パスワードは、除いてから書く
+                (
+                    "https://other.example/c".to_string(),
+                    "it has a user name or password in it"
+                ),
             ]
         );
+    }
+
+    /// 確かめ終えていない最初の記事と、その中で前から確かめ終えた数
+    #[test]
+    fn test_resume_point() {
+        let post = |urls: &[&str]| PostLinks {
+            id: 1,
+            title: String::new(),
+            urls: urls.iter().map(|u| u.to_string()).collect(),
+            refused: Vec::new(),
+            internal: 0,
+            unreadable: None,
+        };
+        let statuses: HashMap<String, LinkStatus> = [
+            ("a", LinkStatus::Broken { status: 404 }),
+            ("b", LinkStatus::Failed("timed out".to_string())),
+            ("c", LinkStatus::NotChecked("time limit reached")),
+            ("d", LinkStatus::Broken { status: 410 }),
+        ]
+        .into_iter()
+        .map(|(u, s)| (u.to_string(), s))
+        .collect();
+        // すべて確かめた
+        assert_eq!(resume_point(&[post(&["a", "b"])], &statuses, 0), None);
+        // 1つ目の記事の途中。前の呼び出しで飛ばした分も数える
+        assert_eq!(
+            resume_point(&[post(&["a", "c", "d"])], &statuses, 5),
+            Some((0, 6))
+        );
+        // 2つ目の記事の途中（`d`は確かめたが、`c`の後なので数えない）
+        assert_eq!(
+            resume_point(&[post(&["a"]), post(&["b", "c", "d"])], &statuses, 5),
+            Some((1, 1))
+        );
+    }
+
+    /// 期限を過ぎるなら、同じホストへの間を待たずに、残りを確かめていない
+    /// とする
+    #[tokio::test]
+    async fn test_check_external_urls_does_not_wait_past_the_limit() {
+        let links = spawn_routing_server(vec![("/", "200 OK", "fine".to_string())]).await;
+        let urls: Vec<String> = (0..5).map(|i| format!("{links}/{i}")).collect();
+        let client = external_link_client(true).unwrap();
+        let started = std::time::Instant::now();
+        let statuses = check_external_urls(&client, &urls, Duration::from_millis(500)).await;
+        assert!(
+            started.elapsed() < SAME_HOST_INTERVAL,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(statuses[&urls[0]], LinkStatus::Ok { .. }),
+            "{statuses:?}"
+        );
+        for url in &urls[1..] {
+            assert!(
+                matches!(statuses[url], LinkStatus::NotChecked("time limit reached")),
+                "{statuses:?}"
+            );
+        }
+    }
+
+    /// `link_offset`で、1つ目の記事の確かめた分を飛ばす
+    #[tokio::test]
+    async fn test_check_external_links_skips_checked_links() {
+        let links = spawn_routing_server(vec![("/ok", "200 OK", "fine".to_string())]).await;
+        let posts = serde_json::json!([{
+            "id": 9,
+            "link": "https://blog.example/9/",
+            "title": {"rendered": "Nine"},
+            "content": {
+                "rendered": format!(r#"<a href="{links}/ok">ok</a> <a href="{links}/gone">gone</a>"#),
+                "protected": false
+            }
+        }]);
+        let (base, _) =
+            spawn_routing_capturing_server(vec![("/wp-json/wp/v2/posts?", posts.to_string())])
+                .await;
+        let handler = handler_for_local_server(base);
+        let target = ExternalLinksTarget::Posts {
+            post_type: "post".to_string(),
+            offset: 0,
+            count: 20,
+            link_offset: 1,
+        };
+        let text = handler
+            .check_external_links_text(&target, true)
+            .await
+            .unwrap();
+        assert!(text.contains("1 links checked"), "{text}");
+        assert!(
+            text.contains("In post 9, the first 1 links to other sites were skipped"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("- broken (404): {links}/gone")),
+            "{text}"
+        );
+        assert!(text.contains("All published items were checked."), "{text}");
     }
 
     #[test]
@@ -706,6 +912,7 @@ mod tests {
             post_type: "post".to_string(),
             offset: 7,
             count: 20,
+            link_offset: 0,
         };
         let handler = handler_for_local_server(base);
         let text = crate::mcp::with_call_deadline(
@@ -753,6 +960,7 @@ mod tests {
             post_type: "post".to_string(),
             offset: 0,
             count: 20,
+            link_offset: 0,
         };
         let started = std::time::Instant::now();
         let text = handler

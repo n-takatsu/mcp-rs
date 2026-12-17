@@ -649,8 +649,9 @@ Warnings:
 - `post_type` (string, optional): `post` (default), `page`, or an allowed custom post type
 - `offset` (integer, optional; without `post_id`): how many published items to skip, in order of ID, oldest first (default 0)
 - `count` (integer, optional; without `post_id`): how many published items to read, 1 to 100 (default 20)
+- `link_offset` (integer, optional): how many links to other sites to skip in the first item (default 0). Use the value that the previous call gave
 
-Without `post_id`, the tool reads the published items in order of ID and checks their links. When it cannot finish them all in one call, it says which `offset` to use next, so call it again with that offset until it says that all published items were checked. An item gets its ID when it is first saved, so an old draft published in the meantime can fall before the offset and be skipped: start again from 0 now and then.
+Without `post_id`, the tool reads the published items in order of ID and checks their links. When it cannot finish them all in one call, it says which `offset` to use next, so call it again with that offset until it says that all published items were checked. When it stops in the middle of an item (an item with more than 100 links, or many links to one site), it also gives a `link_offset`, so the next call goes on from the first link not yet checked. With `post_id`, it gives a `link_offset` in the same way. An item gets its ID when it is first saved, so an old draft published in the meantime can fall before the offset and be skipped: start again from 0 now and then.
 
 Each link is requested once per call, without signing in, with `HEAD` (`GET` if the site refuses `HEAD`; the body is not read). The result for each link is:
 
@@ -662,8 +663,8 @@ Each link is requested once per call, without signing in, with `HEAD` (`GET` if 
 
 Limits, to keep the requests safe and polite:
 
-- Only `http://` and `https://` links on port 80 or 443 are requested, and only to public addresses. A link to this machine, a private network (such as `192.168.x.x` or `10.x.x.x`), a link-local address (such as a cloud's metadata address `169.254.169.254`) or `localhost` is not requested. mcp-rs checks the address after looking up the name, so a name that points to such an address is not requested either. Links with a user name or password in them are not requested. The proxy settings of the environment (`HTTPS_PROXY`) are not used
-- At most 100 different links per call. Requests go to at most 4 sites at a time, one at a time to each site with 1 second between them, each for up to 10 seconds, and 90 seconds in all. Over HTTP, the tool also stops before the time limit of the request (see [Time limit of a request](../security/#response-timeout))
+- Only `http://` and `https://` links on port 80 or 443 are requested, and only to public addresses. A link to this machine, a private network (such as `192.168.x.x` or `10.x.x.x`), a link-local address (such as a cloud's metadata address `169.254.169.254`) or `localhost` is not requested. mcp-rs checks the address after looking up the name, so a name that points to such an address is not requested either. Links with a user name or password in them are not requested (the result shows them without the user name and password). The proxy settings of the environment (`HTTPS_PROXY`) are not used
+- At most 100 different links per call. Requests go to at most 4 sites at a time, one at a time to each site with 1 second between them (also before `GET` when a site refuses `HEAD`), each for up to 10 seconds, and 90 seconds in all. Over HTTP, the tool also stops before the time limit of the request (see [Time limit of a request](../security/#response-timeout))
 - The sites that the links point to see requests from the machine that runs mcp-rs, with the User-Agent `mcp-rs/1.0 (link checker)`
 - The tool is read-only, so it is in `@read_only`. Its annotations say that it reaches other sites (`openWorldHint`)
 
