@@ -591,6 +591,21 @@ fn link_check_client(site: &url::Url) -> Result<Client, McpError> {
         .map_err(McpError::Http)
 }
 
+/// 転送先（`Location`）を、利用者名・パスワードを除いて書く。それが無ければ、
+/// 相対URLも含めて、そのまま書く（PR #919のレビュー）
+fn location_without_credentials(location: &str, base: &str) -> String {
+    let resolved = url::Url::parse(location)
+        .or_else(|_| url::Url::parse(base).and_then(|base| base.join(location)));
+    match resolved {
+        Ok(mut url) if !url.username().is_empty() || url.password().is_some() => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        }
+        _ => location.to_string(),
+    }
+}
+
 /// 1つのページを`HEAD`で読み、状態を返す。`HEAD`を受け付けない
 /// サーバーには`GET`で送り直す（本文は読まない）。`GET`の前に
 /// `fallback_delay`だけ待つ（同じホストへの間隔。#895）
@@ -639,8 +654,10 @@ pub(super) async fn check_link(client: &Client, url: &str, fallback_delay: Durat
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("(no Location)")
-                .to_string(),
+                .map_or_else(
+                    || "(no Location)".to_string(),
+                    |location| location_without_credentials(location, url),
+                ),
         },
         404 | 410 => LinkStatus::Broken { status },
         _ => LinkStatus::Other { status },
@@ -778,6 +795,23 @@ impl WordPressHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_location_without_credentials() {
+        let base = "https://a.example/x";
+        for (location, expected) in [
+            ("https://b.example/y", "https://b.example/y"),
+            ("/moved", "/moved"),
+            ("https://user:pw@b.example/y", "https://b.example/y"),
+            ("//user@b.example/y", "https://b.example/y"),
+        ] {
+            assert_eq!(
+                location_without_credentials(location, base),
+                expected,
+                "{location}"
+            );
+        }
+    }
 
     fn site() -> url::Url {
         url::Url::parse("https://example.com/").unwrap()
