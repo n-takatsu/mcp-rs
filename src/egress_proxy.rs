@@ -152,8 +152,9 @@ impl Policy {
 }
 
 /// 外の（公開の）アドレスか。ループバック・プライベート・リンクローカル・
-/// CGNAT・文書用・マルチキャスト等は`false`
-fn is_public(ip: IpAddr) -> bool {
+/// CGNAT・文書用・マルチキャスト等は`false`。WordPressの記事の外部リンクの
+/// 確かめ（#895）でも使う
+pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, c, _] = v4.octets();

@@ -582,6 +582,39 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
+            name: "check_external_links".to_string(),
+            title: Some("Check links to other sites".to_string()),
+            description: "Check the links to other sites in published posts or pages, and report, post by post, the broken ones (404 or 410), the redirected ones (with where they go) and the ones that could not be checked. Changes nothing. Each link is requested once without signing in, with HEAD (GET without reading the body when HEAD is refused); redirects are reported, not followed. For safety, only http and https links on port 80 or 443 to public addresses are requested (never this machine or a private network). Without post_id, it reads the published items of post_type in order of ID, oldest first: count items from offset; when it cannot finish them all (at most 100 links per call, one request at a time to each site with a pause between, and a time limit), it says which offset to use next. With post_id, it checks that item only. Links to this site are not checked here: use check_post_structure. Use update_post or replace_in_posts to fix links.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "number",
+                        "description": "Check only this post or page (any status the credentials can read). Without it, published items are checked from offset"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "description": "Content type: 'post' (default), 'page', or a type in post_types of the config",
+                        "default": "post"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Without post_id: how many published items to skip, in order of ID (default 0). Use the offset the previous call gave to go on",
+                        "default": 0
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Without post_id: how many published items to read (1 to 100, default 20). Fewer are checked when they have more than 100 links in all",
+                        "default": 20
+                    }
+                }
+            }),
+            ..Default::default()
+        },
+        Tool {
             name: "measure_page_speed".to_string(),
             title: Some("Measure how fast a page loads".to_string()),
             description: "Measure how fast a public page of this WordPress site loads, with Google PageSpeed Insights (Lighthouse). Changes nothing. The page URL is sent to Google, which loads the page without signing in, so only published pages can be measured (not drafts or private posts), and only pages of this site. Takes about 10 to 60 seconds. Returns the performance score (0-100), the lab metrics (LCP, CLS, TBT, FCP, Speed Index), the field data from real Chrome users over the last 28 days if the page has enough visits (LCP, INP, CLS, FCP, rated FAST, AVERAGE or SLOW), and up to 5 opportunities with their estimated savings. Without an API key in [pagespeed] of the config file, Google allows only a small quota shared by all users.".to_string(),

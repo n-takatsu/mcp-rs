@@ -65,9 +65,9 @@ struct Heading {
 
 /// 本文のリンク
 #[derive(Debug, PartialEq)]
-struct ContentLink {
+pub(super) struct ContentLink {
     /// 絶対URL（`#`の後を除く）
-    url: String,
+    pub(super) url: String,
     text: String,
 }
 
@@ -81,9 +81,9 @@ struct ContentImage {
 
 /// 本文から取り出したもの
 #[derive(Debug, Default, PartialEq)]
-struct PostStructure {
+pub(super) struct PostStructure {
     headings: Vec<Heading>,
-    links: Vec<ContentLink>,
+    pub(super) links: Vec<ContentLink>,
     images: Vec<ContentImage>,
     /// ページの中への`#`だけのリンクの数
     fragment_links: usize,
@@ -91,7 +91,7 @@ struct PostStructure {
 
 /// サイトの中へのリンクを確かめた結果
 #[derive(Debug, Clone, PartialEq)]
-enum LinkStatus {
+pub(super) enum LinkStatus {
     /// 読めた。`post`は、WordPressが応答に付けた投稿（`post 12`等）。
     /// `redirected_to`は、転送された先
     Ok {
@@ -167,7 +167,7 @@ fn attributes(attrs: &str) -> HashMap<String, String> {
 
 /// 本文のHTMLから、見出し・リンク・画像を取り出す。相対URLは`page_url`
 /// （記事のURL）を基に絶対URLにする
-fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
+pub(super) fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
     let html = COMMENT_RE.replace_all(html, "");
     let html = SCRIPT_RE.replace_all(&html, "");
     let mut structure = PostStructure::default();
@@ -278,7 +278,7 @@ fn heading_warnings(headings: &[Heading]) -> Vec<String> {
 }
 
 /// 同じサイトか。`www.`の有無は同じと見る
-fn same_site(url: &url::Url, site: &url::Url) -> bool {
+pub(super) fn same_site(url: &url::Url, site: &url::Url) -> bool {
     let strip = |host: &str| {
         let host = host.to_ascii_lowercase();
         host.strip_prefix("www.")
@@ -588,7 +588,7 @@ fn link_check_client(site: &url::Url) -> Result<Client, McpError> {
 
 /// 1つのページを`HEAD`で読み、状態を返す。`HEAD`を受け付けない
 /// サーバーには`GET`で送り直す（本文は読まない）
-async fn check_link(client: &Client, url: &str) -> LinkStatus {
+pub(super) async fn check_link(client: &Client, url: &str) -> LinkStatus {
     let send = |method: reqwest::Method| client.request(method, url).send();
     // `HEAD`から`GET`に切り替えても、合わせて`LINK_CHECK_TIMEOUT`まで
     // （PR #884のレビュー）
