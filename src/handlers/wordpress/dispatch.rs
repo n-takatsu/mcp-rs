@@ -2093,15 +2093,22 @@ pub(super) fn check_saved_front_page(
     if same_show && same_page {
         return Ok(());
     }
+    // トップページと投稿一覧のページを取り違えないよう、項目の名前を付ける
+    let pages: String = [
+        ("page_on_front", settings.page_on_front),
+        ("page_for_posts", settings.page_for_posts),
+    ]
+    .into_iter()
+    .filter_map(|(name, id)| id.map(|id| format!(", {name}: {id}")))
+    .collect();
     Err(McpError::ExternalApi(format!(
-        "WordPress accepted the request but did not save the front page as asked: it now shows '{}'{}. Check it with get_settings; a plugin or the theme may control the front page",
+        "WordPress accepted the request but did not save the front page as asked: it now has show_on_front: '{}'{pages}. Check it with get_settings; a plugin or the theme may control the front page",
         // 応答の文字列をそのまま入れない（監査ログに残る。PR #917のレビュー）
         match settings.show_on_front.as_deref() {
             Some("page") => "page",
             Some("posts") => "posts",
             _ => "unknown",
-        },
-        saved_page.map_or(String::new(), |id| format!(" with page ID {id}"))
+        }
     )))
 }
 

@@ -787,6 +787,25 @@ mod tests {
             assert!(!error.contains("secret"), "{error}");
         }
     }
+
+    /// エラーで、トップページと投稿一覧のページのIDを取り違えない
+    /// （PR #917のレビュー）
+    #[test]
+    fn test_front_page_error_names_each_page_id() {
+        let settings: WordPressSettings = serde_json::from_value(serde_json::json!({
+            "show_on_front": "page", "page_on_front": 9, "page_for_posts": 4
+        }))
+        .unwrap();
+        let error =
+            dispatch::check_saved_front_page(&settings, "posts", settings.page_for_posts, Some(4))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("show_on_front: 'page', page_on_front: 9, page_for_posts: 4."),
+            "{error}"
+        );
+    }
+
     use crate::config::RateLimitConfig;
 
     #[test]
