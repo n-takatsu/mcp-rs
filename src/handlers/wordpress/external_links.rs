@@ -207,6 +207,10 @@ fn post_links(
         internal: 0,
         unreadable: None,
     };
+    // 同じURLは1つにする（リンクの多い記事でも、比べる回数が増えないよう
+    // `HashSet`で）
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut seen_refused = std::collections::HashSet::new();
     for link in structure.links {
         let Ok(url) = url::Url::parse(&link.url) else {
             continue;
@@ -221,10 +225,10 @@ fn post_links(
             refusal(&url, allow_private)
         };
         if let Some(reason) = reason {
-            if !post.refused.iter().any(|(u, _)| *u == link.url) {
+            if seen_refused.insert(link.url.clone()) {
                 post.refused.push((link.url, reason));
             }
-        } else if !post.urls.contains(&link.url) {
+        } else if seen_urls.insert(link.url.clone()) {
             post.urls.push(link.url);
         }
     }
@@ -575,30 +579,34 @@ impl WordPressHandler {
                 "\n\nLinks to this site ({internal}) are not checked here: use check_post_structure"
             ));
         }
+        // 続きの案内。`post_type`も書く（書かないと`post`に戻る）
+        let go_on = |args: String| {
+            let post_type = match target {
+                ExternalLinksTarget::Post { post_type, .. }
+                | ExternalLinksTarget::Posts { post_type, .. } => post_type,
+            };
+            format!(
+                "\n\nTo go on, call check_external_links again with {args} and post_type {post_type}"
+            )
+        };
         match (target, resume) {
             (ExternalLinksTarget::Post { post_id, .. }, Some((_, next_link))) => {
-                text.push_str(&format!(
-                    "\n\nTo go on, call check_external_links again with post_id {post_id} and link_offset {next_link}"
-                ));
+                text.push_str(&go_on(format!(
+                    "post_id {post_id}, link_offset {next_link}"
+                )));
             }
             (ExternalLinksTarget::Posts { offset, .. }, Some((index, next_link))) => {
                 let next = offset + index as u64;
-                if next_link > 0 {
-                    text.push_str(&format!(
-                        "\n\nTo go on, call check_external_links again with offset {next} and link_offset {next_link}"
-                    ));
+                text.push_str(&go_on(if next_link > 0 {
+                    format!("offset {next}, link_offset {next_link}")
                 } else {
-                    text.push_str(&format!(
-                        "\n\nTo go on, call check_external_links again with offset {next}"
-                    ));
-                }
+                    format!("offset {next}")
+                }));
             }
             (ExternalLinksTarget::Posts { offset, .. }, None) if !posts.is_empty() => {
                 let next = offset + finished as u64;
                 if next < total.unwrap_or(0) {
-                    text.push_str(&format!(
-                        "\n\nTo go on, call check_external_links again with offset {next}"
-                    ));
+                    text.push_str(&go_on(format!("offset {next}")));
                 } else {
                     text.push_str("\n\nAll published items were checked.");
                 }
@@ -926,7 +934,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("To go on, call check_external_links again with offset 7"),
+            text.contains(
+                "To go on, call check_external_links again with offset 7 and post_type post"
+            ),
             "{text}"
         );
         assert_eq!(request_count(&count), 0);

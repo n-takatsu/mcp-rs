@@ -613,7 +613,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "link_offset": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "How many links to other sites to skip in the first item (default 0). Use the link_offset the previous call gave, when it stopped in the middle of an item",
+                        "description": "How many links to skip in the first item (default 0). Only the links that are requested count, each URL once: links to this site, links that are not requested for safety, and repeated URLs do not count. Use the link_offset the previous call gave, when it stopped in the middle of an item",
                         "default": 0
                     }
                 }

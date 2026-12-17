@@ -649,9 +649,9 @@ Warnings:
 - `post_type` (string, optional): `post` (default), `page`, or an allowed custom post type
 - `offset` (integer, optional; without `post_id`): how many published items to skip, in order of ID, oldest first (default 0)
 - `count` (integer, optional; without `post_id`): how many published items to read, 1 to 100 (default 20)
-- `link_offset` (integer, optional): how many links to other sites to skip in the first item (default 0). Use the value that the previous call gave
+- `link_offset` (integer, optional): how many links to skip in the first item (default 0). Only the links that are requested count, each URL once: links to this site, links that are not requested (see the limits below) and repeated URLs do not count. Use the value that the previous call gave
 
-Without `post_id`, the tool reads the published items in order of ID and checks their links. When it cannot finish them all in one call, it says which `offset` to use next, so call it again with that offset until it says that all published items were checked. When it stops in the middle of an item (an item with more than 100 links, or many links to one site), it also gives a `link_offset`, so the next call goes on from the first link not yet checked. With `post_id`, it gives a `link_offset` in the same way. An item gets its ID when it is first saved, so an old draft published in the meantime can fall before the offset and be skipped: start again from 0 now and then.
+Without `post_id`, the tool reads the published items in order of ID and checks their links. When it cannot finish them all in one call, it says which `offset` (with the `post_type`) to use next, so call it again with that offset until it says that all published items were checked. When it stops in the middle of an item (an item with more than 100 links, or many links to one site), it also gives a `link_offset`, so the next call goes on from the first link not yet checked. With `post_id`, it gives a `link_offset` in the same way. An item gets its ID when it is first saved, so an old draft published in the meantime can fall before the offset and be skipped: start again from 0 now and then.
 
 Each link is requested once per call, without signing in, with `HEAD` (`GET` if the site refuses `HEAD`; the body is not read). The result for each link is:
 
