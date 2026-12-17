@@ -204,6 +204,10 @@ struct Inline {
     sole_image: Option<(String, String, String)>,
 }
 
+/// リストの項目は文中の要素だけを持てるので、区切り線を入れられない。黙って
+/// 落とさずに断る（#910）
+const RULE_IN_LIST_ITEM: &str = "a list item contains a horizontal rule (such as --- or ***), which a list block cannot hold; put the rule outside the list";
+
 struct Converter<'a> {
     events: Vec<Event<'a>>,
     pos: usize,
@@ -406,6 +410,8 @@ impl<'a> Converter<'a> {
                     html.push_str(&image_tag(&dest_url, &alt, &title, None));
                     images.push((dest_url.to_string(), alt, title.to_string()));
                 }
+                // リストの項目の中の区切り線（#910）
+                Event::Rule => self.fail(RULE_IN_LIST_ITEM),
                 // 文中で対応していない要素（ふつうは無い）は、中身の文字だけ残す
                 Event::Start(tag) => {
                     other = true;
@@ -449,6 +455,8 @@ impl<'a> Converter<'a> {
                 Event::End(_) => depth -= 1,
                 Event::Text(t) | Event::Code(t) => text.push_str(&t),
                 Event::SoftBreak | Event::HardBreak => text.push(' '),
+                // リストの項目の中の引用の区切り線（#910）
+                Event::Rule => self.fail(RULE_IN_LIST_ITEM),
                 _ => {}
             }
         }
@@ -742,6 +750,23 @@ fn image_block(src: &str, alt: &str, title: &str, media: Option<&MediaImage>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// リストの項目の中の区切り線は、黙って落とさずに断る（#910）
+    #[test]
+    fn test_rule_in_a_list_item_is_refused() {
+        for markdown in [
+            "- a\n\n  ***\n\n  b",
+            "- a\n  ***\n  b",
+            "- ***",
+            "1. > a\n   >\n   > ***",
+        ] {
+            let error = markdown_to_blocks(markdown).unwrap_err();
+            assert!(error.contains("horizontal rule"), "{markdown:?}: {error}");
+        }
+        assert!(markdown_to_blocks("- a\n\n***\n\n- b")
+            .unwrap()
+            .contains("wp:separator"));
+    }
 
     fn md(markdown: &str) -> String {
         markdown_to_blocks(markdown).unwrap()

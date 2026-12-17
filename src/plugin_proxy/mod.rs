@@ -627,6 +627,7 @@ impl PluginHandler {
             discarding: false,
             next_id: 1,
             stopped: None,
+            failed: false,
             // 起動に失敗して`connection`を破棄するときも、コンテナ・Jobを消す
             cleanup,
             started: false,
@@ -910,6 +911,13 @@ impl PluginHandler {
                 Err(self.shutting_down_error())
             }
             result = call => result.unwrap_or_else(|_| {
+                // 期限の直前にプラグインとの通信が切れ、その理由を集めている
+                // 間に期限が来た。期限切れではなく、止まったことを返す（#910）
+                if let Ok(connection) = self.connection.try_lock() {
+                    if let Some(reason) = connection.stopped.as_ref().filter(|_| connection.failed) {
+                        return Err(connection.not_running_error(reason));
+                    }
+                }
                 Err(McpError::ExternalApi(format!(
                     "plugin '{}' did not respond within {} seconds",
                     self.name,
@@ -1024,6 +1032,16 @@ impl McpHandler for PluginHandler {
             state,
             self.tools.len()
         ))
+    }
+
+    async fn is_running(&self) -> bool {
+        // 呼び出しの最中は、動いているとする（`status`と同じ）
+        match self.connection.try_lock() {
+            Ok(mut connection) => {
+                connection.stopped.is_none() && !matches!(connection.child.try_wait(), Ok(Some(_)))
+            }
+            Err(_) => true,
+        }
     }
 
     async fn list_resources(&self) -> Result<Vec<Resource>, McpError> {
@@ -1306,6 +1324,13 @@ pub(crate) mod tests {
                                 "result": text_result("bye".to_string())
                             }));
                             std::process::exit(4)
+                        }
+                        // 出力だけを閉じ、プロセスは残る（#910）
+                        "exit" if args.get("close_output").is_some() => {
+                            std::thread::sleep(Duration::from_millis(300));
+                            close_stdout();
+                            std::thread::sleep(Duration::from_secs(60));
+                            return;
                         }
                         "exit" => std::process::exit(3),
                         "cancels" => text_result(Value::Array(cancels.clone()).to_string()),
@@ -2156,6 +2181,41 @@ password = \"secret\"
             .unwrap_err();
         assert!(error.to_string().contains("not running"), "{}", error);
         assert_eq!(handler.list_tools().await.unwrap().len(), 11);
+    }
+
+    /// このプロセスの標準出力を閉じる（テスト用のプラグインから呼ぶ）
+    fn close_stdout() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            // SAFETY: テスト用のプロセスは、この後に標準出力を使わない
+            drop(unsafe { OwnedHandle::from_raw_handle(std::io::stdout().as_raw_handle()) });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            // SAFETY: テスト用のプロセスは、この後に標準出力を使わない
+            drop(unsafe { OwnedFd::from_raw_fd(std::io::stdout().as_raw_fd()) });
+        }
+    }
+
+    /// 止まった理由を集めている間に期限が来ても、期限切れではなく、止まった
+    /// ことを返す（#910）
+    #[tokio::test]
+    async fn test_plugin_that_stops_just_before_the_deadline_is_not_a_timeout() {
+        let mut config = test_plugin_config("closing");
+        config.call_timeout_seconds = Some(1);
+        let handler = PluginHandler::start(&config).await.unwrap();
+        assert!(handler.is_running().await);
+        let error = call(&handler, "closing__exit", json!({ "close_output": true }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("is not running (the plugin process exited)"),
+            "{error}"
+        );
+        assert!(!handler.is_running().await);
     }
 
     /// 呼び出しの無い間に止まったプラグインも、状態に終了コードと標準エラーの

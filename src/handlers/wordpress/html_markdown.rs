@@ -122,6 +122,8 @@ struct Writer {
     pre: usize,
     /// `<pre>`の中身。閉じたときに、中身に合う長さの囲みで書く
     pre_text: String,
+    /// 直前が`<pre>`の開始タグか（その直後の改行だけは、中身に入らない）
+    pre_opened: bool,
     /// コードの行の、`out`での始まりの位置（`finish`で空白・空行を変えない）
     verbatim: std::collections::HashSet<usize>,
     /// `<code>`（`<pre>`の外）の中身。閉じたときに、中身に合う数の`` ` ``で囲む
@@ -165,6 +167,19 @@ const BLOCKS: &[&str] = &[
     "html",
 ];
 
+/// 文中のコードの中身。続く空白はそのまま残し、改行（と、その前後の空白）
+/// だけを1つの空白にする（Markdownの文中のコードは、改行を持てない、#910）
+fn code_span_text(code: &str) -> String {
+    if !code.contains(['\n', '\r']) {
+        return code.to_string();
+    }
+    code.split(['\n', '\r'])
+        .map(|line| line.trim_matches([' ', '\t']))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Writer {
     fn start(&mut self, name: &str, tag: &Tag) {
         if self.skip > 0 {
@@ -181,6 +196,7 @@ impl Writer {
         }
         // コードの中の書式は書かない（Markdownのコードの中では、印にならない）
         if self.pre > 0 {
+            self.pre_opened = false;
             match name {
                 "pre" => self.pre += 1,
                 "br" => self.pre_text.push('\n'),
@@ -218,6 +234,7 @@ impl Writer {
             "pre" if self.tables.is_empty() => {
                 self.pre = 1;
                 self.pre_text.clear();
+                self.pre_opened = true;
             }
             "blockquote" if self.tables.is_empty() => {
                 self.block();
@@ -383,10 +400,15 @@ impl Writer {
             "del" | "s" | "strike" => self.inline("~~"),
             "code" if self.pre == 0 => {
                 if let Some(code) = self.code.take() {
-                    let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let code = code_span_text(&code);
                     if !code.is_empty() {
                         let fence = "`".repeat(longest_run(&code, '`') + 1);
-                        let pad = if code.starts_with('`') || code.ends_with('`') {
+                        // 両端が空白のときも足す（Markdownは、両端の空白を
+                        // 1つずつ除く。空白だけのコードは除かない）
+                        let spaced = code.starts_with(' ')
+                            && code.ends_with(' ')
+                            && !code.trim_matches(' ').is_empty();
+                        let pad = if spaced || code.starts_with('`') || code.ends_with('`') {
                             " "
                         } else {
                             ""
@@ -414,6 +436,15 @@ impl Writer {
             return;
         }
         if self.pre > 0 {
+            // `<pre>`の直後の改行は、HTMLでも中身に入らない。`<pre><code>`の
+            // 後の改行は、コードの1行目の空行（#910）
+            let text = if std::mem::take(&mut self.pre_opened) {
+                text.strip_prefix("\r\n")
+                    .or_else(|| text.strip_prefix('\n'))
+                    .unwrap_or(text)
+            } else {
+                text
+            };
             self.pre_text.push_str(text);
             return;
         }
@@ -449,9 +480,7 @@ impl Writer {
     /// 長い囲みにする（PR #896のレビュー）
     fn write_code_block(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n");
-        // `<pre>`の直後の改行は、HTMLでも中身に入らない
-        let text = text.strip_prefix('\n').unwrap_or(&text);
-        let text = text.strip_suffix('\n').unwrap_or(text);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
         let fence = "`".repeat(longest_run(text, '`').max(2) + 1);
         self.block();
         self.raw(&fence);
@@ -712,5 +741,17 @@ https://www.youtube.com/watch?v=abc
         assert_eq!(html_to_markdown("<!-- wp:spacer --><div></div>"), "");
         assert_eq!(html_to_markdown("# not a heading"), "\\# not a heading\n");
         assert_eq!(html_to_markdown("<code>a`b</code>"), "``a`b``\n");
+        // 続く空白は残し、改行だけを空白にする（#910）
+        assert_eq!(html_to_markdown("<code>a  b</code>"), "`a  b`\n");
+        assert_eq!(html_to_markdown("<code>a\n  b</code>"), "`a b`\n");
+        assert_eq!(html_to_markdown("<code> a </code>"), "`  a  `\n");
+        // `<pre><code>`の後の改行は、コードの空行。`<pre>`の直後の改行だけを
+        // 除く（#910）
+        assert_eq!(
+            html_to_markdown("<pre><code>\nx</code></pre>"),
+            "```\n\nx\n```\n"
+        );
+        assert_eq!(html_to_markdown("<pre>\nx</pre>"), "```\nx\n```\n");
+        assert_eq!(html_to_markdown("<pre>\n\nx</pre>"), "```\n\nx\n```\n");
     }
 }

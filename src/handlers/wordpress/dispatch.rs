@@ -2031,6 +2031,12 @@ impl WordPressHandler {
                         ));
                     }
                     let settings = self.set_front_page(page_id).await?;
+                    check_saved_front_page(
+                        &settings,
+                        "page",
+                        settings.page_on_front,
+                        Some(page_id),
+                    )?;
                     format!(
                         "Front page set to static page ID: {} (Show on front: {})",
                         page_id,
@@ -2042,7 +2048,13 @@ impl WordPressHandler {
                             "page_id is used only with show 'page'; to set the page that lists the posts, use posts_page_id".to_string(),
                         ));
                     }
-                    self.set_front_page_to_posts(posts_page_id).await?;
+                    let settings = self.set_front_page_to_posts(posts_page_id).await?;
+                    check_saved_front_page(
+                        &settings,
+                        "posts",
+                        settings.page_for_posts,
+                        posts_page_id,
+                    )?;
                     format!(
                         "Front page set to latest posts{}",
                         match posts_page_id {
@@ -2060,6 +2072,44 @@ impl WordPressHandler {
             _ => Err(McpError::ToolNotFound(params.name)),
         }
     }
+}
+
+/// `set_front_page`の応答が、求めたとおりか（#910）。違えばエラー。応答に
+/// 無い項目は、確かめられないので見ない
+pub(super) fn check_saved_front_page(
+    settings: &WordPressSettings,
+    show: &str,
+    saved_page: Option<u64>,
+    page: Option<u64>,
+) -> Result<(), McpError> {
+    let same_show = settings
+        .show_on_front
+        .as_deref()
+        .is_none_or(|saved| saved == show);
+    let same_page = match (saved_page, page) {
+        (Some(saved), Some(page)) => saved == page,
+        _ => true,
+    };
+    if same_show && same_page {
+        return Ok(());
+    }
+    // トップページと投稿一覧のページを取り違えないよう、項目の名前を付ける
+    let pages: String = [
+        ("page_on_front", settings.page_on_front),
+        ("page_for_posts", settings.page_for_posts),
+    ]
+    .into_iter()
+    .filter_map(|(name, id)| id.map(|id| format!(", {name}: {id}")))
+    .collect();
+    Err(McpError::ExternalApi(format!(
+        "WordPress accepted the request but did not save the front page as asked: it now has show_on_front: '{}'{pages}. Check it with get_settings; a plugin or the theme may control the front page",
+        // 応答の文字列をそのまま入れない（監査ログに残る。PR #917のレビュー）
+        match settings.show_on_front.as_deref() {
+            Some("page") => "page",
+            Some("posts") => "posts",
+            _ => "unknown",
+        }
+    )))
 }
 
 /// 項目のツールの`taxonomy`（#876）。タクソノミーの名前か`rest_base`

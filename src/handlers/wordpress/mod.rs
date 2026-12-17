@@ -103,7 +103,8 @@ const RATE_LIMIT_CLIENT_ID: &str = "wordpress-tool-calls";
 /// 確認するか等を決める。
 /// - 変更しないツール（`get_*`等）: 読み取り専用
 /// - `create_*`・`upload_*`: 新しく作る。既存のものは変えないが、繰り返すと
-///   その分作られる
+///   その分作られる。`create_menu_item`だけは、`position`を渡すと、ほかの
+///   項目の順も書き換える（#910）
 /// - `update_*`・`set_*`・`delete_*`・`restore_*`: 既存のものを上書き・削除する。同じ引数で
 ///   繰り返しても、追加の影響は無い
 ///
@@ -134,7 +135,7 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
         && name != "run_rest_request";
     ToolAnnotations {
         read_only_hint: Some(false),
-        destructive_hint: Some(!creates),
+        destructive_hint: Some(!creates || name == "create_menu_item"),
         idempotent_hint: Some(idempotent),
         ..base
     }
@@ -293,29 +294,50 @@ fn extract_target_id(
     tool_name: &str,
     arguments: &Option<HashMap<String, serde_json::Value>>,
 ) -> Option<String> {
-    let key = target_id_key(tool_name)?;
-    let value = arguments.as_ref()?.get(key)?;
+    let arguments = arguments.as_ref()?;
+    let mut key = target_id_key(tool_name)?;
+    // 最新の投稿を表示する設定では、投稿の一覧のページを変える（#910）。
+    // `0`は、その割り当てを外す
+    if tool_name == "set_front_page"
+        && arguments.get("show").and_then(|v| v.as_str()) == Some("posts")
+    {
+        key = "posts_page_id";
+        if arguments.get(key).and_then(|v| v.as_u64()) == Some(0) {
+            return Some("0".to_string());
+        }
+    }
+    let value = arguments.get(key).filter(|value| !value.is_null())?;
     // 汎用のRESTツールの経路は、確かめる前に記録するので、経路の形のもの
     // だけを残す。URLの資格情報等を、監査ログに書かない（PR #887のレビュー）
     if key == "path" {
         return Some(loggable_rest_path(value));
     }
-    // 再利用ブロック・メニューのIDは、正の整数だけを残す（PR #889のレビュー）
-    // `get_post_markdown`の記事のIDも（PR #896のレビュー）
-    if matches!(key, "block_id" | "menu_id" | "item_id") || tool_name == "get_post_markdown" {
-        return Some(
-            positive_integer_id(value)
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| NOT_A_TARGET.to_string()),
-        );
-    }
-    Some(match value {
-        serde_json::Value::String(s) => s.clone(),
-        // オブジェクト・配列は、確かめる前の値なので、中身（資格情報等で
-        // ありうる）を監査ログに書かない（PR #889のレビュー）
-        serde_json::Value::Object(_) | serde_json::Value::Array(_) => NOT_A_TARGET.to_string(),
-        other => other.to_string(),
-    })
+    // 確かめる前の値なので、対象の形のものだけを残す。ほかの値（誤って渡した
+    // 資格情報等でありうる）は、監査ログに書かない（PR #889のレビュー、#910）
+    let target = match key {
+        // abilityの名前・パターンの名前
+        "name" => value
+            .as_str()
+            .map(str::trim)
+            .filter(|name| match tool_name {
+                "get_block_patterns" => is_loggable_pattern_name(name),
+                _ => is_ability_name(name),
+            })
+            .map(str::to_string),
+        // ほかは、どれも数値のID
+        _ => positive_integer_id(value).map(|id| id.to_string()),
+    };
+    Some(target.unwrap_or_else(|| NOT_A_TARGET.to_string()))
+}
+
+/// 監査ログに残してよいパターンの名前（`twentytwentyfive/cta`等）か
+fn is_loggable_pattern_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.contains("//")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
 }
 
 /// 対象の形をしていない値の、監査ログでの書き方
@@ -572,7 +594,7 @@ impl WordPressHandler {
             entry = entry.add_metadata("target_id".to_string(), target_id.to_string());
         }
         if let Err(e) = result {
-            entry = entry.add_metadata("error".to_string(), e.to_string());
+            entry = entry.add_metadata("error".to_string(), e.audit_text());
         }
         let entry = crate::mcp::audit_tool_call_context(entry, started);
 
@@ -1345,11 +1367,66 @@ mod tests {
             extract_target_id("set_front_page", &args(serde_json::json!({"page_id": 99}))),
             Some("99".to_string())
         );
-        // 文字列はそのまま
-        assert_eq!(
-            extract_target_id("get_post", &args(serde_json::json!({"post_id": "abc"}))),
-            Some("abc".to_string())
-        );
+        // 最新の投稿を表示するときは、投稿の一覧のページ（#910）
+        for (value, expected) in [
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 5}),
+                Some("5"),
+            ),
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 0}),
+                Some("0"),
+            ),
+            (serde_json::json!({"show": "posts"}), None),
+            (
+                serde_json::json!({"show": "page", "page_id": 9, "posts_page_id": 5}),
+                Some("9"),
+            ),
+        ] {
+            assert_eq!(
+                extract_target_id("set_front_page", &args(value.clone())).as_deref(),
+                expected,
+                "{value}"
+            );
+        }
+        // 確かめていない文字列は残さない（#910）
+        for (tool, value) in [
+            ("get_post", serde_json::json!({"post_id": "secret"})),
+            (
+                "compare_revisions",
+                serde_json::json!({"post_id": "secret"}),
+            ),
+            ("delete_media", serde_json::json!({"media_id": -1})),
+            ("update_term", serde_json::json!({"term_id": "secret"})),
+            ("update_comment", serde_json::json!({"comment_id": 1.5})),
+            (
+                "run_ability",
+                serde_json::json!({"name": "https://user:secret@example.com/x"}),
+            ),
+            (
+                "get_block_patterns",
+                serde_json::json!({"name": "https://user:secret@example.com/x"}),
+            ),
+            (
+                "get_block_patterns",
+                serde_json::json!({"name": "https://example.com/secret"}),
+            ),
+        ] {
+            assert_eq!(
+                extract_target_id(tool, &args(value.clone())).as_deref(),
+                Some(NOT_A_TARGET),
+                "{tool} {value}"
+            );
+        }
+        for (tool, name) in [
+            ("run_ability", "yoast-seo/update-post"),
+            ("get_block_patterns", "twentytwentyfive/cta"),
+        ] {
+            assert_eq!(
+                extract_target_id(tool, &args(serde_json::json!({"name": name}))).as_deref(),
+                Some(name)
+            );
+        }
         // 再利用ブロックのIDは正の整数だけ。オブジェクト・配列の中身は
         // 書かない（PR #889のレビュー）
         assert_eq!(
@@ -1412,6 +1489,35 @@ mod tests {
 
     /// 対象のIDを必須の引数に持つツールは、どれも`target_id_key`がその
     /// キーを返す（ツールを足したときの記録漏れを防ぐ。#755）
+    /// WordPressのエラーの形でない応答の本文は、呼び出し元には返すが、監査
+    /// ログには残さない（#910）
+    #[tokio::test]
+    async fn test_raw_response_body_is_not_audited() {
+        let (base_url, _) =
+            spawn_fixed_response_server("403 Forbidden", "<p>blocked: secret</p>".to_string())
+                .await;
+        let handler = handler_for_local_server(base_url);
+        let error = call_tool_with(&handler, "delete_post", serde_json::json!({"post_id": 7}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("secret"), "{error}");
+        let entries = handler.audit_logger.get_all_entries().await;
+        let logged = &entries.last().unwrap().metadata["error"];
+        assert!(logged.contains("403"), "{logged}");
+        assert!(logged.contains("response body not recorded"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
+
+        // WordPressのエラーの文は、今までどおり残す
+        let error = McpError::ExternalApi(format_wp_error(
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"code":"rest_post_invalid_id","message":"Invalid post ID."}"#,
+        ));
+        assert!(error
+            .audit_text()
+            .contains("Invalid post ID. (rest_post_invalid_id)"));
+    }
+
     #[tokio::test]
     async fn test_target_id_key_covers_every_tool_with_a_target() {
         const TARGET_KEYS: &[&str] = &[

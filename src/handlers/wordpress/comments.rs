@@ -9,6 +9,15 @@ pub(super) const COMMENT_LIST_STATUSES: &[&str] = &["approve", "hold", "spam", "
 /// `create_comment`・`update_comment`の`status`で受ける、コメントの状態（#639）
 pub(super) const COMMENT_SET_STATUSES: &[&str] = &["approve", "hold", "spam", "trash"];
 
+/// `status`を送ったときに、WordPressが応答に書く状態（`approve`だけ違う）
+pub(super) fn saved_comment_status(status: &str) -> &str {
+    if status == "approve" {
+        "approved"
+    } else {
+        status
+    }
+}
+
 /// `create_comment`の既定の状態（#639）。WordPressのコメントには下書きが
 /// 無いので、AIが書いた返信は承認待ちで作り、人が確かめてから公開する
 pub(super) const DEFAULT_REPLY_STATUS: &str = "hold";
@@ -231,11 +240,26 @@ impl WordPressHandler {
         let (mut failed, mut unknown) = (0, 0);
         for (id, status) in changes {
             match self.update_comment(*id, Some(status), None).await {
-                Ok(comment) => lines.push(format!(
-                    "- ID {id} on post {}: now {}",
-                    comment.post,
-                    comment.status.as_deref().unwrap_or("unknown")
-                )),
+                // 成功の応答でも、求めた状態になったかを確かめる（#910）
+                Ok(comment) => match comment.status.as_deref() {
+                    Some(now) if now == saved_comment_status(status) => {
+                        lines.push(format!("- ID {id} on post {}: now {now}", comment.post));
+                    }
+                    Some(now) => {
+                        failed += 1;
+                        lines.push(format!(
+                            "- ID {id} on post {}: not changed to {status}: WordPress answered that it is {now}",
+                            comment.post
+                        ));
+                    }
+                    None => {
+                        unknown += 1;
+                        lines.push(format!(
+                            "- ID {id} on post {}: may or may not have changed to {status}: WordPress did not say its status",
+                            comment.post
+                        ));
+                    }
+                },
                 // WordPressが変えたかもしれない（応答を受け取れなかった等）
                 Err(error) if outcome_unknown(&error) => {
                     unknown += 1;
@@ -409,6 +433,53 @@ X-WP-TotalPages: 1",
                 r#"POST /wp-json/wp/v2/comments/2 {"status":"trash"}"#,
                 r#"POST /wp-json/wp/v2/comments/3 {"status":"spam"}"#,
             ]
+        );
+    }
+
+    /// 成功の応答でも、求めた状態と違えば、変えたと数えない（#910）
+    #[tokio::test]
+    async fn test_update_comments_compares_the_saved_status() {
+        let mut without_status = comment_json(3, "hold", 0);
+        without_status.as_object_mut().unwrap().remove("status");
+        let (base, _requests) = spawn_routing_capturing_server(vec![
+            (
+                "/wp-json/wp/v2/comments/1",
+                comment_json(1, "hold", 0).to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/comments/2",
+                comment_json(2, "approved", 0).to_string(),
+            ),
+            ("/wp-json/wp/v2/comments/3", without_status.to_string()),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "update_comments",
+            serde_json::json!({"comments": [
+                {"comment_id": 1, "status": "hold"},
+                {"comment_id": 2, "status": "hold"},
+                {"comment_id": 3, "status": "hold"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert_eq!(result["isError"], true, "{text}");
+        assert!(
+            text.starts_with("Changed 1 of 3 comments; 1 failed; 1 unknown"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "- ID 2 on post 7: not changed to hold: WordPress answered that it is approved"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("- ID 3 on post 7: may or may not have changed to hold"),
+            "{text}"
         );
     }
 

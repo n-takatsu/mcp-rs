@@ -176,8 +176,9 @@ pub(super) fn format_wp_error(status: reqwest::StatusCode, body: &str) -> String
         }
     }
     format!(
-        "WordPress API error {}: {}",
+        "WordPress API error {}{}{}",
         status,
+        crate::mcp::error::RAW_BODY_NOTE,
         truncate_chars_with_ellipsis(body, 200)
     )
 }

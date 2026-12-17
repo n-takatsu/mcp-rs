@@ -83,10 +83,12 @@ impl Replacement {
     pub(super) fn plan(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(self.find.as_bytes());
-        hasher.update([0]);
-        hasher.update(self.replace.as_bytes());
-        hasher.update([0, u8::from(self.case_sensitive)]);
+        // 長さを付けて、どこまでが`find`かを1通りに決める（#910）
+        for text in [&self.find, &self.replace] {
+            hasher.update((text.len() as u64).to_be_bytes());
+            hasher.update(text.as_bytes());
+        }
+        hasher.update([u8::from(self.case_sensitive)]);
         let hash = hasher.finalize();
         hash[..6].iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -175,9 +177,10 @@ impl Replacement {
     }
 }
 
-/// ブロックの名前と属性の名前を、入れ子も含めて順に並べる。WordPressは、
-/// 読めない属性（JSON）を無いものとして扱うので、属性の名前も比べる
-fn block_shapes(blocks: &[Block], shapes: &mut Vec<(String, Vec<String>)>) {
+/// ブロックの入れ子の深さ・名前・属性の名前を、入れ子も含めて順に並べる。
+/// WordPressは、読めない属性（JSON）を無いものとして扱うので、属性の名前も
+/// 比べる。深さも比べるのは、並びは同じでも親子が変わることがあるため（#910）
+fn block_shapes(blocks: &[Block], depth: usize, shapes: &mut Vec<(usize, String, Vec<String>)>) {
     for block in blocks {
         let mut keys: Vec<String> = block
             .attrs
@@ -185,8 +188,8 @@ fn block_shapes(blocks: &[Block], shapes: &mut Vec<(String, Vec<String>)>) {
             .map(|attrs| attrs.keys().cloned().collect())
             .unwrap_or_default();
         keys.sort();
-        shapes.push((block.name.clone(), keys));
-        block_shapes(&block.inner, shapes);
+        shapes.push((depth, block.name.clone(), keys));
+        block_shapes(&block.inner, depth + 1, shapes);
     }
 }
 
@@ -202,8 +205,8 @@ fn breaks_blocks(source: &str, replaced: &str) -> bool {
         return true;
     };
     let (mut shapes_before, mut shapes_after) = (Vec::new(), Vec::new());
-    block_shapes(&before, &mut shapes_before);
-    block_shapes(&after, &mut shapes_after);
+    block_shapes(&before, 0, &mut shapes_before);
+    block_shapes(&after, 0, &mut shapes_after);
     shapes_before != shapes_after
 }
 
@@ -519,6 +522,28 @@ impl WordPressHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 並びが同じでも、親子が変わる置き換えは断る（#910）
+    #[test]
+    fn test_breaks_blocks_when_nesting_changes() {
+        let source = "<!-- wp:group --><p>a</p><!-- /wp:group --><!-- wp:separator /--><i>x</i>";
+        let replaced = "<!-- wp:group --><p>a</p><!-- wp:separator /--><!-- /wp:group --><i>x</i>";
+        assert!(breaks_blocks(source, replaced));
+        assert!(!breaks_blocks(source, &source.replace("<p>a", "<p>b")));
+    }
+
+    /// `find`と`replace`の境目が違えば、`plan`も違う（#910）
+    #[test]
+    fn test_plan_separates_find_and_replace() {
+        let plan = |find: &str, replace: &str| {
+            let args: HashMap<String, serde_json::Value> =
+                serde_json::from_value(serde_json::json!({"find": find, "replace": replace}))
+                    .unwrap();
+            Replacement::parse(&args).unwrap().plan()
+        };
+        assert_ne!(plan("a", "b\0c"), plan("a\0b", "c"));
+        assert_eq!(plan("a", "b"), plan("a", "b"));
+    }
     use crate::config::RateLimitConfig;
 
     fn args(value: serde_json::Value) -> HashMap<String, serde_json::Value> {

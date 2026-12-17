@@ -220,12 +220,8 @@ impl PageSpeed {
             ))
         })?;
         let status = response.status();
-        let body = response.bytes().await.map_err(|e| {
-            McpError::ExternalApi(format!(
-                "Failed to read the answer from Google PageSpeed Insights: {}",
-                e.without_url()
-            ))
-        })?;
+        // 429は、本文を読む前に返す（#910。本文の受信に失敗しても、上限の
+        // 案内を返せるように）
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let advice = if key.is_some() {
                 "The quota of the API key is used up; wait and try again, or check the quota in the Google Cloud console."
@@ -236,6 +232,21 @@ impl PageSpeed {
                 "Google PageSpeed Insights refused the request: too many requests (429). {advice}"
             )));
         }
+        // 大きさの上限を、受け取りながら確かめる（#910）
+        let body = read_body_counted(response, MAX_RESPONSE_BYTES, &mut 0, || {
+            McpError::ExternalApi(format!(
+                "The answer from Google PageSpeed Insights is larger than {} MB, the most mcp-rs reads for one request",
+                MAX_RESPONSE_BYTES / (1024 * 1024)
+            ))
+        })
+        .await
+        .map_err(|e| match e {
+            McpError::Http(e) => McpError::ExternalApi(format!(
+                "Failed to read the answer from Google PageSpeed Insights: {}",
+                e.without_url()
+            )),
+            other => other,
+        })?;
         if !status.is_success() {
             let message = serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()

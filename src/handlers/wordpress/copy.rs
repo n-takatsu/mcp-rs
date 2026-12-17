@@ -145,12 +145,18 @@ struct Created {
     unconfirmed_terms: Vec<String>,
     /// 上げたメディアのID
     media: Vec<u64>,
+    /// 送ったが、上がったかどうかが分からない画像のURL（#910）
+    unconfirmed_media: Vec<String>,
 }
 
 impl Created {
     /// 失敗のエラーに、作ったものと、確かめ方を添える
     fn error(&self, error: McpError, to_name: &str, options: &CopyOptions) -> McpError {
-        if self.terms.is_empty() && self.unconfirmed_terms.is_empty() && self.media.is_empty() {
+        if self.terms.is_empty()
+            && self.unconfirmed_terms.is_empty()
+            && self.media.is_empty()
+            && self.unconfirmed_media.is_empty()
+        {
             return error;
         }
         let mut text = error.to_string();
@@ -171,6 +177,12 @@ impl Created {
                 ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_media, {}",
                 join_ids(&self.media),
                 check_for_copy(to_name, options)
+            ));
+        }
+        if !self.unconfirmed_media.is_empty() {
+            text.push_str(&format!(
+                ". {} image(s) may also have been uploaded to '{to_name}' without a confirmed ID: check with get_media on '{to_name}'",
+                self.unconfirmed_media.len()
             ));
         }
         McpError::ExternalApi(text)
@@ -386,17 +398,27 @@ impl WordPressHandler {
     }
 
     /// `endpoint`（`posts`等）で、スラッグが`slug`の記事を探す。ゴミ箱以外の
-    /// どの状態でも探す
+    /// どの状態でも探す。プラグインが足した状態も、WordPressが一覧に出す
+    /// ものなら探す（#910）
     async fn find_post_by_slug(
         &self,
         endpoint: &str,
         slug: &str,
     ) -> Result<Option<String>, McpError> {
+        let mut statuses: Vec<String> = ["publish", "future", "draft", "pending", "private"]
+            .map(str::to_string)
+            .to_vec();
+        let listed = self.post_statuses_except_trash().await.unwrap_or_default();
+        for status in listed.split(',').filter(|status| !status.is_empty()) {
+            if !statuses.iter().any(|known| known == status) {
+                statuses.push(status.to_string());
+            }
+        }
         let mut url = url::Url::parse(&format!("{}/wp-json/wp/v2/{}", self.base_url, endpoint))
             .map_err(|e| McpError::Other(format!("invalid site URL: {e}")))?;
         url.query_pairs_mut()
             .append_pair("slug", slug)
-            .append_pair("status", "publish,future,draft,pending,private")
+            .append_pair("status", &statuses.join(","))
             .append_pair("_fields", "id,status,link");
         let found: Vec<serde_json::Value> = self.fetch_json(url.as_str(), None).await?;
         Ok(found.first().map(|post| {
@@ -678,11 +700,26 @@ impl WordPressHandler {
         if let Some((id, _)) = rehosted.get(url) {
             return Ok(*id);
         }
+        // 前に送って、上がったか分からないものは、もう1度送らない（#910）
+        if created.unconfirmed_media.iter().any(|sent| sent == url) {
+            return Err(McpError::ExternalApi(
+                "it was already sent once in this copy, and may have been uploaded; it was not sent again".to_string(),
+            ));
+        }
         let (bytes, filename, mime_type) = self.download_site_file(url).await?;
-        let media = target.upload_media(&bytes, &filename, mime_type).await?;
+        let media = match target.upload_media(&bytes, &filename, mime_type).await {
+            Ok(media) => media,
+            Err(error) => {
+                if outcome_unknown(&error) {
+                    created.unconfirmed_media.push(url.to_string());
+                }
+                return Err(error);
+            }
+        };
         // IDが無ければ、上げ直せたとしない（PR #900のレビュー）。URLが無ければ
         // IDだけを覚え、本文は書き換えない（アイキャッチには、そのIDを使う）
         let Some(id) = media.id.filter(|id| *id > 0) else {
+            created.unconfirmed_media.push(url.to_string());
             return Err(McpError::ExternalApi(
                 "the target site answered without the media ID; it may have been uploaded"
                     .to_string(),
@@ -1141,6 +1178,27 @@ mod tests {
             .any(|(request, _)| request.starts_with("POST /wp-json/wp/v2/categories")));
     }
 
+    /// プラグインが足した状態の記事も、写しがあるかの確かめで探す（#910）
+    #[tokio::test]
+    async fn test_slug_check_includes_custom_statuses() {
+        let (base, captured) = spawn_routing_capturing_server(vec![
+            (
+                "/wp-json/wp/v2/statuses",
+                r#"{"publish":{},"draft":{},"trash":{},"archived":{}}"#.to_string(),
+            ),
+            ("/wp-json/wp/v2/posts", "[]".to_string()),
+        ])
+        .await;
+        let target = with_credentials(handler_for_local_server(base));
+        assert_eq!(target.find_post_by_slug("posts", "a").await.unwrap(), None);
+        let requests = captured.lock().await;
+        let (request, _) = requests.last().unwrap();
+        assert!(
+            request.contains("status=publish%2Cfuture%2Cdraft%2Cpending%2Cprivate%2Carchived"),
+            "{request}"
+        );
+    }
+
     #[tokio::test]
     async fn test_copy_is_refused_when_the_slug_exists() {
         let source = source_site().await;
@@ -1367,6 +1425,35 @@ mod tests {
         );
     }
 
+    /// IDの無い応答の画像は、上がったか分からない。同じ画像をもう1度送らず、
+    /// 失敗のエラーに添える（#910）
+    #[tokio::test]
+    async fn test_upload_without_an_id_is_not_sent_again() {
+        let source = source_site_with("<img src=\"{base_url}/wp-content/uploads/feat.gif\">").await;
+        let mut routes = target_routes("[]");
+        routes[5].1 = r#"{"status":"inherit"}"#.to_string();
+        routes[1].1 = r#"{"status":"draft","title":{"rendered":"Hello"}}"#.to_string();
+        let (target_base, captured) = spawn_routing_capturing_server(routes).await;
+        let target = with_credentials(handler_for_local_server(target_base));
+
+        let error = source
+            .copy_post_to(&target, "staging", "production", &options())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("1 image(s) may also have been uploaded to 'production'"),
+            "{error}"
+        );
+        let uploads = captured
+            .lock()
+            .await
+            .iter()
+            .filter(|(request, _)| request == "POST /wp-json/wp/v2/media")
+            .count();
+        assert_eq!(uploads, 1);
+    }
+
     /// 写す先の応答にファイルのURLが無いメディアは、本文は書き換えないが、
     /// アイキャッチにはそのIDを使い、同じファイルを2回上げない（PR #900の
     /// レビュー）
@@ -1413,6 +1500,7 @@ mod tests {
     fn test_error_separates_unconfirmed_terms() {
         let created = Created {
             terms: vec!["category 'News' (ID 3)".to_string()],
+            unconfirmed_media: Vec::new(),
             unconfirmed_terms: vec!["tag 'rust'".to_string()],
             media: Vec::new(),
         };

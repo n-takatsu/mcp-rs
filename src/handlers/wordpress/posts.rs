@@ -772,6 +772,40 @@ impl WordPressHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 応答の知らない表示の設定は、エラー（監査ログに残る）に入れない
+    /// （PR #917のレビュー）
+    #[test]
+    fn test_front_page_error_omits_an_unknown_setting() {
+        for (show, expected) in [("secret", "'unknown'"), ("posts", "'posts'")] {
+            let settings: WordPressSettings =
+                serde_json::from_value(serde_json::json!({"show_on_front": show})).unwrap();
+            let error = dispatch::check_saved_front_page(&settings, "page", None, Some(7))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    /// エラーで、トップページと投稿一覧のページのIDを取り違えない
+    /// （PR #917のレビュー）
+    #[test]
+    fn test_front_page_error_names_each_page_id() {
+        let settings: WordPressSettings = serde_json::from_value(serde_json::json!({
+            "show_on_front": "page", "page_on_front": 9, "page_for_posts": 4
+        }))
+        .unwrap();
+        let error =
+            dispatch::check_saved_front_page(&settings, "posts", settings.page_for_posts, Some(4))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("show_on_front: 'page', page_on_front: 9, page_for_posts: 4."),
+            "{error}"
+        );
+    }
+
     use crate::config::RateLimitConfig;
 
     #[test]
@@ -2071,10 +2105,6 @@ mod tests {
     /// `set_front_page`は、固定ページか最新の投稿かを選ぶ
     #[tokio::test]
     async fn test_set_front_page_chooses_page_or_posts() {
-        let settings = serde_json::json!({"show_on_front": "page"}).to_string();
-        let (base, captured) =
-            spawn_routing_capturing_server(vec![("/wp-json/wp/v2/settings", settings)]).await;
-        let handler = handler_for_local_server(base);
         for (tool, args, expected_body, expected_text) in [
             (
                 "set_front_page",
@@ -2102,7 +2132,13 @@ mod tests {
                 "Front page set to latest posts (no posts page)",
             ),
         ] {
-            captured.lock().await.clear();
+            // WordPressは、保存した設定を返す
+            let (base, captured) = spawn_routing_capturing_server(vec![(
+                "/wp-json/wp/v2/settings",
+                expected_body.to_string(),
+            )])
+            .await;
+            let handler = handler_for_local_server(base);
             let result = call_tool_with(&handler, tool, args).await.unwrap();
             assert!(
                 tool_text(&result).starts_with(expected_text),
@@ -2113,6 +2149,35 @@ mod tests {
                 serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
             assert_eq!(sent, expected_body, "{tool}");
         }
+        // 応答が、求めたものと違えば、できたとは言わない（#910）
+        for (args, saved) in [
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
+            ),
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+            ),
+            (
+                serde_json::json!({"page_id": 9}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 3}),
+            ),
+        ] {
+            let (base, _) = spawn_routing_capturing_server(vec![(
+                "/wp-json/wp/v2/settings",
+                saved.to_string(),
+            )])
+            .await;
+            let handler = handler_for_local_server(base);
+            let result = call_tool_with(&handler, "set_front_page", args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::ExternalApi(ref msg)) if msg.contains("did not save the front page as asked")),
+                "{args}: {result:?}"
+            );
+        }
+        let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let handler = handler_for_local_server(base);
         for (args, message) in [
             (serde_json::json!({}), "Missing page_id"),
             (serde_json::json!({"show": "page"}), "Missing page_id"),
