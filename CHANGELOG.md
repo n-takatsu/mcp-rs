@@ -49,9 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - HTTPモードで、要求が上限を過ぎて止めたときの408に、止めたことを書いた
-  JSON-RPCのエラー（`-32001`、要求の`id`付き）を付けた（#916。以前は本文が
-  無かった）。`/ws`のエラーの文も、処理が続いているかもしれない、から、止めた、
-  に直した（`with_request_handler`を使う場合。本体はいつも使う）
+  JSON-RPCのエラー（`-32001`、要求の`id`付き。通知には付けない）を付けた
+  （#916。以前は本文が無かった）。`/ws`のエラーの文も、処理が続いているかも
+  しれない、から、止めた（記事の複製のように最後まで続くものを除く）、に直した
+  （`with_request_handler`を使う場合。本体はいつも使う）
 - **互換性のない変更（ライブラリ）**: `HttpConfig`に`response_timeout_secs`
   （既定120）を、`HttpTransportConfig`に`response_timeout_seconds`を足した
   （#916）。構造体の式で作っているなら、`HttpConfig`は

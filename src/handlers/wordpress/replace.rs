@@ -422,15 +422,23 @@ impl WordPressHandler {
                 "plan does not match find, replace and case_sensitive: pass the same values as in the dry run, or run the dry run again".to_string(),
             ));
         }
-        let endpoint = self.post_type_endpoint(post_type).await?;
+        // 型の情報を読む間に期限が来たら、どの記事も始めない（PR #918の
+        // レビュー）
+        let (endpoint, mut not_tried) =
+            match crate::mcp::before_deadline(self.post_type_endpoint(post_type)).await {
+                Ok(endpoint) => (endpoint?, &[][..]),
+                Err(_) => (String::new(), targets),
+            };
         let mut changed: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         // 保存の応答が得られなかった記事。WordPressが保存したかは分からない
         let mut unknown: Vec<String> = Vec::new();
         let mut places = 0;
-        // 期限の前に止めて、始めなかった記事（#916）
-        let mut not_tried: &[(u64, String)] = &[];
         for (index, (post_id, expected_version)) in targets.iter().enumerate() {
+            // 期限の前に止めて、始めなかった記事（#916）
+            if !not_tried.is_empty() {
+                break;
+            }
             if crate::mcp::deadline_is_near() {
                 not_tried = &targets[index..];
                 break;
@@ -880,7 +888,24 @@ mod tests {
             .lock()
             .await
             .iter()
-            .any(|(request, _)| request.contains("/posts/")),);
+            .any(|(request, _)| request.contains("/posts/")));
+
+        // 型の情報を読む間に期限が来た: どの記事も始めない（PR #918のレビュー）
+        let (base, count) = spawn_silent_server().await;
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::from_secs(1),
+            handler_with_timeout(base, Duration::from_secs(30)).replace_in_posts_apply(
+                &replacement,
+                "product",
+                &replacement.plan(),
+                &targets,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(is_error);
+        assert!(text.contains("Not tried: 2 posts."), "{text}");
+        assert_eq!(request_count(&count), 1);
     }
 
     /// 保存に失敗した記事があれば、`isError`にする（監査ログにも失敗として

@@ -799,7 +799,9 @@ fn ws_stopped_error(id: Option<&Value>) -> Option<Message> {
 
 /// `with_request_handler`の要求を、期限を過ぎたので止めたときのエラーの文
 /// （#916）
-const REQUEST_STOPPED_MESSAGE: &str = "Request timed out and was stopped: changes made before then are kept, and a change in progress may or may not have been made. Check the result before trying again";
+/// 別のタスクで最後まで続く処理（記事の複製）もあるので、止めたとは言い
+/// 切らない（PR #918のレビュー）
+const REQUEST_STOPPED_MESSAGE: &str = "Request timed out: mcp-rs stopped waiting for it and stopped it, except for work that finishes on its own (such as copying a post between sites). Changes made before then are kept, and a change in progress may or may not have been made. Check the result before trying again";
 
 fn ws_timeout_error(id: Option<&Value>) -> Option<Message> {
     ws_request_error(
@@ -4538,13 +4540,20 @@ async fn respond_with_request_handler(
         }
         None => {
             warn!(
-                "JSON-RPC request did not finish within {} seconds and was stopped",
+                "JSON-RPC request did not finish within {} seconds; stopped waiting for it",
                 limit.as_secs()
             );
             state.stats.lock().total_errors += 1;
-            // 止めたことを本文に書く（#916。以前は本文の無い408）
-            let id = serde_json::from_str::<Value>(request_str)
-                .ok()
+            // 止めたことを本文に書く（#916。以前は本文の無い408）。通知には
+            // 応答しないので、本文を付けない（PR #918のレビュー）
+            let request = serde_json::from_str::<Value>(request_str).ok();
+            if request
+                .as_ref()
+                .is_some_and(|request| request.is_object() && request.get("id").is_none())
+            {
+                return Err(StatusCode::REQUEST_TIMEOUT);
+            }
+            let id = request
                 .and_then(|request| request.get("id").cloned())
                 .filter(|id| id.is_string() || id.is_number())
                 .unwrap_or(Value::Null);
@@ -4703,7 +4712,7 @@ impl MessageHandler for JsonRpcWsHandler {
                 }
                 None => {
                     warn!(
-                        "WebSocket JSON-RPC request did not finish within {} seconds and was stopped",
+                        "WebSocket JSON-RPC request did not finish within {} seconds; stopped waiting for it",
                         limit.as_secs()
                     );
                     self.stats.lock().total_errors += 1;
@@ -9098,8 +9107,14 @@ mod tests {
     #[tokio::test]
     async fn test_request_handler_timeout_is_configurable_and_explained() {
         for (handler, request, expected_status) in [
+            // 通知には、期限を過ぎても本文を返さない（PR #918のレビュー）
             (
-                Arc::new(DeadlineReportingHandler) as Arc<dyn JsonRpcRequestHandler>,
+                Arc::new(NeverRespondingHandler) as Arc<dyn JsonRpcRequestHandler>,
+                serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                StatusCode::REQUEST_TIMEOUT,
+            ),
+            (
+                Arc::new(DeadlineReportingHandler),
                 serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
                 StatusCode::OK,
             ),
@@ -9127,6 +9142,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), expected_status);
+            if request.get("id").is_none() {
+                assert!(response.bytes().await.unwrap().is_empty());
+                transport.stop_server().await;
+                continue;
+            }
             let body: Value = response.json().await.unwrap();
             assert_eq!(body["id"], request["id"], "{body}");
             if expected_status == StatusCode::OK {

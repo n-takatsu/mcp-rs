@@ -591,6 +591,9 @@ impl WordPressHandler {
                 crate::mcp::until_deadline_is_near(self.rehost_one(target, url, rehosted, created))
                     .await
             else {
+                // 送った後なら上がっているかもしれない。後で記事を作れなかった
+                // ときのエラーにも出す（PR #918のレビュー）
+                created.unconfirmed_media.push(url.to_string());
                 failed.push(format!(
                     "{url} ({STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media)"
                 ));
@@ -690,6 +693,9 @@ impl WordPressHandler {
             crate::mcp::until_deadline_is_near(self.rehost_one(target, &url, rehosted, created))
                 .await
         else {
+            if !rehosted.contains_key(&url) && !created.unconfirmed_media.contains(&url) {
+                created.unconfirmed_media.push(url.clone());
+            }
             report.lines.push(format!(
                 "The featured image was not copied: {STOPPED_WAITING}; the target site may have the uploaded file: check it with get_unused_media"
             ));
