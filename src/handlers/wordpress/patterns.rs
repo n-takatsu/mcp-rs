@@ -63,24 +63,35 @@ fn limited_content(content: &str) -> String {
 }
 
 /// `max_chars`文字に収まるだけの項目を、途中で切らずにJSONの配列にする
-/// （#910）。返すのは、入れた項目の数とJSON
+/// （#910）。1つだけで上限を超える項目は、名前だけにする（PR #917の
+/// レビュー）。返すのは、入れた項目の数とJSON
 fn whole_items(items: &[serde_json::Value], max_chars: usize) -> (usize, String) {
-    let mut listed = 0;
-    let mut chars = 0;
-    for item in items {
-        // 字下げ・区切りの分も数えるため、1つの項目の配列として数える
-        chars += serde_json::to_string_pretty(std::slice::from_ref(item))
+    // 字下げ・区切りの分も数えるため、1つの項目の配列として数える
+    let size = |item: &serde_json::Value| {
+        serde_json::to_string_pretty(std::slice::from_ref(item))
             .unwrap_or_default()
             .chars()
-            .count();
+            .count()
+    };
+    let mut listed = Vec::new();
+    let mut chars = 0;
+    for item in items {
+        let mut item = item.clone();
+        if size(&item) > max_chars {
+            item = serde_json::json!({
+                "name": item.get("name"),
+                "note": "too long to list: read it with name"
+            });
+        }
+        chars += size(&item);
         if chars > max_chars {
             break;
         }
-        listed += 1;
+        listed.push(item);
     }
     (
-        listed,
-        serde_json::to_string_pretty(&items[..listed]).unwrap_or_default(),
+        listed.len(),
+        serde_json::to_string_pretty(&listed).unwrap_or_default(),
     )
 }
 
@@ -306,9 +317,12 @@ impl WordPressHandler {
                 .iter()
                 .find(|pattern| pattern.get("name").and_then(|v| v.as_str()) == Some(name))
                 .ok_or_else(|| {
-                    McpError::InvalidParams(format!(
-                        "No block pattern is named '{name}' (see get_block_patterns without name)"
-                    ))
+                    // 確かめていない名前は入れない（監査ログに残る。PR #917の
+                    // レビュー）
+                    McpError::InvalidParams(
+                        "No block pattern has the given name (see get_block_patterns without name)"
+                            .to_string(),
+                    )
                 })?;
             return Ok(format!(
                 "Block pattern {name} - Title: '{}', Categories: {}\nDescription: {}\nTo use it, copy its content into a post:\n{}",
@@ -371,6 +385,17 @@ mod tests {
         assert!((1..10).contains(&listed), "{listed}");
         assert!(json.chars().count() <= 150);
         assert_eq!(read(&json), items[..listed]);
+        // 1つだけで上限を超える項目は、名前だけにして、後の項目も並べる
+        // （PR #917のレビュー）
+        let items = [
+            serde_json::json!({"name": "theme/large", "title": "x".repeat(500)}),
+            serde_json::json!({"name": "theme/small"}),
+        ];
+        let (listed, json) = whole_items(&items, 300);
+        assert_eq!(listed, 2);
+        assert!(json.chars().count() <= 300);
+        assert_eq!(read(&json)[0]["name"], "theme/large");
+        assert_eq!(read(&json)[1], items[1]);
     }
 
     #[test]

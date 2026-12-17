@@ -772,6 +772,21 @@ impl WordPressHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 応答の知らない表示の設定は、エラー（監査ログに残る）に入れない
+    /// （PR #917のレビュー）
+    #[test]
+    fn test_front_page_error_omits_an_unknown_setting() {
+        for (show, expected) in [("secret", "'unknown'"), ("posts", "'posts'")] {
+            let settings: WordPressSettings =
+                serde_json::from_value(serde_json::json!({"show_on_front": show})).unwrap();
+            let error = dispatch::check_saved_front_page(&settings, "page", None, Some(7))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
     use crate::config::RateLimitConfig;
 
     #[test]

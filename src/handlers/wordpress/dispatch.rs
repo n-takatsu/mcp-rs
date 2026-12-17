@@ -2076,7 +2076,7 @@ impl WordPressHandler {
 
 /// `set_front_page`の応答が、求めたとおりか（#910）。違えばエラー。応答に
 /// 無い項目は、確かめられないので見ない
-fn check_saved_front_page(
+pub(super) fn check_saved_front_page(
     settings: &WordPressSettings,
     show: &str,
     saved_page: Option<u64>,
@@ -2095,7 +2095,12 @@ fn check_saved_front_page(
     }
     Err(McpError::ExternalApi(format!(
         "WordPress accepted the request but did not save the front page as asked: it now shows '{}'{}. Check it with get_settings; a plugin or the theme may control the front page",
-        settings.show_on_front.as_deref().unwrap_or("unknown"),
+        // 応答の文字列をそのまま入れない（監査ログに残る。PR #917のレビュー）
+        match settings.show_on_front.as_deref() {
+            Some("page") => "page",
+            Some("posts") => "posts",
+            _ => "unknown",
+        },
         saved_page.map_or(String::new(), |id| format!(" with page ID {id}"))
     )))
 }

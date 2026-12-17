@@ -764,21 +764,36 @@ impl WordPressHandler {
 /// 1つの記事で、中身の無いブロックの場所に書く知らせの数の上限
 const MAX_DYNAMIC_BLOCK_NOTES: usize = 100;
 
-/// 本文に中身が保存されていないブロック（`<!-- wp:latest-posts /-->`等）の
-/// 場所に、知らせを入れる（#910）。中身はWordPressが表示のときに作るので、
+/// 本文に中身が保存されていないブロック（`<!-- wp:latest-posts /-->`か、
+/// 開始と終わりの間が空のもの）の場所に、知らせを入れる（#910）。中身はWordPressが表示のときに作るので、
 /// Markdownには書き出せない。黙って落とさない。区切り線等、中身が要らない
 /// ものは除く
 fn mark_dynamic_blocks(content: &str) -> String {
     let mut marked = String::with_capacity(content.len());
     let mut last = 0;
     let (mut notes, mut more) = (0usize, 0usize);
-    for block in super::blocks::delimiters(content) {
-        if !block.void
-            || matches!(
-                block.name.as_str(),
-                "core/block" | "core/paragraph" | "core/separator" | "core/spacer"
-            )
-        {
+    let blocks = super::blocks::delimiters(content);
+    for (index, block) in blocks.iter().enumerate() {
+        let end = if block.void {
+            block.end
+        } else {
+            // 開始のすぐ後に、同じ名前の終わりがあるか（PR #917のレビュー）
+            match blocks.get(index + 1) {
+                Some(next)
+                    if !block.closer
+                        && next.closer
+                        && next.name == block.name
+                        && content[block.end..next.start].trim().is_empty() =>
+                {
+                    next.end
+                }
+                _ => continue,
+            }
+        };
+        if matches!(
+            block.name.as_str(),
+            "core/block" | "core/paragraph" | "core/separator" | "core/spacer"
+        ) {
             continue;
         }
         if notes >= MAX_DYNAMIC_BLOCK_NOTES {
@@ -788,15 +803,15 @@ fn mark_dynamic_blocks(content: &str) -> String {
         notes += 1;
         marked.push_str(&content[last..block.start]);
         marked.push_str(&format!(
-            "<p>(Block {} is not included: WordPress creates its content when the page is shown)</p>",
+            "<p>(Block {} is not included: the post has no saved content for it; WordPress creates such content when the page is shown)</p>",
             block.name
         ));
-        last = block.end;
+        last = end;
     }
     marked.push_str(&content[last..]);
     if more > 0 {
         marked.push_str(&format!(
-            "<p>({more} more blocks whose content WordPress creates when the page is shown are not included)</p>"
+            "<p>({more} more blocks without saved content are not included)</p>"
         ));
     }
     marked
@@ -810,10 +825,12 @@ mod tests {
     #[test]
     fn test_mark_dynamic_blocks() {
         let markdown = html_to_markdown(&mark_dynamic_blocks(
-            "<!-- wp:paragraph --><p>a</p><!-- /wp:paragraph -->\n<!-- wp:latest-posts {\"postsToShow\":3} /-->\n<!-- wp:separator /-->\n<!-- wp:my-plugin/list /-->",
+            "<!-- wp:paragraph --><p>a</p><!-- /wp:paragraph -->\n<!-- wp:latest-posts {\"postsToShow\":3} /-->\n<!-- wp:separator /-->\n<!-- wp:my-plugin/list /-->\n<!-- wp:my-plugin/pair -->\n<!-- /wp:my-plugin/pair -->\n<!-- wp:my-plugin/saved --><p>b</p><!-- /wp:my-plugin/saved -->\n<!-- wp:paragraph --><!-- /wp:paragraph -->",
         ));
         assert!(markdown.starts_with("a\n"), "{markdown}");
-        for name in ["core/latest-posts", "my-plugin/list"] {
+        assert!(markdown.ends_with("b\n"), "{markdown}");
+        assert_eq!(markdown.matches("is not included").count(), 3);
+        for name in ["core/latest-posts", "my-plugin/list", "my-plugin/pair"] {
             assert!(
                 markdown.contains(&format!("Block {name} is not included")),
                 "{markdown}"

@@ -162,10 +162,6 @@ where
     })
 }
 
-/// WordPressのエラーの形でない応答の本文を、エラーの文に入れるときの前置き。
-/// 監査ログには、ここから後ろを残さない（`audit_error_text`、#910）
-pub(super) const RAW_BODY_NOTE: &str = "; the response body starts with: ";
-
 /// WordPress REST APIのエラーレスポンス本文から`code`/`message`
 /// （例: `rest_post_invalid_id` / "Invalid post ID."）を拾い、診断に
 /// 使える文字列にまとめる。期待した形式でない場合はステータスと
@@ -182,7 +178,7 @@ pub(super) fn format_wp_error(status: reqwest::StatusCode, body: &str) -> String
     format!(
         "WordPress API error {}{}{}",
         status,
-        RAW_BODY_NOTE,
+        crate::mcp::error::RAW_BODY_NOTE,
         truncate_chars_with_ellipsis(body, 200)
     )
 }

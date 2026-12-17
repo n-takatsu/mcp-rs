@@ -1829,7 +1829,7 @@ impl McpServer {
         .with_action(handler_name.to_string(), uri.to_string())
         .with_result(outcome.to_string());
         if let Err(e) = result {
-            entry = entry.add_metadata("error".to_string(), e.to_string());
+            entry = entry.add_metadata("error".to_string(), e.audit_text());
         }
         let entry = crate::mcp::with_caller(caller.clone(), async {
             crate::mcp::audit_tool_call_context(entry, started)
@@ -2567,6 +2567,29 @@ mod tests {
         ) -> Result<serde_json::Value, McpError> {
             Err(McpError::Internal("not running".to_string()))
         }
+    }
+
+    /// リソースの読み取りの監査にも、応答の本文を残さない（#910）
+    #[tokio::test]
+    async fn test_resource_audit_omits_the_response_body() {
+        let logger = crate::security::AuditLogger::with_defaults();
+        let error = McpError::ExternalApi(format!(
+            "WordPress API error 403 Forbidden{}<p>secret</p>",
+            crate::mcp::error::RAW_BODY_NOTE
+        ));
+        McpServer::audit_resource_read(
+            Some(&logger),
+            &crate::mcp::Caller::unrestricted(),
+            "wordpress",
+            "wordpress://post/7",
+            &Err(error),
+            std::time::Instant::now(),
+        )
+        .await;
+        let entries = logger.get_all_entries().await;
+        let logged = &entries.last().unwrap().metadata["error"];
+        assert!(logged.contains("403 Forbidden"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
     }
 
     /// 起動した後に止まったプラグインのモック（#910）

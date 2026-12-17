@@ -136,22 +136,24 @@ impl AbilityKind {
 }
 
 /// 値を、PHPの形の問い合わせ（`key[a][0]=...`）の組にする。`null`と空の
-/// 配列・オブジェクトは問い合わせで表せないので断る（PR #886のレビュー）
+/// 配列・オブジェクトは問い合わせで表せないので断る（PR #886のレビュー）。
+/// 断る理由（監査ログに残る）には、渡された名前を入れない（PR #917の
+/// レビュー）
 pub(super) fn php_query_pairs(
     key: String,
     value: &serde_json::Value,
     pairs: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
     match value {
-        serde_json::Value::Null => return Err(format!("{key} is null")),
+        serde_json::Value::Null => return Err("a value is null".to_string()),
         serde_json::Value::Bool(b) => pairs.push((key, b.to_string())),
         serde_json::Value::Number(n) => pairs.push((key, n.to_string())),
         serde_json::Value::String(s) => pairs.push((key, s.clone())),
         serde_json::Value::Array(items) if items.is_empty() => {
-            return Err(format!("{key} is an empty array"))
+            return Err("a value is an empty array".to_string())
         }
         serde_json::Value::Object(map) if map.is_empty() => {
-            return Err(format!("{key} is an empty object"))
+            return Err("a value is an empty object".to_string())
         }
         serde_json::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
@@ -168,13 +170,14 @@ pub(super) fn php_query_pairs(
 }
 
 /// `input[名前]`と書いたとき、PHPが名前をそのまま読むか（入れ子も）。PHPは、
-/// `]`で名前を切り、空の名前を配列の番号に変える（#910）
+/// `]`で名前を切り、空か空白だけの名前を配列の番号に変え、NULから後ろを
+/// 捨てる（#910）。`[`と先頭の空白は、`input[...]`の中では変わらない
+/// （PR #917のレビュー）
 fn php_keeps_names(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map.iter().all(|(name, value)| {
-            !name.is_empty()
-                && !name.starts_with(char::is_whitespace)
-                && !name.contains(|c: char| matches!(c, '[' | ']') || c.is_control())
+            !name.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+                && !name.contains([']', '\0'])
                 && php_keeps_names(value)
         }),
         serde_json::Value::Array(items) => items.iter().all(php_keeps_names),
@@ -189,7 +192,7 @@ fn php_keeps_names(value: &serde_json::Value) -> bool {
 /// 入力なしで送る
 fn input_query(input: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
     if !php_keeps_names(input) {
-        return Err("a name in input is empty, starts with a space, or contains '[', ']' or a control character: this ability is run with GET or DELETE, where the input is sent in the URL query, and PHP would change such a name".to_string());
+        return Err("a name in input is empty or only spaces, or contains ']' or a NUL character: this ability is run with GET or DELETE, where the input is sent in the URL query, and PHP would change such a name".to_string());
     }
     let mut pairs = Vec::new();
     match input {
@@ -197,7 +200,7 @@ fn input_query(input: &serde_json::Value) -> Result<Vec<(String, String)>, Strin
         serde_json::Value::Object(map) if map.is_empty() => {}
         _ => php_query_pairs("input".to_string(), input, &mut pairs).map_err(|reason| {
             format!(
-                "{reason}: this ability is run with GET or DELETE, where the input is sent in the URL query, which cannot carry null or empty arrays and objects. Leave the field out instead"
+                "{reason} in input: this ability is run with GET or DELETE, where the input is sent in the URL query, which cannot carry null or empty arrays and objects. Leave the field out instead"
             )
         })?,
     }
@@ -437,13 +440,19 @@ mod tests {
         // PHPが変える名前は、送る前に断る（#910）
         for input in [
             serde_json::json!({"a]b": "x"}),
-            serde_json::json!({"a[b": "x"}),
             serde_json::json!({"": "x"}),
-            serde_json::json!({" a": "x"}),
+            serde_json::json!({" \t": "x"}),
             serde_json::json!({"list": [{"a\u{0}b": "x"}]}),
         ] {
             let error = input_query(&input).unwrap_err();
             assert!(error.contains("a name in input"), "{input}: {error}");
+        }
+        // PHPがそのまま読む名前は通す（PR #917のレビュー）
+        for name in [" a", "a[b", "a\tb"] {
+            assert_eq!(
+                input_query(&serde_json::json!({name: "x"})).unwrap(),
+                vec![(format!("input[{name}]"), "x".to_string())]
+            );
         }
         let input = serde_json::json!({
             "post_id": 510,
@@ -470,13 +479,10 @@ mod tests {
         assert!(input_query(&serde_json::json!({})).unwrap().is_empty());
         // 問い合わせで表せないものは、落とさずに断る（PR #886のレビュー）
         for (input, path) in [
-            (
-                serde_json::json!({"ids": []}),
-                "input[ids] is an empty array",
-            ),
-            (serde_json::json!({"a": {}}), "input[a] is an empty object"),
-            (serde_json::json!({"a": {"b": null}}), "input[a][b] is null"),
-            (serde_json::json!([]), "input is an empty array"),
+            (serde_json::json!({"ids": []}), "a value is an empty array"),
+            (serde_json::json!({"a": {}}), "a value is an empty object"),
+            (serde_json::json!({"a": {"b": null}}), "a value is null"),
+            (serde_json::json!([]), "a value is an empty array"),
         ] {
             let error = input_query(&input).unwrap_err();
             assert!(error.starts_with(path), "{error}");
@@ -673,7 +679,7 @@ mod tests {
             .await,
         );
         assert!(
-            message.contains("input[ids] is an empty array"),
+            message.contains("a value is an empty array in input"),
             "{message}"
         );
         let after: Vec<String> = requests

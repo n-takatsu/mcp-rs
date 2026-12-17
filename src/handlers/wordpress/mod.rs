@@ -340,16 +340,6 @@ fn is_loggable_pattern_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
 }
 
-/// 監査ログに残すエラーの文。WordPressのエラーの形でない応答の本文は、
-/// 要求の中身を含みうるので残さない（#910）
-fn audit_error_text(error: &McpError) -> String {
-    let text = error.to_string();
-    match text.find(RAW_BODY_NOTE) {
-        Some(at) => format!("{} (response body not recorded)", &text[..at]),
-        None => text,
-    }
-}
-
 /// 対象の形をしていない値の、監査ログでの書き方
 const NOT_A_TARGET: &str = "(not a target)";
 
@@ -604,7 +594,7 @@ impl WordPressHandler {
             entry = entry.add_metadata("target_id".to_string(), target_id.to_string());
         }
         if let Err(e) = result {
-            entry = entry.add_metadata("error".to_string(), audit_error_text(e));
+            entry = entry.add_metadata("error".to_string(), e.audit_text());
         }
         let entry = crate::mcp::audit_tool_call_context(entry, started);
 
@@ -1523,7 +1513,9 @@ mod tests {
             reqwest::StatusCode::NOT_FOUND,
             r#"{"code":"rest_post_invalid_id","message":"Invalid post ID."}"#,
         ));
-        assert!(audit_error_text(&error).contains("Invalid post ID. (rest_post_invalid_id)"));
+        assert!(error
+            .audit_text()
+            .contains("Invalid post ID. (rest_post_invalid_id)"));
     }
 
     #[tokio::test]

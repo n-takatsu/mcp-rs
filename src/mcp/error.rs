@@ -44,6 +44,22 @@ pub enum McpError {
     Other(String),
 }
 
+/// 外部のサービスの応答の本文を、そのままエラーの文に入れるときの前置き。
+/// 監査ログには、ここから後ろを残さない（`McpError::audit_text`、#910）
+pub(crate) const RAW_BODY_NOTE: &str = "; the response body starts with: ";
+
+impl McpError {
+    /// 監査ログに残すエラーの文。外部のサービスの応答の本文は、要求の中身を
+    /// 含みうるので残さない（#910）
+    pub(crate) fn audit_text(&self) -> String {
+        let text = self.to_string();
+        match text.find(RAW_BODY_NOTE) {
+            Some(at) => format!("{} (response body not recorded)", &text[..at]),
+            None => text,
+        }
+    }
+}
+
 impl From<McpError> for crate::mcp::JsonRpcError {
     fn from(err: McpError) -> Self {
         match err {

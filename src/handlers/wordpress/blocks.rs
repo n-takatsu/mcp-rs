@@ -27,7 +27,7 @@ pub(super) struct Delimiter {
     pub(super) end: usize,
     pub(super) name: String,
     attrs: serde_json::Value,
-    closer: bool,
+    pub(super) closer: bool,
     pub(super) void: bool,
 }
 

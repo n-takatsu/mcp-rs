@@ -48,10 +48,11 @@ v0.32.0からv0.33.0までの変更のレビューで見つかった、害の小
 - **監査ログに、確かめていない値を残さない**
   - 数値のIDを取るWordPressのツールに、IDでない値を渡すと、その値が
     `target_id`に残った。`(not a target)`と残す。abilityとパターンの名前も同じ
-  - `get_rest_data`・`run_rest_request`の断った`query`の名前と、断ったabilityの
-    名前を、エラーの文に入れない
+  - `get_rest_data`・`run_rest_request`の断った`query`の名前、abilityの`input`の
+    名前、断ったabilityとパターンの名前を、エラーの文に入れない
   - WordPressのエラーの形でない応答（前にあるプロキシのエラー等）の本文を、
-    `error`に残さない（呼び出し元へのエラーには、今までどおり始めを書く）
+    `error`に残さない（呼び出し元へのエラーには、今までどおり始めを書く）。
+    リソースの読み取りの記録も同じ
   - `set_front_page`の`show: "posts"`で、`posts_page_id`を`target_id`に残す
 - **結果を、実際に保存されたものに合わせる**
   - `update_comments`は、WordPressが違う状態を返したコメントを、変えたと数えない
