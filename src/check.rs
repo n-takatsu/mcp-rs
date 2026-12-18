@@ -764,6 +764,10 @@ async fn check_plugins(
             report.push(Status::Error, &item, e);
             continue;
         }
+        // 未検証のプラグインを、隔離せずに子プロセスで動かす（#844）
+        if let Some(warning) = crate::plugin_proxy::unisolated_warning(plugin) {
+            report.push(Status::Warn, &item, warning);
+        }
         if offline {
             report.push(
                 Status::Skip,
@@ -884,7 +888,6 @@ async fn report_plugin_start(
     item: &str,
     report: &mut Report,
 ) {
-    use crate::mcp::McpHandler as _;
     let started = tokio::time::timeout(
         CONNECT_TIMEOUT,
         crate::plugin_proxy::PluginHandler::start_with_sites(
@@ -896,13 +899,14 @@ async fn report_plugin_start(
     .await;
     match started {
         Ok(Ok(handler)) => {
-            let tools = handler.list_tools().await.map(|t| t.len()).unwrap_or(0);
+            // ツールの数・動かし方・信頼度・プラグインが名乗った名前（#844）
+            let summary = handler.summary();
             // 落とすと、プロセス（コンテナ・Job）を止める
             drop(handler);
             report.push(
                 Status::Ok,
                 item,
-                format!("started and answered with {} tool(s); stopped", tools),
+                format!("started and answered ({summary}); stopped"),
             );
         }
         Ok(Err(e)) => report.push(Status::Error, item, e),
@@ -1402,18 +1406,21 @@ mod tests {
         )
         .await;
 
-        let (status, detail) = report.find("plugin 'found'").unwrap();
-        assert_eq!(status, Status::Skip);
-        assert!(detail.contains("--offline"), "{detail}");
-        // 同じ名前の2つ目
-        let duplicate = report
+        let found: Vec<&(Status, String, String)> = report
             .items
             .iter()
             .filter(|(_, item, _)| item == "plugin 'found'")
-            .nth(1)
-            .unwrap();
-        assert_eq!(duplicate.0, Status::Error);
-        assert!(duplicate.2.contains("same name"));
+            .collect();
+        // 未検証のプラグインを子プロセスで動かす注意（#844）、`--offline`、
+        // 同じ名前の2つ目
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[0].0, Status::Warn);
+        assert!(found[0].2.contains("unverified"), "{}", found[0].2);
+        assert!(found[0].2.contains("without isolation"), "{}", found[0].2);
+        assert_eq!(found[1].0, Status::Skip);
+        assert!(found[1].2.contains("--offline"), "{}", found[1].2);
+        assert_eq!(found[2].0, Status::Error);
+        assert!(found[2].2.contains("same name"));
 
         let (status, detail) = report.find("plugin 'missing'").unwrap();
         assert_eq!(status, Status::Error);
@@ -1513,7 +1520,13 @@ mod tests {
             .rfind(|(_, item, _)| item == "plugin 'echo'")
             .unwrap();
         assert_eq!(*status, Status::Ok, "{detail}");
-        assert!(detail.starts_with("started and answered with"), "{detail}");
+        // ツールの数・動かし方・信頼度・プラグインが名乗った名前（#844）
+        assert!(
+            detail.starts_with("started and answered (")
+                && detail
+                    .contains(" tools, process, unverified; it calls itself 'test-plugin' 1.0.0)"),
+            "{detail}"
+        );
         assert!(detail.ends_with("stopped"), "{detail}");
     }
 

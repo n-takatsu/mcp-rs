@@ -272,7 +272,7 @@ Log: C:\Users\me\.mcp-rs\logs\mcp-rs.log.2026-11-09 (exists, 38.2 KB, last write
 Audit log: C:\Users\me\AppData\Roaming\Claude\mcp-rs\audit.log
 Handlers:
 - wordpress: WordPress site https://example.com
-- plugin:fs: plugin 'fs' (process): running, 16 tools
+- plugin:fs: plugin 'fs' (process, unverified): running, 16 tools; it calls itself 'secure-filesystem-server' 0.2.0
 Handlers and plugins that failed to start:
 - broken: could not start '...': ...
 ```

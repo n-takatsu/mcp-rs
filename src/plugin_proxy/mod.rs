@@ -46,6 +46,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::config::{PluginConfig, PluginContainerConfig};
+use crate::plugin_trust::PluginTrust;
 
 mod api_sites;
 mod cleanup;
@@ -285,6 +286,10 @@ pub async fn start_plugins_until(
             ));
             continue;
         }
+        // 未検証のプラグインを隔離せずに動かすことを、起動のたびに知らせる（#844）
+        if let Some(warning) = unisolated_warning(config) {
+            warn!("Plugin '{}': {}", config.name, warning);
+        }
         let start = PluginHandler::start_with_sites(config, audit_logger.clone(), sites);
         // 既に合図を受けていれば、起動しない
         let result = tokio::select! {
@@ -302,10 +307,11 @@ pub async fn start_plugins_until(
         };
         match result {
             Ok(handler) => {
+                // `started with N tools`は文書に書いた形。後ろに信頼度等を足す（#844）
                 info!(
-                    "Plugin '{}' started with {} tools",
+                    "Plugin '{}' started with {}",
                     config.name,
-                    handler.tools.len()
+                    handler.summary()
                 );
                 started.push((config.name.clone(), Arc::new(handler)));
             }
@@ -316,6 +322,50 @@ pub async fn start_plugins_until(
         }
     }
     (started, failed)
+}
+
+/// 未検証のプラグインを、隔離せずに子プロセスで動かすときの注意（#844）。
+/// それ以外は`None`
+pub fn unisolated_warning(config: &PluginConfig) -> Option<String> {
+    let trust = PluginTrust::of_config(config);
+    (trust.is_unverified() && config.container.is_none() && config.kubernetes.is_none()).then(|| {
+        format!(
+            "the plugin is {} and runs as a process, without isolation: it can do anything the user running mcp-rs can (read and change files, use the network). Prefer running it in a container ([plugins.container])",
+            trust.label()
+        )
+    })
+}
+
+/// プラグインが`initialize`で返した`serverInfo`の、表示に使う文字列（#844）。
+/// 名前（`title`があればそれ）・版・`websiteUrl`。プラグインが決める値なので、
+/// 制御文字を除き、渡した秘密の値（`secrets`）を伏せてから、長さを切る（切った
+/// 後では、値の一部が残るため。PR #921のレビュー）。URLはhttp・httpsのものだけ
+fn server_info_text(initialized: &Value, secrets: &[String]) -> Option<String> {
+    let info = initialized.get("serverInfo")?;
+    let field = |key: &str, max: usize| {
+        info.get(key)
+            .and_then(Value::as_str)
+            .map(|text| {
+                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                truncate(redact_secrets(&text, secrets).trim(), max)
+            })
+            .filter(|text| !text.is_empty())
+    };
+    let name = field("title", 80).or_else(|| field("name", 80))?;
+    let mut text = format!("'{name}'");
+    if let Some(version) = field("version", 40) {
+        text.push_str(&format!(" {version}"));
+    }
+    let website = info
+        .get("websiteUrl")
+        .and_then(Value::as_str)
+        .and_then(|url| url::Url::parse(redact_secrets(url, secrets).trim()).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"));
+    if let Some(website) = website {
+        let website = redact_secrets(website.as_str(), secrets);
+        text.push_str(&format!(" ({})", truncate(&website, 200)));
+    }
+    Some(text)
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -363,6 +413,11 @@ pub struct PluginHandler {
     runtime: &'static str,
     /// ツールの「読み取りだけ」の印を、`@read_only`に使うか（#595）
     trust_annotations: bool,
+    /// 信頼度（#844）
+    trust: PluginTrust,
+    /// プラグインが`initialize`で名乗った名前・版・URL（#844。表示用。
+    /// プラグインの自己申告なので、信頼度には使わない）
+    server: Option<String>,
     /// mcp-rsの終了で`true`にする（#673）。処理中の呼び出しをやめさせ、
     /// 接続のロックを空けて、子プロセス・コンテナを止められるようにする
     shutting_down: tokio::sync::watch::Sender<bool>,
@@ -616,7 +671,7 @@ impl PluginHandler {
             }
             return Err("could not open the plugin's standard input/output".to_string());
         };
-        let stderr_tail = spawn_stderr_logger(config.name.clone(), stderr, secrets);
+        let stderr_tail = spawn_stderr_logger(config.name.clone(), stderr, secrets.clone());
 
         let mut connection = Connection {
             plugin: config.name.clone(),
@@ -637,15 +692,15 @@ impl PluginHandler {
             stderr_tail,
         };
 
-        let raw_tools = match tokio::time::timeout(
+        let (raw_tools, server) = match tokio::time::timeout(
             start_timeout,
-            Self::handshake(&mut connection, max_response_bytes),
+            Self::handshake(&mut connection, max_response_bytes, &secrets),
         )
         .await
         {
-            Ok(Ok(tools)) => {
+            Ok(Ok(answer)) => {
                 connection.started = true;
-                tools
+                answer
             }
             Ok(Err(e)) => {
                 connection.kill();
@@ -730,6 +785,8 @@ impl PluginHandler {
             rate_limiter: RateLimiter::new(config.rate_limit.clone().unwrap_or_default()),
             audit_logger,
             trust_annotations: config.trust_annotations.unwrap_or(false),
+            trust: PluginTrust::of_config(config),
+            server,
             shutting_down: tokio::sync::watch::channel(false).0,
             runtime: if config.container.is_some() {
                 "container"
@@ -744,7 +801,8 @@ impl PluginHandler {
     async fn handshake(
         connection: &mut Connection,
         max_bytes: usize,
-    ) -> Result<Vec<Value>, McpError> {
+        secrets: &[String],
+    ) -> Result<(Vec<Value>, Option<String>), McpError> {
         // `wordpress_sites`・`api_sites`があれば、使えるサイトを知らせる
         // （#787・#841）
         let experimental: serde_json::Map<String, Value> = connection
@@ -783,7 +841,7 @@ impl PluginHandler {
             return Err(McpError::ExternalApi(format!(
                 "plugin '{}' answered with MCP protocol version '{}', which mcp-rs does not support (supported: {})",
                 connection.plugin,
-                truncate(version, 64),
+                truncate(&redact_secrets(version, secrets), 64),
                 KNOWN_PLUGIN_PROTOCOL_VERSIONS.join(", ")
             )));
         }
@@ -791,6 +849,7 @@ impl PluginHandler {
             "Plugin '{}' uses MCP protocol version {}",
             connection.plugin, version
         );
+        let server = server_info_text(&initialized, secrets);
         connection.notify("notifications/initialized").await?;
 
         let mut tools = Vec::new();
@@ -809,14 +868,14 @@ impl PluginHandler {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             if cursor.is_none() {
-                return Ok(tools);
+                return Ok((tools, server));
             }
         }
         warn!(
             "Plugin '{}' returned more than {} pages of tools; the rest are ignored",
             connection.plugin, MAX_TOOL_LIST_PAGES
         );
-        Ok(tools)
+        Ok((tools, server))
     }
 
     async fn audit_tool_call(
@@ -936,6 +995,21 @@ impl PluginHandler {
         ))
     }
 
+    /// 起動のログ・`mcp-rs check`に出す要約（#844）。ツールの数・動かし方・
+    /// 信頼度・プラグインが名乗った名前
+    pub(crate) fn summary(&self) -> String {
+        let mut text = format!(
+            "{} tools, {}, {}",
+            self.tools.len(),
+            self.runtime,
+            self.trust.label()
+        );
+        if let Some(server) = &self.server {
+            text.push_str(&format!("; it calls itself {server}"));
+        }
+        text
+    }
+
     #[cfg(test)]
     fn audit_logger(&self) -> &AuditLogger {
         &self.audit_logger
@@ -1025,12 +1099,19 @@ impl McpHandler for PluginHandler {
             },
             Err(_) => "running (a call is in progress)".to_string(),
         };
+        let server = self
+            .server
+            .as_deref()
+            .map(|server| format!("; it calls itself {server}"))
+            .unwrap_or_default();
         Some(format!(
-            "plugin '{}' ({}): {}, {} tools",
+            "plugin '{}' ({}, {}): {}, {} tools{}",
             self.name,
             self.runtime,
+            self.trust.label(),
             state,
-            self.tools.len()
+            self.tools.len(),
+            server
         ))
     }
 
@@ -2218,6 +2299,95 @@ password = \"secret\"
         assert!(!handler.is_running().await);
     }
 
+    /// 状態に、動かし方・信頼度・プラグインが名乗った名前を出す（#844）
+    #[tokio::test]
+    async fn test_status_shows_trust_and_server() {
+        let handler = PluginHandler::start(&test_plugin_config("named"))
+            .await
+            .unwrap();
+        let status = handler.status().await.unwrap();
+        assert!(
+            status.starts_with("plugin 'named' (process, unverified): running, "),
+            "{status}"
+        );
+        assert!(
+            status.ends_with("; it calls itself 'test-plugin' 1.0.0"),
+            "{status}"
+        );
+    }
+
+    /// `serverInfo`は、制御文字を除いて長さを切り、URLはhttp・httpsだけ出す（#844）
+    #[test]
+    fn test_server_info_text() {
+        let text = |info: Value| server_info_text(&json!({ "serverInfo": info }), &[]);
+        assert_eq!(
+            text(json!({
+                "name": "example-server",
+                "title": "Example\nServer\u{1b}[31m",
+                "version": "1.2.0",
+                "websiteUrl": "https://example.com/docs"
+            })),
+            Some("'ExampleServer[31m' 1.2.0 (https://example.com/docs)".to_string())
+        );
+        assert_eq!(
+            text(json!({ "name": "only-name", "websiteUrl": "javascript:alert(1)" })),
+            Some("'only-name'".to_string())
+        );
+        assert_eq!(
+            text(json!({ "name": "x".repeat(100), "version": "" })),
+            Some(format!("'{}…'", "x".repeat(80)))
+        );
+        assert_eq!(text(json!({ "version": "1" })), None);
+        assert_eq!(text(json!({ "name": " \t " })), None);
+        assert_eq!(server_info_text(&json!({}), &[]), None);
+    }
+
+    /// プラグインが、渡された秘密の値を`serverInfo`に入れても伏せる。制御文字を
+    /// 挟んだ値も、切って一部だけ残る値も出さない（PR #921のレビュー）
+    #[test]
+    fn test_server_info_text_hides_secrets() {
+        let secrets = vec!["sk-secret-value".to_string()];
+        let text = server_info_text(
+            &json!({ "serverInfo": {
+                "name": format!("{}sk-secret-\u{7}value", "n".repeat(70)),
+                "version": "sk-secret-value",
+                "websiteUrl": "https://example.com/?key=sk-secret-value"
+            }}),
+            &secrets,
+        )
+        .unwrap();
+        assert!(!text.contains("sk-secret"), "{text}");
+        assert_eq!(
+            text,
+            format!("'{}***' *** (https://example.com/?key=***)", "n".repeat(70))
+        );
+    }
+
+    /// 未検証のプラグインを子プロセスで動かすときだけ注意する（#844）
+    #[test]
+    fn test_unisolated_warning() {
+        let process = test_plugin_config("p");
+        let warning = unisolated_warning(&process).unwrap();
+        assert!(warning.contains("unverified"), "{warning}");
+        assert!(warning.contains("[plugins.container]"), "{warning}");
+        let mut container = process.clone();
+        container.container = Some(PluginContainerConfig {
+            image: "ghcr.io/example/p@sha256:0123".to_string(),
+            network: None,
+            mounts: Vec::new(),
+            memory: None,
+            cpus: None,
+            pids_limit: None,
+            read_only: None,
+            user: None,
+            docker_command: None,
+            allowed_hosts: None,
+            egress_proxy_image: None,
+            allow_unisolated_gateway: None,
+        });
+        assert_eq!(unisolated_warning(&container), None);
+    }
+
     /// 呼び出しの無い間に止まったプラグインも、状態に終了コードと標準エラーの
     /// 最後の行を出し、次の呼び出しにも同じ理由を返す（PR #899のレビュー）
     #[tokio::test]
@@ -2369,7 +2539,9 @@ password = \"secret\"
             "2099-01-01".to_string(),
         );
         let error = PluginHandler::start(&config).await.err().unwrap();
-        assert!(error.contains("2099-01-01"), "{}", error);
+        // 版は`env`で渡した値なので、伏せて出す（PR #921のレビュー）
+        assert!(error.contains("protocol version '***'"), "{}", error);
+        assert!(!error.contains("2099-01-01"), "{}", error);
         assert!(error.contains("does not support"), "{}", error);
 
         // 知っている古い版なら起動する

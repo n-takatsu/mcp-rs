@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- プラグインの信頼度（`official`・`community`・`unverified`）を出す（#844）。
+  `mcp-rs plugin list`・`plugin ui`の画面・`mcp-rs check`・起動のログ・
+  `mcp_rs_status`に出る。信頼度は設定ファイルの自己申告では決めず、mcp-rsが
+  確かめられる証拠（イメージの署名・審査の一覧）から決める。その仕組みはまだ
+  無いので、今はすべてのプラグインが`unverified`。未検証のプラグインでは、
+  `plugin add`が起きうることを示してから既定を「足さない」にして確かめ、
+  `plugin keyring set`は値を聞く前に渡すかを確かめる（既定は「渡さない」）。
+  子プロセスで動かすときは、`mcp-rs check`と起動のログが警告する
+- 起動のログと`mcp_rs_status`に、プラグインが`initialize`で名乗った名前・版・
+  URL（`serverInfo`）を出す（#844）。プラグインの自己申告なので、信頼度には
+  使わない。制御文字を除き、プラグインに渡した値（標準エラーで伏せるもの）を
+  `***`にし、長さを切り、URLは`http`・`https`だけ出す
+
 - ツール`check_external_links`で、記事の中のほかのサイトへのリンクを確かめ、
   切れたもの（404・410）・転送されるもの・確かめられなかったものを、記事ごとに
   報告する（#895）。1つの記事か、公開した記事をIDの順に`offset`から`count`件。
@@ -56,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `mcp-rs plugin add`（`plugin ui`の画面も）で、未検証のプラグインを足すかの
+  確認の既定を「足さない」にした（#844。以前は「足す」）。`y`と答えたときだけ
+  足す。`mcp-rs check`のプラグインの行は、ツールの数に加えて、動かし方・
+  信頼度・プラグインが名乗った名前を出す
 - HTTPモードで、要求が上限を過ぎたときの408に、応答の待機をやめたことを
   示すJSON-RPCエラー（`-32001`、要求の`id`付き。通知には付けない）を付けた
   （#916。以前は本文が無かった）。`/ws`も同じ文を返し、記事の複製のように
