@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Mastodonで記事の公開を告知するプラグインを足した（#840。`plugins/mastodon`、
+  本体とは別のパッケージ）。microCMSのプラグインと同じ`api_sites`の仕組みを
+  使い、アクセストークンを持たずに、本体を通してMastodonのAPIを使う
+  - 投稿は取り消しにくい公開の操作なので、確かめる道具と投稿する道具を
+    分けた。`draft_post`は何も投稿せず、送る内容・文字数（Mastodonの数え方の
+    見積もり。上限はサーバーから読む）・直すところを返す。読み取り専用の印が
+    あるので、本体がGETしか通さない。`post_status`で投稿する（読み取り専用で
+    ないので、MCPクライアントが実行の前に利用者に確かめる）
+  - `scheduled_at`で予約投稿する（記事の公開の時刻に合わせる。Mastodonが
+    予約を持つので、mcp-rsが動いていなくても投稿される）。
+    `get_scheduled_posts`で一覧、`cancel_scheduled_post`で取り消す
+  - `get_post_reactions`で、投稿のお気に入り・ブースト・返信・引用の数と
+    合計を読む。投稿のIDか、記事のURL（自分の最近の投稿から探す）で指定する。
+    Mastodonは表示やクリックの数を出さないので、反応の数だけ
+  - 公開範囲は`public`・`unlisted`・`private`だけ（`direct`は告知では
+    ないので出さない）。画像と投票は扱わない。Blueskyは別のIssue（#922）にする
+
 - プラグインの信頼度（`official`・`community`・`unverified`）を出す（#844）。
   `mcp-rs plugin list`・`plugin ui`の画面・`mcp-rs check`・起動のログ・
   `mcp_rs_status`に出る。信頼度は設定ファイルの自己申告では決めず、mcp-rsが
