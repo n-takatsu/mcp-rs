@@ -34,6 +34,7 @@ mod copy;
 mod discovery;
 mod dispatch;
 mod embeds;
+mod external_links;
 mod format;
 mod health;
 mod html_markdown;
@@ -109,10 +110,11 @@ const RATE_LIMIT_CLIENT_ID: &str = "wordpress-tool-calls";
 ///   繰り返しても、追加の影響は無い
 ///
 /// どのツールも、設定したWordPressサイトとだけやり取りする（開かれた世界では
-/// ない）。ただし`measure_page_speed`は、Google PageSpeed Insightsに送る（#838）
+/// ない）。ただし`measure_page_speed`は、Google PageSpeed Insightsに送る（#838）。
+/// `check_external_links`は、記事のリンク先のサイトに送る（#895）
 fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
     let base = ToolAnnotations {
-        open_world_hint: Some(name == "measure_page_speed"),
+        open_world_hint: Some(OPEN_WORLD_TOOLS.contains(&name)),
         ..Default::default()
     };
     if !is_mutating_tool(name) {
@@ -140,6 +142,9 @@ fn wordpress_tool_annotations(name: &str) -> ToolAnnotations {
         ..base
     }
 }
+
+/// 設定したWordPressサイトの外にも送るツール
+const OPEN_WORLD_TOOLS: &[&str] = &["measure_page_speed", "check_external_links"];
 
 /// 変更系ツールのツール名接頭辞。本ファイルのツール命名規則
 /// （`create_*`/`update_*`/`delete_*`/`upload_*`/`set_*`/`restore_*`/`replace_*`）に合わせており、
@@ -265,6 +270,8 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         | "restore_revision"
         | "check_social_preview"
         | "check_post_structure"
+        // 外部リンクの確かめ（#895）。記事を1つ選んだときだけ
+        | "check_external_links"
         // Markdownの書き出し（#814）
         | "get_post_markdown" => "post_id",
         "get_media_item" | "update_media" | "delete_media" => "media_id",
@@ -1276,10 +1283,14 @@ mod tests {
         };
         for tool in &tools {
             let a = annotations(&tool.name);
-            // Google PageSpeed Insightsに送るツールだけ、開かれた世界（#838）
+            // Google PageSpeed Insights（#838）・リンク先のサイト（#895）に送る
+            // ツールだけ、開かれた世界
             assert_eq!(
                 a.open_world_hint,
-                Some(tool.name == "measure_page_speed"),
+                Some(matches!(
+                    tool.name.as_str(),
+                    "measure_page_speed" | "check_external_links"
+                )),
                 "{}",
                 tool.name
             );

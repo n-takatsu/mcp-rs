@@ -2276,7 +2276,8 @@ mod tests {
         // ブロックパターン（#786）、46〜50個目はメニュー（#786）。51〜55個目は、運用の小さな
         // 道具（コメントの一括処理・サイトヘルス・投稿者・使われていないメディア・
         // Markdownの書き出し。#814）。56個目は、ページの表示の速さを測る
-        // `measure_page_speed`（#838）
-        assert_eq!(tools.len(), 56);
+        // `measure_page_speed`（#838）。57個目は、外部リンクを確かめる
+        // `check_external_links`（#895）
+        assert_eq!(tools.len(), 57);
     }
 }

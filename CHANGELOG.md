@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ツール`check_external_links`で、記事の中のほかのサイトへのリンクを確かめ、
+  切れたもの（404・410）・転送されるもの・確かめられなかったものを、記事ごとに
+  報告する（#895）。1つの記事か、公開した記事をIDの順に`offset`から`count`件。
+  1回に100件までで、終わらなければ次の`offset`（記事の途中で止まったときは
+  `link_offset`も）を返す。送るのは`http`・`https`の
+  ポート80・443の、公開のアドレスだけ（名前を引いた後のアドレスで確かめる）。
+  転送は追わず、プロキシ・資格情報は使わない。同じサイトへは1秒ずつ間を空ける。
+  読み取りだけなので`@read_only`に入り、`openWorldHint`が`true`
 - HTTPモード（`/mcp`・`/ws`）で、要求1件を処理する時間の上限を
   `[transport.http]`の`response_timeout_seconds`で変えられるようにした（#916）。
   既定は今までどおり120秒（1〜86400）

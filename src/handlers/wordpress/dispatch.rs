@@ -587,6 +587,15 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            "check_external_links" => {
+                let args = params.arguments.unwrap_or_default();
+                let target = external_links::ExternalLinksTarget::from_args(&args)?;
+                let text = self.check_external_links_text(&target, false).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "check_post_structure" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = args

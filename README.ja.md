@@ -15,7 +15,7 @@ Claudeに頼んで、WordPressの記事の下書き・予約投稿・公開、�
 
 `mcp-rs`はRustで書かれたMCPのサーバーです。Claude Desktop・Claude Code等のMCPのクライアントはSTDIOで、それ以外のクライアントはHTTPでつなぎます。次の機能があります。
 
-- WordPress REST APIを使う56のツール（投稿・固定ページ・カスタム投稿タイプ・メディア・カテゴリ・タグ等のタクソノミー・コメント・サイト設定）
+- WordPress REST APIを使う57のツール（投稿・固定ページ・カスタム投稿タイプ・メディア・カテゴリ・タグ等のタクソノミー・コメント・サイト設定）
 - 1つのPostgreSQL・MySQL・MariaDB・SQLite・Redis・MongoDBのデータベースを読むツール（書き込みは許したときだけ）
 - プラグインとして起動した外部のMCPサーバーのツール（子プロセス・Dockerのコンテナ・KubernetesのJob）
 - HTTPモード向け: APIキー・OAuth 2.1の認証、呼び出し元ごとのツールの制限、TLS・mTLS、レート制限、監査ログ
@@ -30,7 +30,7 @@ Claudeに頼んで、WordPressの記事の下書き・予約投稿・公開、�
 - **設定**: 1つのTOMLファイル。`${VAR}`で環境変数の値を使える
 - **状態のツール**: `mcp_rs_status`で、バージョン・設定ファイル・ログのファイル・起動しなかったものが分かる
 
-## **WordPress 統合（56 ツール）**
+## **WordPress 統合（57 ツール）**
 
 - **投稿・固定ページ管理**: 作成・取得（編集用の原文を全文）・更新・削除。SEO メタデータと予約投稿に対応。リビジョンの一覧と書き戻し
 - **ブロックと Markdown**: 記事をエディターのブロック単位で読み、本文の全体を送らずにブロックを1つだけ差し替える。Markdown で書いた本文を、ブロックに変換して送る
@@ -42,6 +42,7 @@ Claudeに頼んで、WordPressの記事の下書き・予約投稿・公開、�
 - **再利用ブロックとパターン**: 再利用ブロック（同期する・しないパターン）の一覧と本文を読み、ブロックのマークアップかMarkdownから作る（`get_reusable_blocks`・`create_reusable_block`）。テーマやプラグインが用意したブロックパターンを読む（`get_block_patterns`）
 - **ナビゲーションメニュー**: メニューと項目の一覧を読み、項目を足す・名前を変える・並べ替える・消す。新しい固定ページをヘッダーのメニューに載せる等（`get_menus`・`get_menu_items`・`create_menu_item`・`update_menu_item`・`delete_menu_item`）
 - **SEOの確かめ**: 記事の見出し・内部リンク（切れたリンク・転送されるリンク・リンク先の投稿）・altの無い画像を確かめる（`check_post_structure`）。altの無い画像（`get_media`の`missing_alt`）と、長く更新していない記事（`get_posts`の`modified_before`）を一覧にする
+- **外部リンクの切れ**: 公開した記事の中の、ほかのサイトへのリンクのうち、切れたもの・転送されるものを、記事ごとに報告する（`check_external_links`。公開のアドレスにだけ送る）（[文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#external-links)）
 - **表示の速さ**: サイトの公開したページの表示の速さを、Google PageSpeed Insights で測り、要点だけを返す。性能の点数、Core Web Vitals（ラボの値と実際の利用者の値）、効果の大きい改善の候補（`measure_page_speed`。APIキーは任意）（[文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#page-speed)）
 - **メディア管理**: base64 でのアップロード（形式・拡張子・内容を検証）、一覧、メタデータ更新、削除、アイキャッチ画像の設定
 - **カテゴリ・タグ管理**: 作成・更新・削除。カテゴリの階層に対応

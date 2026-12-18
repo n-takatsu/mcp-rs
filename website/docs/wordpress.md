@@ -49,6 +49,7 @@ MCP-RS provides comprehensive WordPress integration through the WordPress REST A
 - **Site maintenance**: Run the Site Health checks (`get_site_health`), list media that no post seems to use (`get_unused_media`), list the authors (`get_users`), and export a post as Markdown (`get_post_markdown`) (v0.33.0 and later). See [Site maintenance](#maintenance)
 - **Navigation menus**: List the menus and their items, and add, change, move and remove items (`get_menus`, `get_menu_items`, `create_menu_item`, `update_menu_item`, `delete_menu_item`) (v0.33.0 and later). See [Navigation menus](#menus)
 - **SEO checks**: Check a post's headings, internal links and images without alt text (`check_post_structure`), list the images without alt text (`get_media` with `missing_alt`), and find posts not updated for a long time (`get_posts` with `modified_before`) (v0.33.0 and later). See [Checking headings, links and images](#post-structure)
+- **Links to other sites**: Find the broken and redirected links to other sites in the published posts, post by post, a part at a time (`check_external_links`; v0.34.0 and later). See [Checking links to other sites](#external-links)
 - **Page speed**: Measure how fast a published page of the site loads with Google PageSpeed Insights, and get the performance score, Core Web Vitals and the largest opportunities (`measure_page_speed`) (v0.33.0 and later). See [Measuring page speed](#page-speed)
 
 ## 🖼️ Media Management
@@ -609,7 +610,7 @@ The result has:
 
 - **Headings**: the `h1` to `h6` of the content, indented as an outline
 - **Internal links**: each link to this site (the site in `url`; `www.` or not, and `http://` or `https://`, count as the same site), with its text and status. mcp-rs requests each page once with `HEAD` (`GET` if the server refuses `HEAD`), without signing in, so a link to a draft shows as broken, as it does for readers. The status is `OK` with the post it goes to (from the `Link` header that WordPress sends, for example `posts 12`), `BROKEN` (404 or 410), a redirect, or another status. A redirect to another site is not followed. At most 50 different links are checked, 4 at a time, each for up to 10 seconds and 60 seconds in all
-- **External links**: links to other sites. They are only listed: mcp-rs sends no request to other sites
+- **External links**: links to other sites. They are only listed: this tool sends no request to other sites (check them with [`check_external_links`](#external-links))
 - **Images**: the images without alt text (no `alt`, or an empty one)
 
 It warns about:
@@ -639,6 +640,45 @@ Warnings:
 ```
 
 **Images without alt text in the media library.** `get_media` with `missing_alt: true` lists the images whose alt text is empty. Set it with `update_media` (`alt_text`). This does not change images already in posts: the block editor copies the alt text into the post when the image is inserted, so fix those in the post (`check_post_structure` lists them).
+
+### Checking links to other sites {#external-links}
+
+**`check_external_links`** (v0.34.0 and later). Checks the links to other sites in the content, and reports, post by post, the broken ones, the redirected ones and the ones that could not be checked. It changes nothing on the site. Links to this site are not checked here: use `check_post_structure`.
+
+- `post_id` (number, optional): check only this post or page (in any status the credentials can read)
+- `post_type` (string, optional): `post` (default), `page`, or an allowed custom post type
+- `offset` (integer, optional; without `post_id`): how many published items to skip, in order of ID, oldest first (default 0)
+- `count` (integer, optional; without `post_id`): how many published items to read, 1 to 100 (default 20)
+- `link_offset` (integer, optional): how many links to skip in the first item (default 0). Only the links that are requested count, each URL once: links to this site, links that are not requested (see the limits below) and repeated URLs do not count. Use the value that the previous call gave
+
+Without `post_id`, the tool reads the published items in order of ID and checks their links. When it cannot finish them all in one call, it says which `offset` (with the `post_type`) to use next, so call it again with that offset until it says that all published items were checked. When it stops in the middle of an item (an item with more than 100 links, or many links to one site), it also gives a `link_offset`, so the next call goes on from the first link not yet checked. With `post_id`, it gives a `link_offset` in the same way. A `link_offset` counts the links as they were in that call: if the item's links were changed in the meantime, check that item again from `link_offset` 0 (with `post_id` and the same `post_type`, without `offset` and `count`). The `offset` counts the published items as they are at each call, so if items are published, unpublished or deleted in the meantime, the next call can skip items (an old draft published in the meantime gets its ID from when it was first saved, so it can fall before the offset). In that case, or now and then, start again with `offset` and `link_offset` 0 and the same `post_type`.
+
+Each link is requested once per call, without signing in, with `HEAD` (`GET` if the site refuses `HEAD`; the body is not read). The result for each link is:
+
+- **broken**: the site answered 404 or 410
+- **redirected**: the site answered with a redirect, shown with where it goes. Redirects are not followed. A redirect is not always a problem (for example, `http://` to `https://`, or a shortened URL), but the link can be updated to the final address
+- **could not tell**: another status, such as 403 or 429 from a site that refuses automated requests, or 500. Open the link in a browser
+- **could not check**: the site did not answer in 10 seconds, or the name was not found
+- **not checked**: see the limits below
+
+Limits, to keep the requests safe and polite:
+
+- Only `http://` and `https://` links on port 80 or 443 are requested, and only to public addresses. A link to this machine, a private network (such as `192.168.x.x` or `10.x.x.x`), a link-local address (such as a cloud's metadata address `169.254.169.254`) or `localhost` is not requested. mcp-rs checks the address after looking up the name, so a name that points to such an address is not requested either. Links with a user name or password in them are not requested (the result shows them without the user name and password). The proxy settings of the environment (`HTTPS_PROXY`) are not used
+- At most 100 different links per call. Requests go to at most 4 sites at a time, one at a time to each site with 1 second between them (also before `GET` when a site refuses `HEAD`), each for up to 10 seconds, and 90 seconds in all. Over HTTP, the tool also stops before the time limit of the request (see [Time limit of a request](../security/#response-timeout))
+- The sites that the links point to see requests from the machine that runs mcp-rs, with the User-Agent `mcp-rs/1.0 (link checker)`
+- The tool is read-only, so it is in `@read_only`. Its annotations say that it reaches other sites (`openWorldHint`)
+
+```
+Checked the links to other sites in published items 1 to 20 of 134 (by ID, oldest first): 57 links checked. Broken: 2. Redirected: 3. Could not tell: 1. Not checked: 0.
+
+Post 12 (Setting up the server):
+- broken (404): https://old-docs.example/setup
+- redirected (301) to https://docs.example/: http://docs.example/
+
+No problems found in: IDs 3, 5, 8, ...
+
+To go on, call check_external_links again with offset 20
+```
 
 ### Measuring page speed {#page-speed}
 
