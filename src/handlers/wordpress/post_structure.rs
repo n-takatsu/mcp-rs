@@ -592,7 +592,8 @@ fn link_check_client(site: &url::Url) -> Result<Client, McpError> {
 }
 
 /// 転送先（`Location`）を、利用者名・パスワードを除いて書く。それが無ければ、
-/// 相対URLも含めて、そのまま書く（PR #919のレビュー）
+/// 相対URLも含めて、そのまま書く。URLとして読めなければ、中身は書かない
+/// （利用者名・パスワードを除けないため。PR #919のレビュー）
 fn location_without_credentials(location: &str, base: &str) -> String {
     let resolved = url::Url::parse(location)
         .or_else(|_| url::Url::parse(base).and_then(|base| base.join(location)));
@@ -602,7 +603,8 @@ fn location_without_credentials(location: &str, base: &str) -> String {
             let _ = url.set_password(None);
             url.to_string()
         }
-        _ => location.to_string(),
+        Ok(_) => location.to_string(),
+        Err(_) => "(a Location that is not a valid URL)".to_string(),
     }
 }
 
@@ -804,6 +806,10 @@ mod tests {
             ("/moved", "/moved"),
             ("https://user:pw@b.example/y", "https://b.example/y"),
             ("//user@b.example/y", "https://b.example/y"),
+            (
+                "https://user:pw@b.example:bad/y",
+                "(a Location that is not a valid URL)",
+            ),
         ] {
             assert_eq!(
                 location_without_credentials(location, base),
