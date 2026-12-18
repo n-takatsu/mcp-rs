@@ -138,7 +138,7 @@ impl<R: BufRead, W: Write> Server<R, W> {
             io_error: None,
             cancelled: false,
         };
-        let outcome = tools::call(&name, &args, &mut relay, time::now());
+        let outcome = tools::call(&name, &args, &mut relay, time::now(), tools::REQUEST_BUDGET);
         if let Some(e) = relay.io_error {
             return Err(e);
         }

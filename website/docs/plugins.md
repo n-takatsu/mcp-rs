@@ -276,7 +276,7 @@ From v0.34.0, the mcp-rs repository also has a plugin that announces your articl
 | `post_status` | Posts the announcement, or schedules it with `scheduled_at` (with the time zone, at least 5 minutes ahead). `visibility` is `public` (default), `unlisted` or `private`; also `spoiler_text` (a content warning) and `language` | `POST /api/v1/statuses` |
 | `get_scheduled_posts` | Lists the scheduled posts, with their IDs, times (UTC), visibility and text | `GET /api/v1/scheduled_statuses` |
 | `cancel_scheduled_post` | Cancels a scheduled post (`scheduled_id`), so it is never posted | `DELETE /api/v1/scheduled_statuses/<id>` |
-| `get_post_reactions` | Reads the favourites, boosts, replies and quotes of posts, with their totals: give the posts' IDs (`status_ids`, up to 20), or an article's URL (`url`) to find your own recent posts that contain it (40 posts a page, `pages` up to 5; replies and boosts are not searched) | `GET /api/v1/statuses/<id>`, or `GET /api/v1/accounts/verify_credentials` and `GET /api/v1/accounts/<id>/statuses` |
+| `get_post_reactions` | Reads the favourites, boosts, replies and quotes of posts, with their totals: give the posts' IDs (`status_ids`, up to 20), or an article's URL (`url`) to find your own recent posts that contain it (40 posts a page, `pages` up to 5; replies and boosts are not searched; a post counts when one of its links is the URL, ignoring a `/` at the end). When the call has spent 40 seconds on requests, it sends no more and returns what it read, with `incomplete` (and the IDs not read in `not_read`) | `GET /api/v1/statuses/<id>`, or `GET /api/v1/accounts/verify_credentials` and `GET /api/v1/accounts/<id>/statuses` |
 
 A post is public at once and is hard to take back, so the plugin keeps checking and posting apart:
 
@@ -285,7 +285,7 @@ A post is public at once and is hard to take back, so the plugin keeps checking 
 - To announce an article that is scheduled to be published, give `post_status` the article's publication time as `scheduled_at`, so the announcement does not come before the article. Mastodon keeps the scheduled post and posts it at that time, even when mcp-rs is not running. If the article's time changes, cancel the scheduled post and schedule it again
 - `direct` (a private message to the people mentioned) is not offered, nor are media and polls
 - Mastodon does not tell how many people saw a post or clicked its link, so `get_post_reactions` returns the reactions only. Use them to find which articles people responded to, for example when choosing old articles to update
-- The length from `draft_post` follows Mastodon's rules as far as the plugin can tell (each URL counts as the server's `characters_reserved_per_url`, 23 by default; a mention of an account on another server, such as `@name@example.social`, as `@name`; the content warning counts too). Mastodon decides: a post that is too long is refused, and nothing is posted
+- The length from `draft_post` follows Mastodon's rules as far as the plugin can tell (each URL counts as the server's `characters_reserved_per_url`, 23 by default; a mention of an account on another server, such as `@name@example.social`, as `@name`; the rest is counted by what is seen as one character, so an emoji with a skin tone is one; the content warning counts too). Mastodon decides: a post that is too long is refused, and nothing is posted
 
 Build it from a clone of the repository:
 
@@ -301,17 +301,18 @@ Make an access token on your Mastodon server: **Preferences** → **Development*
 url = "https://mastodon.social"   # your server
 keyring = "social"
 path_prefix = "/api/"
-timeout_seconds = 20              # shorter than the plugin's call_timeout_seconds (30 by default)
+timeout_seconds = 10
 
 [[plugins]]
 name = "mastodon"
 command = "C:/tools/mcp-rs-mastodon.exe"   # where you put the program
 api_sites = ["social"]
+call_timeout_seconds = 60
 ```
 
 - The token can post as you. Give it only the scopes above: without `write:accounts` or `write:follows`, a plugin cannot change your profile or whom you follow
-- Keep the site's `timeout_seconds` shorter than the plugin's `call_timeout_seconds`, for the same reason as for microCMS
-- When posting fails after the request may have reached Mastodon (Mastodon answered with success but the rest of the answer could not be read, answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check your profile and `get_scheduled_posts` before trying again, so that the announcement is not posted twice
+- Keep `timeout_seconds` and `call_timeout_seconds` as above. `get_post_reactions` may send several requests in one call: it starts no new request after 40 seconds, so with `timeout_seconds = 10` the call ends within about 50 seconds, inside `call_timeout_seconds = 60`. If a tool call reaches `call_timeout_seconds`, mcp-rs stops the plugin, as for microCMS, and its tools fail until mcp-rs restarts
+- When posting fails after the request may have reached Mastodon (Mastodon answered with success but the rest of the answer could not be read, answered with a server error (5xx), answered a scheduled post without its time, or the request failed while waiting for the answer), the error says so: check your profile and `get_scheduled_posts` before trying again, so that the announcement is not posted twice. When the tool call itself reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`) and does not say so: check them then too
 - The plugin does not connect to the internet itself, so it can also run in a container with `network = "none"`; the repository does not publish an image for it
 
 ## Managing plugins from the command line

@@ -6,7 +6,10 @@
 //! posted, for the user to check, and `post_status` posts it. Each request
 //! goes to mcp-rs through [`Relay`].
 
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Map, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::time;
 
@@ -14,6 +17,13 @@ use crate::time;
 /// this plugin may use (`api_sites` of the plugin), separated by commas
 pub const SITES_ENV_VAR: &str = "MCP_RS_API_SITES";
 
+/// How long one tool call may keep sending requests. A tool that sends
+/// several requests (`get_post_reactions`) sends no more after this, and
+/// returns what it read. With the site's `timeout_seconds` (10 in the
+/// documentation), it stays within the plugin's `call_timeout_seconds` (60 in
+/// the documentation): mcp-rs stops a plugin that does not answer in time
+/// (PR #923のレビュー)
+pub const REQUEST_BUDGET: Duration = Duration::from_secs(40);
 /// Mastodon refuses a `scheduled_at` less than 5 minutes ahead
 const MIN_SCHEDULE_SECONDS: i64 = 5 * 60;
 /// Mastodon's own limits for one page of a list
@@ -269,14 +279,26 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
 
 /// Run the tool `name` at `now` (seconds since 1970). Returns the result to
 /// show to the client.
-pub fn call(name: &str, args: &Value, relay: &mut dyn Relay, now: i64) -> Result<Value, ToolError> {
+pub fn call(
+    name: &str,
+    args: &Value,
+    relay: &mut dyn Relay,
+    now: i64,
+    budget: Duration,
+) -> Result<Value, ToolError> {
     let empty = Map::new();
     let args = match args {
         Value::Object(args) => args,
         Value::Null => &empty,
         _ => return Err(ToolError::Failed("arguments must be an object".to_string())),
     };
-    let tool = Tool { args, relay, now };
+    let tool = Tool {
+        args,
+        relay,
+        now,
+        started: Instant::now(),
+        budget,
+    };
     match name {
         "draft_post" => tool.draft_post(),
         "post_status" => tool.post_status(),
@@ -300,9 +322,16 @@ struct Tool<'a> {
     args: &'a Map<String, Value>,
     relay: &'a mut dyn Relay,
     now: i64,
+    started: Instant,
+    budget: Duration,
 }
 
 impl Tool<'_> {
+    /// Whether the call has used its time for requests ([`REQUEST_BUDGET`])
+    fn out_of_time(&self) -> bool {
+        self.started.elapsed() >= self.budget
+    }
+
     /// Refuse arguments the tool does not take (a misspelled argument would
     /// otherwise be ignored silently)
     fn only(&self, allowed: &[&str]) -> Result<(), ToolError> {
@@ -512,7 +541,7 @@ impl Tool<'_> {
         let status = post.body["status"].as_str().unwrap_or_default();
         let spoiler = post.body.get("spoiler_text").and_then(Value::as_str);
         let length =
-            count_length(status, per_url) + spoiler.map_or(0, |s| s.chars().count() as u64);
+            count_length(status, per_url) + spoiler.map_or(0, |s| s.graphemes(true).count() as u64);
         let mut problems = Vec::new();
         if length > max {
             problems.push(format!(
@@ -557,9 +586,16 @@ impl Tool<'_> {
             ));
         };
         if scheduled {
+            // 予約の答えには`scheduled_at`がある。無ければ、予約されずにすぐ
+            // 投稿されたのかもしれない（PR #923のレビュー）
+            let Some(scheduled_at) = answer.get("scheduled_at").and_then(Value::as_str) else {
+                return Err(ToolError::Failed(format!(
+                    "Mastodon answered without the scheduled time, so the post (ID {id}) may have been posted now instead of being scheduled: check your profile and get_scheduled_posts before trying again, so that it is not posted twice"
+                )));
+            };
             Ok(json!({
                 "scheduled_id": id,
-                "scheduled_at": answer.get("scheduled_at").cloned().unwrap_or(json!(post.scheduled_at)),
+                "scheduled_at": scheduled_at,
                 "next": "It will be posted at scheduled_at (UTC). get_scheduled_posts lists it, and cancel_scheduled_post cancels it",
             }))
         } else {
@@ -634,7 +670,10 @@ impl Tool<'_> {
                     let id = id.as_str().map(str::trim).unwrap_or_default();
                     check_id(id)
                         .map_err(|e| ToolError::Failed(format!("status_ids: each ID {e}")))?;
-                    checked.push(id.to_string());
+                    // 同じIDは1度だけ読む（合計に2度入れない。PR #923のレビュー）
+                    if !checked.iter().any(|seen| seen == id) {
+                        checked.push(id.to_string());
+                    }
                 }
                 Some(checked)
             }
@@ -649,7 +688,12 @@ impl Tool<'_> {
         let mut result = match (ids, url) {
             (Some(ids), None) if pages.is_none() => {
                 let mut statuses = Vec::new();
+                let mut not_read = Vec::new();
                 for id in ids {
+                    if !statuses.is_empty() && self.out_of_time() {
+                        not_read.push(id);
+                        continue;
+                    }
                     statuses.push(self.send(
                         "GET",
                         format!("/api/v1/statuses/{id}"),
@@ -657,7 +701,12 @@ impl Tool<'_> {
                         None,
                     )?);
                 }
-                json!({ "statuses": statuses })
+                let mut result = json!({ "statuses": statuses });
+                if !not_read.is_empty() {
+                    result["not_read"] = json!(not_read);
+                    result["incomplete"] = json!("Stopped before reading every post, to answer in time: call again with the IDs in not_read");
+                }
+                result
             }
             (None, Some(url)) => {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -680,7 +729,16 @@ impl Tool<'_> {
             .as_array()
             .map(|list| list.iter().map(reactions).collect())
             .unwrap_or_default();
-        let total = |key: &str| -> u64 { statuses.iter().filter_map(|s| s[key].as_u64()).sum() };
+        // どの投稿にも数が無ければ（古いMastodonの引用の数等）、0ではなく
+        // nullにする（PR #923のレビュー）
+        let total = |key: &str| -> Value {
+            let counts: Vec<u64> = statuses.iter().filter_map(|s| s[key].as_u64()).collect();
+            if counts.is_empty() && !statuses.is_empty() {
+                Value::Null
+            } else {
+                json!(counts.iter().sum::<u64>())
+            }
+        };
         result["total"] = json!({
             "favourites": total("favourites"),
             "boosts": total("boosts"),
@@ -692,7 +750,7 @@ impl Tool<'_> {
         Ok(result)
     }
 
-    /// Your own recent posts (not replies or boosts) whose text contains `url`
+    /// Your own recent posts (not replies or boosts) that link to `url`
     fn find_posts_linking(&mut self, url: &str, pages: u64) -> Result<Value, ToolError> {
         let me = self.send(
             "GET",
@@ -708,13 +766,16 @@ impl Tool<'_> {
                 ToolError::Failed("Mastodon did not return the account's ID".to_string())
             })?
             .to_string();
-        // 本文はHTMLなので、`&`は`&amp;`で入っている
-        let escaped = url.replace('&', "&amp;");
         let mut found = Vec::new();
         let mut searched = 0;
         let mut oldest = Value::Null;
         let mut max_id: Option<String> = None;
+        let mut incomplete = false;
         for _ in 0..pages {
+            if self.out_of_time() {
+                incomplete = true;
+                break;
+            }
             let mut query = json!({
                 "limit": MAX_LIST_LIMIT,
                 "exclude_replies": true,
@@ -735,7 +796,9 @@ impl Tool<'_> {
             searched += list.len();
             for status in list {
                 let content = status["content"].as_str().unwrap_or_default();
-                if content.contains(&escaped) || content.contains(url) {
+                // リンク先がURLと同じもの（`.../post/1`で`.../post/10`を拾わない。
+                // PR #923のレビュー）
+                if links(content).iter().any(|link| same_url(link, url)) {
                     found.push(status.clone());
                 }
             }
@@ -750,12 +813,16 @@ impl Tool<'_> {
                 break;
             }
         }
-        Ok(json!({
+        let mut result = json!({
             "url": url,
             "statuses": found,
             "searched_posts": searched,
             "searched_back_to": oldest,
-        }))
+        });
+        if incomplete {
+            result["incomplete"] = json!("Stopped before searching every page, to answer in time");
+        }
+        Ok(result)
     }
 }
 
@@ -776,6 +843,52 @@ fn reactions(status: &Value) -> Value {
     })
 }
 
+/// The link targets (`href`) in a post's HTML, with `&amp;` and the like
+/// decoded
+fn links(html: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("href=\"") {
+        rest = &rest[start + 6..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        links.push(decode_entities(&rest[..end]));
+        rest = &rest[end..];
+    }
+    links
+}
+
+/// Whether a link is the article's URL. A `/` at the end and the case of the
+/// scheme and host do not matter
+fn same_url(link: &str, url: &str) -> bool {
+    fn normal(url: &str) -> String {
+        let url = url.trim().trim_end_matches('/');
+        match url.find("://") {
+            Some(scheme_end) => {
+                let host_end = url[scheme_end + 3..]
+                    .find('/')
+                    .map_or(url.len(), |i| scheme_end + 3 + i);
+                format!(
+                    "{}{}",
+                    url[..host_end].to_ascii_lowercase(),
+                    &url[host_end..]
+                )
+            }
+            None => url.to_string(),
+        }
+    }
+    normal(link) == normal(url)
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 /// The text of a post's HTML, for showing it shortly
 fn strip_tags(html: &str) -> String {
     let mut text = String::new();
@@ -791,21 +904,21 @@ fn strip_tags(html: &str) -> String {
             _ => {}
         }
     }
-    let text = text
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    decode_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The length of `text` as Mastodon counts it, as far as the plugin can tell:
-/// each `http://` or `https://` URL counts as `per_url` characters, and a
-/// mention of another server's account (`@name@example.social`) as `@name`
+/// each `http://` or `https://` URL counts as `per_url` characters, a
+/// mention of another server's account (`@name@example.social`) as `@name`,
+/// and the rest by grapheme clusters, as Mastodon does (an emoji with a skin
+/// tone is one character. PR #923のレビュー)
 fn count_length(text: &str, per_url: u64) -> u64 {
     let chars: Vec<char> = text.chars().collect();
-    let mut length = 0;
+    // Mastodonと同じく、URLを`per_url`個の`x`に、言及を`@名前`に置き換えてから数える
+    let mut countable = String::new();
     let mut i = 0;
     let starts_with = |i: usize, prefix: &str| {
         prefix
@@ -820,7 +933,7 @@ fn count_length(text: &str, per_url: u64) -> u64 {
             while i < chars.len() && chars[i].is_ascii_graphic() {
                 i += 1;
             }
-            length += per_url;
+            countable.extend(std::iter::repeat_n('x', per_url as usize));
             continue;
         }
         if chars[i] == '@' && !after_word(i) {
@@ -832,16 +945,16 @@ fn count_length(text: &str, per_url: u64) -> u64 {
                     .find(|&j| !(chars[j].is_ascii_alphanumeric() || matches!(chars[j], '.' | '-')))
                     .unwrap_or(chars.len());
                 if domain_end > name_end + 1 {
-                    length += (name_end - i) as u64;
+                    countable.extend(&chars[i..name_end]);
                     i = domain_end;
                     continue;
                 }
             }
         }
-        length += 1;
+        countable.push(chars[i]);
         i += 1;
     }
-    length
+    countable.graphemes(true).count() as u64
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -885,7 +998,7 @@ mod tests {
     }
 
     fn run(name: &str, args: Value, relay: &mut FakeRelay) -> Result<Value, ToolError> {
-        call(name, &args, relay, NOW)
+        call(name, &args, relay, NOW, Duration::from_secs(3600))
     }
 
     fn ok(status: u64, body: Value) -> Result<Value, RelayError> {
@@ -1041,6 +1154,30 @@ mod tests {
             "2026-12-18T00:06:00Z"
         );
         assert_eq!(result["scheduled_id"], "7");
+        assert_eq!(result["scheduled_at"], "2026-12-18T00:06:00.000Z");
+
+        // 予約の時刻の無い答え（すぐに投稿されたのかもしれない）
+        let mut relay = FakeRelay::new(vec![ok(200, json!({ "id": "8", "content": "x" }))]);
+        let e = failed(run(
+            "post_status",
+            json!({ "status": "x", "scheduled_at": "2026-12-18T09:06:00+09:00" }),
+            &mut relay,
+        ));
+        assert!(
+            e.contains("posted now") && e.contains("posted twice"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn test_links_and_same_url() {
+        assert_eq!(
+            links("<p><a href=\"https://e.com/?a=1&amp;b=2\" rel=\"x\">e</a> <a href=\"https://f.com\">f</a></p>"),
+            ["https://e.com/?a=1&b=2", "https://f.com"]
+        );
+        assert!(same_url("HTTPS://E.com/Post/", "https://e.com/Post"));
+        assert!(!same_url("https://e.com/post/10", "https://e.com/post/1"));
+        assert!(!same_url("https://e.com/Post", "https://e.com/post"));
     }
 
     #[test]
@@ -1157,10 +1294,12 @@ mod tests {
         ]);
         let result = run(
             "get_post_reactions",
-            json!({ "status_ids": ["1", " 2 "] }),
+            // 同じIDは1度だけ読む
+            json!({ "status_ids": ["1", " 2 ", "1"] }),
             &mut relay,
         )
         .unwrap();
+        assert_eq!(relay.sent.len(), 2);
         assert_eq!(relay.sent[1]["path"], "/api/v1/statuses/2");
         assert_eq!(result["statuses"][0]["text"], "記事 e.com");
         assert_eq!(result["statuses"][1]["quotes"], Value::Null);
@@ -1169,6 +1308,23 @@ mod tests {
             json!({ "favourites": 7, "boosts": 2, "replies": 1, "quotes": 0 })
         );
         assert!(result["note"].as_str().unwrap().contains("clicked"));
+        assert!(result.get("incomplete").is_none());
+
+        // どの投稿にも数が無ければnull。時間を使い切ったら、残りを読まずに返す
+        let mut relay = FakeRelay::new(vec![ok(200, json!({ "id": "1", "favourites_count": 1 }))]);
+        let result = call(
+            "get_post_reactions",
+            &json!({ "status_ids": ["1", "2", "3"] }),
+            &mut relay,
+            NOW,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(relay.sent.len(), 1);
+        assert_eq!(result["total"]["favourites"], 1);
+        assert_eq!(result["total"]["quotes"], Value::Null);
+        assert_eq!(result["not_read"], json!(["2", "3"]));
+        assert!(result["incomplete"].as_str().unwrap().contains("not_read"));
     }
 
     #[test]
@@ -1180,6 +1336,9 @@ mod tests {
                     "created_at": format!("2026-12-{:02}T00:00:00.000Z", 1 + n % 28),
                     "content": if n == 3 || n == 41 {
                         "<p>読んで <a href=\"https://e.com/post?a=1&amp;b=2\">link</a></p>".to_string()
+                    } else if n == 5 {
+                        // URLの続きが違うリンクは、同じ記事でない
+                        "<p><a href=\"https://e.com/post?a=1&amp;b=20\">x</a> https://e.com/post?a=1&amp;b=2</p>".to_string()
                     } else {
                         format!("<p>other {n}</p>")
                     },
@@ -1291,5 +1450,7 @@ mod tests {
         assert_eq!(count_length("hi @alice@example.social!", 23), 3 + 6 + 1);
         assert_eq!(count_length("@bob", 23), 4);
         assert_eq!(count_length("mail a@b.c", 23), 10);
+        // 書記素クラスタで数える（肌の色の付いた絵文字は1文字）
+        assert_eq!(count_length("👍🏽👍🏽 https://e.com", 23), 2 + 1 + 23);
     }
 }

@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `get_scheduled_posts`で一覧、`cancel_scheduled_post`で取り消す
   - `get_post_reactions`で、投稿のお気に入り・ブースト・返信・引用の数と
     合計を読む。投稿のIDか、記事のURL（自分の最近の投稿から探す）で指定する。
-    Mastodonは表示やクリックの数を出さないので、反応の数だけ
+    Mastodonは表示やクリックの数を出さないので、反応の数だけ。要求を40秒
+    送ったら、それ以上は送らずに読めた分を返す（プラグインの
+    `call_timeout_seconds`を超えて止められないように。文書の設定の例は60秒）
   - 公開範囲は`public`・`unlisted`・`private`だけ（`direct`は告知では
     ないので出さない）。画像と投票は扱わない。Blueskyは別のIssue（#922）にする
 
