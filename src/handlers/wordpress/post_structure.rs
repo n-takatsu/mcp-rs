@@ -649,7 +649,8 @@ pub(super) async fn check_link(client: &Client, url: &str, fallback_delay: Durat
                 redirected_to,
             }
         }
-        // サイトの外への転送（追わない）
+        // サイトの外への転送（追わない）。相対の`Location`は、応答した
+        // URL（サイトの中の転送の後）に対して読む
         300..=399 => LinkStatus::LeavesSite {
             status,
             to: response
@@ -658,7 +659,7 @@ pub(super) async fn check_link(client: &Client, url: &str, fallback_delay: Durat
                 .and_then(|v| v.to_str().ok())
                 .map_or_else(
                     || "(no Location)".to_string(),
-                    |location| location_without_credentials(location, url),
+                    |location| location_without_credentials(location, response.url().as_str()),
                 ),
         },
         404 | 410 => LinkStatus::Broken { status },
