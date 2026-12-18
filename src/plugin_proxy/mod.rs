@@ -338,15 +338,16 @@ pub fn unisolated_warning(config: &PluginConfig) -> Option<String> {
 
 /// プラグインが`initialize`で返した`serverInfo`の、表示に使う文字列（#844）。
 /// 名前（`title`があればそれ）・版・`websiteUrl`。プラグインが決める値なので、
-/// 制御文字を除き、長さを切る。URLはhttp・httpsのものだけ
-fn server_info_text(initialized: &Value) -> Option<String> {
+/// 制御文字を除き、渡した秘密の値（`secrets`）を伏せてから、長さを切る（切った
+/// 後では、値の一部が残るため。PR #921のレビュー）。URLはhttp・httpsのものだけ
+fn server_info_text(initialized: &Value, secrets: &[String]) -> Option<String> {
     let info = initialized.get("serverInfo")?;
     let field = |key: &str, max: usize| {
         info.get(key)
             .and_then(Value::as_str)
             .map(|text| {
                 let text: String = text.chars().filter(|c| !c.is_control()).collect();
-                truncate(text.trim(), max)
+                truncate(redact_secrets(&text, secrets).trim(), max)
             })
             .filter(|text| !text.is_empty())
     };
@@ -358,10 +359,11 @@ fn server_info_text(initialized: &Value) -> Option<String> {
     let website = info
         .get("websiteUrl")
         .and_then(Value::as_str)
-        .and_then(|url| url::Url::parse(url.trim()).ok())
+        .and_then(|url| url::Url::parse(redact_secrets(url, secrets).trim()).ok())
         .filter(|url| matches!(url.scheme(), "http" | "https"));
     if let Some(website) = website {
-        text.push_str(&format!(" ({})", truncate(website.as_str(), 200)));
+        let website = redact_secrets(website.as_str(), secrets);
+        text.push_str(&format!(" ({})", truncate(&website, 200)));
     }
     Some(text)
 }
@@ -669,7 +671,7 @@ impl PluginHandler {
             }
             return Err("could not open the plugin's standard input/output".to_string());
         };
-        let stderr_tail = spawn_stderr_logger(config.name.clone(), stderr, secrets);
+        let stderr_tail = spawn_stderr_logger(config.name.clone(), stderr, secrets.clone());
 
         let mut connection = Connection {
             plugin: config.name.clone(),
@@ -692,7 +694,7 @@ impl PluginHandler {
 
         let (raw_tools, server) = match tokio::time::timeout(
             start_timeout,
-            Self::handshake(&mut connection, max_response_bytes),
+            Self::handshake(&mut connection, max_response_bytes, &secrets),
         )
         .await
         {
@@ -799,6 +801,7 @@ impl PluginHandler {
     async fn handshake(
         connection: &mut Connection,
         max_bytes: usize,
+        secrets: &[String],
     ) -> Result<(Vec<Value>, Option<String>), McpError> {
         // `wordpress_sites`・`api_sites`があれば、使えるサイトを知らせる
         // （#787・#841）
@@ -838,7 +841,7 @@ impl PluginHandler {
             return Err(McpError::ExternalApi(format!(
                 "plugin '{}' answered with MCP protocol version '{}', which mcp-rs does not support (supported: {})",
                 connection.plugin,
-                truncate(version, 64),
+                truncate(&redact_secrets(version, secrets), 64),
                 KNOWN_PLUGIN_PROTOCOL_VERSIONS.join(", ")
             )));
         }
@@ -846,7 +849,7 @@ impl PluginHandler {
             "Plugin '{}' uses MCP protocol version {}",
             connection.plugin, version
         );
-        let server = server_info_text(&initialized);
+        let server = server_info_text(&initialized, secrets);
         connection.notify("notifications/initialized").await?;
 
         let mut tools = Vec::new();
@@ -2316,7 +2319,7 @@ password = \"secret\"
     /// `serverInfo`は、制御文字を除いて長さを切り、URLはhttp・httpsだけ出す（#844）
     #[test]
     fn test_server_info_text() {
-        let text = |info: Value| server_info_text(&json!({ "serverInfo": info }));
+        let text = |info: Value| server_info_text(&json!({ "serverInfo": info }), &[]);
         assert_eq!(
             text(json!({
                 "name": "example-server",
@@ -2336,7 +2339,28 @@ password = \"secret\"
         );
         assert_eq!(text(json!({ "version": "1" })), None);
         assert_eq!(text(json!({ "name": " \t " })), None);
-        assert_eq!(server_info_text(&json!({})), None);
+        assert_eq!(server_info_text(&json!({}), &[]), None);
+    }
+
+    /// プラグインが、渡された秘密の値を`serverInfo`に入れても伏せる。制御文字を
+    /// 挟んだ値も、切って一部だけ残る値も出さない（PR #921のレビュー）
+    #[test]
+    fn test_server_info_text_hides_secrets() {
+        let secrets = vec!["sk-secret-value".to_string()];
+        let text = server_info_text(
+            &json!({ "serverInfo": {
+                "name": format!("{}sk-secret-\u{7}value", "n".repeat(70)),
+                "version": "sk-secret-value",
+                "websiteUrl": "https://example.com/?key=sk-secret-value"
+            }}),
+            &secrets,
+        )
+        .unwrap();
+        assert!(!text.contains("sk-secret"), "{text}");
+        assert_eq!(
+            text,
+            format!("'{}***' *** (https://example.com/?key=***)", "n".repeat(70))
+        );
     }
 
     /// 未検証のプラグインを子プロセスで動かすときだけ注意する（#844）
@@ -2515,7 +2539,9 @@ password = \"secret\"
             "2099-01-01".to_string(),
         );
         let error = PluginHandler::start(&config).await.err().unwrap();
-        assert!(error.contains("2099-01-01"), "{}", error);
+        // 版は`env`で渡した値なので、伏せて出す（PR #921のレビュー）
+        assert!(error.contains("protocol version '***'"), "{}", error);
+        assert!(!error.contains("2099-01-01"), "{}", error);
         assert!(error.contains("does not support"), "{}", error);
 
         // 知っている古い版なら起動する

@@ -63,7 +63,7 @@ The level is not something a config file can claim: mcp-rs will decide it from w
 - `mcp-rs plugin keyring set` asks whether to give the plugin environment variables before asking for any, and stores nothing unless you answer `y`
 - When it runs as a child process (not in a container or on Kubernetes), `mcp-rs check` warns, and so does the log each time mcp-rs starts it
 
-The log line and `mcp_rs_status` also show the name, version and website the plugin gives for itself (`serverInfo` in its `initialize` answer), such as `it calls itself 'GitHub MCP Server' 1.2.0 (https://github.com/github/github-mcp-server)`. The plugin chooses these, so they help you recognize it but prove nothing: the trust level never comes from them. Control characters are removed, long values are cut, and only `http` and `https` addresses are shown.
+The log line and `mcp_rs_status` also show the name, version and website the plugin gives for itself (`serverInfo` in its `initialize` answer), such as `it calls itself 'GitHub MCP Server' 1.2.0 (https://github.com/github/github-mcp-server)`. The plugin chooses these, so they help you recognize it but prove nothing: the trust level never comes from them. Control characters are removed, values you gave the plugin (its `env` values, keyring values and `args`, as on its standard error) are shown as `***`, long values are cut, and only `http` and `https` addresses are shown.
 
 ## Before you add a plugin
 

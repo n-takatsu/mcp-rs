@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   子プロセスで動かすときは、`mcp-rs check`と起動のログが警告する
 - 起動のログと`mcp_rs_status`に、プラグインが`initialize`で名乗った名前・版・
   URL（`serverInfo`）を出す（#844）。プラグインの自己申告なので、信頼度には
-  使わない。制御文字を除き、長さを切り、URLは`http`・`https`だけ出す
+  使わない。制御文字を除き、プラグインに渡した値（標準エラーで伏せるもの）を
+  `***`にし、長さを切り、URLは`http`・`https`だけ出す
 
 - ツール`check_external_links`で、記事の中のほかのサイトへのリンクを確かめ、
   切れたもの（404・410）・転送されるもの・確かめられなかったものを、記事ごとに
