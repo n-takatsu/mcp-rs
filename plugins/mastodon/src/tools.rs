@@ -540,8 +540,7 @@ impl Tool<'_> {
         let per_url = per_url.unwrap_or(DEFAULT_URL_CHARACTERS);
         let status = post.body["status"].as_str().unwrap_or_default();
         let spoiler = post.body.get("spoiler_text").and_then(Value::as_str);
-        let length =
-            count_length(status, per_url) + spoiler.map_or(0, |s| s.graphemes(true).count() as u64);
+        let length = count_length(spoiler.unwrap_or_default(), status, per_url);
         let mut problems = Vec::new();
         if length > max {
             problems.push(format!(
@@ -587,8 +586,12 @@ impl Tool<'_> {
         };
         if scheduled {
             // 予約の答えには`scheduled_at`がある。無ければ、予約されずにすぐ
-            // 投稿されたのかもしれない（PR #923のレビュー）
-            let Some(scheduled_at) = answer.get("scheduled_at").and_then(Value::as_str) else {
+            // 投稿されたのかもしれない。空や日時でない値も同じ（PR #923のレビュー）
+            let Some(scheduled_at) = answer
+                .get("scheduled_at")
+                .and_then(Value::as_str)
+                .filter(|at| time::parse(at).is_ok())
+            else {
                 return Err(ToolError::Failed(format!(
                     "Mastodon answered without the scheduled time, so the post (ID {id}) may have been posted now instead of being scheduled: check your profile and get_scheduled_posts before trying again, so that it is not posted twice"
                 )));
@@ -689,22 +692,33 @@ impl Tool<'_> {
             (Some(ids), None) if pages.is_none() => {
                 let mut statuses = Vec::new();
                 let mut not_read = Vec::new();
+                let mut stopped = None;
                 for id in ids {
-                    if !statuses.is_empty() && self.out_of_time() {
+                    if stopped.is_some() {
                         not_read.push(id);
                         continue;
                     }
-                    statuses.push(self.send(
-                        "GET",
-                        format!("/api/v1/statuses/{id}"),
-                        None,
-                        None,
-                    )?);
+                    // 最初の要求の前にも確かめる（PR #923のレビュー）
+                    if self.out_of_time() {
+                        stopped = Some("Stopped before reading every post, to answer in time: call again with the IDs in not_read".to_string());
+                        not_read.push(id);
+                        continue;
+                    }
+                    match self.send("GET", format!("/api/v1/statuses/{id}"), None, None) {
+                        Ok(status) => statuses.push(status),
+                        // 読めた分は捨てずに返す（PR #923のレビュー）。接続が切れたときと
+                        // 取り消されたときは、server.rsがこの答えを使わない
+                        Err(ToolError::Failed(e)) if !statuses.is_empty() => {
+                            stopped = Some(format!("Could not read the post {id}, so stopped there (call again with the IDs in not_read): {e}"));
+                            not_read.push(id);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 let mut result = json!({ "statuses": statuses });
-                if !not_read.is_empty() {
+                if let Some(stopped) = stopped {
                     result["not_read"] = json!(not_read);
-                    result["incomplete"] = json!("Stopped before reading every post, to answer in time: call again with the IDs in not_read");
+                    result["incomplete"] = json!(stopped);
                 }
                 result
             }
@@ -752,6 +766,17 @@ impl Tool<'_> {
 
     /// Your own recent posts (not replies or boosts) that link to `url`
     fn find_posts_linking(&mut self, url: &str, pages: u64) -> Result<Value, ToolError> {
+        let stopped_in_time = "Stopped before searching every page, to answer in time";
+        // 最初の要求の前にも確かめる（PR #923のレビュー）
+        if self.out_of_time() {
+            return Ok(json!({
+                "url": url,
+                "statuses": [],
+                "searched_posts": 0,
+                "searched_back_to": Value::Null,
+                "incomplete": stopped_in_time,
+            }));
+        }
         let me = self.send(
             "GET",
             "/api/v1/accounts/verify_credentials".to_string(),
@@ -770,10 +795,11 @@ impl Tool<'_> {
         let mut searched = 0;
         let mut oldest = Value::Null;
         let mut max_id: Option<String> = None;
-        let mut incomplete = false;
-        for _ in 0..pages {
+        let mut incomplete: Option<String> = None;
+        // 読み終えたページの数（空でないページを読むと次へ進むので、回数と同じ）
+        for read_pages in 0..pages {
             if self.out_of_time() {
-                incomplete = true;
+                incomplete = Some(stopped_in_time.to_string());
                 break;
             }
             let mut query = json!({
@@ -784,15 +810,37 @@ impl Tool<'_> {
             if let Some(max_id) = &max_id {
                 query["max_id"] = json!(max_id);
             }
-            let page = self.send(
+            let page = match self.send(
                 "GET",
                 format!("/api/v1/accounts/{account}/statuses"),
                 Some(query),
                 None,
-            )?;
-            let Some(list) = page.as_array().filter(|list| !list.is_empty()) else {
+            ) {
+                Ok(page) => page,
+                // 読めたページは捨てずに返す（PR #923のレビュー）
+                Err(ToolError::Failed(e)) if read_pages > 0 => {
+                    incomplete = Some(format!(
+                        "Could not read the next page of your posts, so stopped there: {e}"
+                    ));
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            // 一覧でない答え（HTML等）は、投稿が無いのではなく、読めなかった
+            // （PR #923のレビュー）
+            let Some(list) = page.as_array() else {
+                let problem = "Mastodon did not answer with a list of posts";
+                if read_pages == 0 {
+                    return Err(ToolError::Failed(format!(
+                        "{problem}: check that the api_sites entry points at the Mastodon server"
+                    )));
+                }
+                incomplete = Some(format!("{problem}, so stopped there"));
                 break;
             };
+            if list.is_empty() {
+                break;
+            }
             searched += list.len();
             for status in list {
                 let content = status["content"].as_str().unwrap_or_default();
@@ -819,8 +867,8 @@ impl Tool<'_> {
             "searched_posts": searched,
             "searched_back_to": oldest,
         });
-        if incomplete {
-            result["incomplete"] = json!("Stopped before searching every page, to answer in time");
+        if let Some(incomplete) = incomplete {
+            result["incomplete"] = json!(incomplete);
         }
         Ok(result)
     }
@@ -859,24 +907,29 @@ fn links(html: &str) -> Vec<String> {
     links
 }
 
-/// Whether a link is the article's URL. A `/` at the end and the case of the
-/// scheme and host do not matter
+/// Whether a link is the article's URL. A `/` at the end of the path and the
+/// case of the scheme and host do not matter; the query and fragment must be
+/// the same
 fn same_url(link: &str, url: &str) -> bool {
     fn normal(url: &str) -> String {
-        let url = url.trim().trim_end_matches('/');
-        match url.find("://") {
-            Some(scheme_end) => {
-                let host_end = url[scheme_end + 3..]
-                    .find('/')
-                    .map_or(url.len(), |i| scheme_end + 3 + i);
-                format!(
-                    "{}{}",
-                    url[..host_end].to_ascii_lowercase(),
-                    &url[host_end..]
-                )
-            }
-            None => url.to_string(),
-        }
+        let url = url.trim();
+        let Some(scheme_end) = url.find("://") else {
+            return url.to_string();
+        };
+        let after = scheme_end + 3;
+        // ホストは`/`、`?`、`#`の前まで。`/`を削るのはパスだけ（PR #923のレビュー）
+        let host_end = url[after..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |i| after + i);
+        let path_end = url[host_end..]
+            .find(['?', '#'])
+            .map_or(url.len(), |i| host_end + i);
+        format!(
+            "{}{}{}",
+            url[..host_end].to_ascii_lowercase(),
+            url[host_end..path_end].trim_end_matches('/'),
+            &url[path_end..]
+        )
     }
     normal(link) == normal(url)
 }
@@ -910,15 +963,19 @@ fn strip_tags(html: &str) -> String {
         .join(" ")
 }
 
-/// The length of `text` as Mastodon counts it, as far as the plugin can tell:
-/// each `http://` or `https://` URL counts as `per_url` characters, a
-/// mention of another server's account (`@name@example.social`) as `@name`,
-/// and the rest by grapheme clusters, as Mastodon does (an emoji with a skin
-/// tone is one character. PR #923のレビュー)
-fn count_length(text: &str, per_url: u64) -> u64 {
+/// The length of a post as Mastodon counts it, as far as the plugin can tell:
+/// the content warning `spoiler` followed by `text`, where each `http://` or
+/// `https://` URL in `text` counts as `per_url` characters and a mention of
+/// another server's account (`@name@example.social`) as `@name`, counted by
+/// grapheme clusters, as Mastodon does (an emoji with a skin tone is one
+/// character. PR #923のレビュー)
+fn count_length(spoiler: &str, text: &str, per_url: u64) -> u64 {
     let chars: Vec<char> = text.chars().collect();
-    // Mastodonと同じく、URLを`per_url`個の`x`に、言及を`@名前`に置き換えてから数える
-    let mut countable = String::new();
+    // Mastodonと同じく、URLを`x`に、言及を`@名前`に置き換え、CWの後に続けてから
+    // 数える。URLの`x`は1つだけ置き、残りは数で足す（サーバーの答えが大きな数でも、
+    // その長さの文字列を作らない。PR #923のレビュー）
+    let mut countable = spoiler.to_string();
+    let mut urls: u64 = 0;
     let mut i = 0;
     let starts_with = |i: usize, prefix: &str| {
         prefix
@@ -933,7 +990,10 @@ fn count_length(text: &str, per_url: u64) -> u64 {
             while i < chars.len() && chars[i].is_ascii_graphic() {
                 i += 1;
             }
-            countable.extend(std::iter::repeat_n('x', per_url as usize));
+            if per_url > 0 {
+                countable.push('x');
+                urls += 1;
+            }
             continue;
         }
         if chars[i] == '@' && !after_word(i) {
@@ -954,7 +1014,8 @@ fn count_length(text: &str, per_url: u64) -> u64 {
         countable.push(chars[i]);
         i += 1;
     }
-    countable.graphemes(true).count() as u64
+    (countable.graphemes(true).count() as u64)
+        .saturating_add(urls.saturating_mul(per_url.saturating_sub(1)))
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -1156,17 +1217,23 @@ mod tests {
         assert_eq!(result["scheduled_id"], "7");
         assert_eq!(result["scheduled_at"], "2026-12-18T00:06:00.000Z");
 
-        // 予約の時刻の無い答え（すぐに投稿されたのかもしれない）
-        let mut relay = FakeRelay::new(vec![ok(200, json!({ "id": "8", "content": "x" }))]);
-        let e = failed(run(
-            "post_status",
-            json!({ "status": "x", "scheduled_at": "2026-12-18T09:06:00+09:00" }),
-            &mut relay,
-        ));
-        assert!(
-            e.contains("posted now") && e.contains("posted twice"),
-            "{e}"
-        );
+        // 予約の時刻の無い答え・空や日時でない時刻（すぐに投稿されたのかもしれない）
+        for answer in [
+            json!({ "id": "8", "content": "x" }),
+            json!({ "id": "8", "scheduled_at": "" }),
+            json!({ "id": "8", "scheduled_at": "soon" }),
+        ] {
+            let mut relay = FakeRelay::new(vec![ok(200, answer)]);
+            let e = failed(run(
+                "post_status",
+                json!({ "status": "x", "scheduled_at": "2026-12-18T09:06:00+09:00" }),
+                &mut relay,
+            ));
+            assert!(
+                e.contains("posted now") && e.contains("posted twice"),
+                "{e}"
+            );
+        }
     }
 
     #[test]
@@ -1178,6 +1245,15 @@ mod tests {
         assert!(same_url("HTTPS://E.com/Post/", "https://e.com/Post"));
         assert!(!same_url("https://e.com/post/10", "https://e.com/post/1"));
         assert!(!same_url("https://e.com/Post", "https://e.com/post"));
+        // クエリとフラグメントは、大文字小文字も末尾の`/`もそのまま比べる
+        assert!(same_url("HTTPS://E.COM?ref=Ab", "https://e.com?ref=Ab"));
+        assert!(!same_url("https://e.com?ref=Ab", "https://e.com?ref=ab"));
+        assert!(!same_url("https://e.com/p?ref=a/", "https://e.com/p?ref=a"));
+        assert!(same_url(
+            "https://e.com/p/?ref=a#x",
+            "https://e.com/p?ref=a#x"
+        ));
+        assert!(!same_url("https://e.com/p#X", "https://e.com/p#x"));
     }
 
     #[test]
@@ -1310,8 +1386,37 @@ mod tests {
         assert!(result["note"].as_str().unwrap().contains("clicked"));
         assert!(result.get("incomplete").is_none());
 
-        // どの投稿にも数が無ければnull。時間を使い切ったら、残りを読まずに返す
-        let mut relay = FakeRelay::new(vec![ok(200, json!({ "id": "1", "favourites_count": 1 }))]);
+        // どの投稿にも数が無ければnull。途中で読めなくなったら、読めた分を返す
+        let mut relay = FakeRelay::new(vec![
+            ok(200, json!({ "id": "1", "favourites_count": 1 })),
+            ok(503, json!({ "error": "unavailable" })),
+        ]);
+        let result = run(
+            "get_post_reactions",
+            json!({ "status_ids": ["1", "2", "3"] }),
+            &mut relay,
+        )
+        .unwrap();
+        assert_eq!(relay.sent.len(), 2);
+        assert_eq!(result["total"]["favourites"], 1);
+        assert_eq!(result["total"]["quotes"], Value::Null);
+        assert_eq!(result["not_read"], json!(["2", "3"]));
+        let incomplete = result["incomplete"].as_str().unwrap();
+        assert!(
+            incomplete.contains("post 2") && incomplete.contains("503"),
+            "{incomplete}"
+        );
+        // 最初の投稿が読めなければ、エラー
+        let mut relay = FakeRelay::new(vec![ok(404, json!({ "error": "Record not found" }))]);
+        let e = failed(run(
+            "get_post_reactions",
+            json!({ "status_ids": ["1", "2"] }),
+            &mut relay,
+        ));
+        assert!(e.contains("404"), "{e}");
+
+        // 時間を使い切っていたら、最初の要求も送らない
+        let mut relay = FakeRelay::new(vec![]);
         let result = call(
             "get_post_reactions",
             &json!({ "status_ids": ["1", "2", "3"] }),
@@ -1320,11 +1425,20 @@ mod tests {
             Duration::ZERO,
         )
         .unwrap();
-        assert_eq!(relay.sent.len(), 1);
-        assert_eq!(result["total"]["favourites"], 1);
-        assert_eq!(result["total"]["quotes"], Value::Null);
-        assert_eq!(result["not_read"], json!(["2", "3"]));
+        assert!(relay.sent.is_empty());
+        assert_eq!(result["not_read"], json!(["1", "2", "3"]));
         assert!(result["incomplete"].as_str().unwrap().contains("not_read"));
+        let result = call(
+            "get_post_reactions",
+            &json!({ "url": "https://e.com/post" }),
+            &mut relay,
+            NOW,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(relay.sent.is_empty());
+        assert_eq!(result["searched_posts"], 0);
+        assert!(result["incomplete"].as_str().unwrap().contains("in time"));
     }
 
     #[test]
@@ -1374,6 +1488,51 @@ mod tests {
             .collect();
         assert_eq!(ids, ["997", "959"]);
         assert_eq!(result["total"]["favourites"], 44);
+        assert!(result.get("incomplete").is_none());
+
+        // 次のページが読めなければ、読めたページの分を返す
+        let mut relay = FakeRelay::new(vec![
+            ok(200, json!({ "id": "42" })),
+            ok(200, page(0, 40)),
+            Err("the API site did not answer in time".to_string().into()),
+        ]);
+        let result = run(
+            "get_post_reactions",
+            json!({ "url": "https://e.com/post?a=1&b=2", "pages": 3 }),
+            &mut relay,
+        )
+        .unwrap();
+        assert_eq!(result["searched_posts"], 40);
+        assert_eq!(result["statuses"][0]["id"], "997");
+        assert!(result["incomplete"].as_str().unwrap().contains("in time"));
+
+        // 一覧でない答え（HTML等）は、投稿が無いとは言わない
+        let mut relay = FakeRelay::new(vec![
+            ok(200, json!({ "id": "42" })),
+            ok(200, json!("<html>login</html>")),
+        ]);
+        let e = failed(run(
+            "get_post_reactions",
+            json!({ "url": "https://e.com/post" }),
+            &mut relay,
+        ));
+        assert!(e.contains("list of posts"), "{e}");
+        let mut relay = FakeRelay::new(vec![
+            ok(200, json!({ "id": "42" })),
+            ok(200, page(0, 40)),
+            ok(200, json!("<html>login</html>")),
+        ]);
+        let result = run(
+            "get_post_reactions",
+            json!({ "url": "https://e.com/post?a=1&b=2", "pages": 2 }),
+            &mut relay,
+        )
+        .unwrap();
+        assert_eq!(result["searched_posts"], 40);
+        assert!(result["incomplete"]
+            .as_str()
+            .unwrap()
+            .contains("list of posts"));
     }
 
     #[test]
@@ -1437,20 +1596,29 @@ mod tests {
 
     #[test]
     fn test_count_length() {
-        assert_eq!(count_length("abc", 23), 3);
-        assert_eq!(count_length("記事です", 23), 4);
+        assert_eq!(count_length("", "abc", 23), 3);
+        assert_eq!(count_length("", "記事です", 23), 4);
         assert_eq!(
-            count_length("see https://example.com/very/long/path", 23),
+            count_length("", "see https://example.com/very/long/path", 23),
             4 + 23
         );
         // 日本語が続くURL、2つのURL
-        assert_eq!(count_length("https://e.com/a記事", 23), 23 + 2);
-        assert_eq!(count_length("http://a.b https://c.d", 23), 23 + 1 + 23);
+        assert_eq!(count_length("", "https://e.com/a記事", 23), 23 + 2);
+        assert_eq!(count_length("", "http://a.b https://c.d", 23), 23 + 1 + 23);
         // ほかのサーバーのアカウントへの言及は、@名前だけ数える
-        assert_eq!(count_length("hi @alice@example.social!", 23), 3 + 6 + 1);
-        assert_eq!(count_length("@bob", 23), 4);
-        assert_eq!(count_length("mail a@b.c", 23), 10);
+        assert_eq!(count_length("", "hi @alice@example.social!", 23), 3 + 6 + 1);
+        assert_eq!(count_length("", "@bob", 23), 4);
+        assert_eq!(count_length("", "mail a@b.c", 23), 10);
         // 書記素クラスタで数える（肌の色の付いた絵文字は1文字）
-        assert_eq!(count_length("👍🏽👍🏽 https://e.com", 23), 2 + 1 + 23);
+        assert_eq!(count_length("", "👍🏽👍🏽 https://e.com", 23), 2 + 1 + 23);
+        // CWは本文の前に続けて数える（🇯と🇵で1つの旗になる）
+        assert_eq!(count_length("🇯", "🇵 https://e.com", 23), 1 + 1 + 23);
+        assert_eq!(count_length("A", "🇵 https://e.com", 23), 2 + 1 + 23);
+        // URLの文字数が大きくても、その長さの文字列は作らない
+        assert_eq!(
+            count_length("", "a https://e.com https://f.com", u64::MAX),
+            u64::MAX
+        );
+        assert_eq!(count_length("", "a https://e.com", 0), 2);
     }
 }
