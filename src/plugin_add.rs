@@ -28,6 +28,7 @@ use crate::init::{
 };
 use crate::plugin_command::{parse_document, plugin_entries, printable, read_config};
 use crate::plugin_keyring::{read_plugin, valid_variable_name};
+use crate::plugin_trust::{PluginTrust, UNVERIFIED_NOTICE};
 use crate::security::keyring_store::{
     plugin_entry, store_plugin_credentials, PluginEntry, PluginKeyringCredentials, SecretStore,
 };
@@ -1139,8 +1140,15 @@ pub(crate) fn add(
             printable(&names.join(", "))
         ));
     }
+    // 信頼度と、起きうること（#844）。未検証のプラグインは、はっきり
+    // 「はい」と答えたときだけ足す
+    let trust = PluginTrust::of(image.as_deref());
+    io.say(&format!("Trust level: {}.", trust.label()));
+    if trust.is_unverified() {
+        io.say(&format!("{UNVERIFIED_NOTICE}."));
+    }
     let question = format!("Add this to {}?", path.display());
-    if !confirm(io, &question, true)? {
+    if !confirm(io, &question, !trust.is_unverified())? {
         return Err("the plugin was not added".into());
     }
     let backup = {

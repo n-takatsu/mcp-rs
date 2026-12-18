@@ -29,6 +29,7 @@ use crate::init::{
     Terminal,
 };
 use crate::plugin_command::{find_plugin, parse_document, printable, read_config};
+use crate::plugin_trust::{PluginTrust, UNVERIFIED_NOTICE};
 use crate::security::keyring_store::{
     describe_plugin_binding, load_plugin_credentials, plugin_entry, store_plugin_credentials,
     OsKeyring, PluginEntry, PluginKeyringCredentials, SecretStore,
@@ -329,6 +330,23 @@ fn set(
         printable(plugin),
         printable(&describe_plugin_binding(&runs))
     ));
+    // 未検証のプラグインに値を渡すのは、はっきり「はい」と答えたときだけ（#844）
+    let trust = PluginTrust::of_config(&config);
+    if trust.is_unverified() {
+        io.say(&format!(
+            "The plugin '{}' is {}: {UNVERIFIED_NOTICE}.",
+            printable(plugin),
+            trust.label()
+        ));
+        let question = format!(
+            "Give environment variables (API keys, tokens) to the plugin '{}'?",
+            printable(plugin)
+        );
+        if !confirm(io, &question, false)? {
+            io.say("Nothing was stored.");
+            return Ok(());
+        }
+    }
     // 入力した変数（保存の直前に、そのときの項目へ足す。#861）
     let mut entered: Vec<(String, Zeroizing<String>)> = Vec::new();
     loop {
@@ -593,6 +611,7 @@ args = ["server.js"]
         let (folder, path) = write_config(CONFIG);
         let store = MemoryStore::default();
         let mut io = Script::new(&[
+            "y",
             "GITHUB_HOST",
             "1BAD",
             "DOCKER_HOST",
@@ -645,7 +664,7 @@ args = ["server.js"]
         );
 
         // もう一度入れると、前の値を残して足す。`keyring`はもうあるので聞かない
-        let mut io = Script::new(&["OTHER", "value", ""]);
+        let mut io = Script::new(&["y", "OTHER", "value", ""]);
         set(&mut io, &store, "github", &path).unwrap();
         let stored = load_plugin_credentials(&store, "github", &runs_of(&path, "github")).unwrap();
         assert_eq!(
@@ -690,7 +709,7 @@ args = ["server.js"]
         let store = MemoryStore::default();
         let runs = runs_of(&path, "local");
         let mut io = Concurrent {
-            script: Script::new(&["MODE", "fast", "", "n"]),
+            script: Script::new(&["y", "MODE", "fast", "", "n"]),
             store: &store,
             runs: runs.clone(),
         };
@@ -708,7 +727,7 @@ args = ["server.js"]
     fn test_set_process_plugin_without_writing() {
         let (folder, path) = write_config(CONFIG);
         let store = MemoryStore::default();
-        let mut io = Script::new(&["API_KEY", "k", "", "n"]);
+        let mut io = Script::new(&["y", "API_KEY", "k", "", "n"]);
         set(&mut io, &store, "local", &path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG);
         // 設定ファイルに書かなければ、消し方を伝える（PR #843のレビュー）
@@ -729,9 +748,28 @@ args = ["server.js"]
         );
         assert!(!shown.contains("server.js"), "{shown}");
         // 何も入れなければ、何もしない
-        let mut io = Script::new(&[""]);
+        let mut io = Script::new(&["y", ""]);
         set(&mut io, &store, "github", &path).unwrap();
         assert!(plugin_entry(&store, "github").unwrap().is_none());
+    }
+
+    /// 未検証のプラグインに値を渡すかを、値を聞く前に確かめる。既定は
+    /// 「いいえ」で、何も保存せず、設定ファイルも変えない（#844）
+    #[test]
+    fn test_set_asks_before_giving_values_to_an_unverified_plugin() {
+        let (_folder, path) = write_config(CONFIG);
+        let store = MemoryStore::default();
+        for answer in ["", "n"] {
+            let mut io = Script::new(&[answer]);
+            set(&mut io, &store, "github", &path).unwrap();
+            let shown = io.shown.join("\n");
+            assert!(shown.contains("is unverified"), "{shown}");
+            assert!(shown.contains("has not checked who made"), "{shown}");
+            assert!(shown.contains("Nothing was stored."), "{shown}");
+            assert!(!shown.contains("Environment variable name"), "{shown}");
+            assert!(plugin_entry(&store, "github").unwrap().is_none());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG);
+        }
     }
 
     /// ほかの種類の項目は、上書きも削除もしない
@@ -747,7 +785,7 @@ args = ["server.js"]
         assert!(store.get("github").unwrap().is_some());
         assert!(delete(&store, "missing").is_err());
         // プラグインの項目は消せる
-        let mut io = Script::new(&["TOKEN", "t", "", "n"]);
+        let mut io = Script::new(&["y", "TOKEN", "t", "", "n"]);
         set(&mut io, &store, "local", &path).unwrap();
         assert!(delete(&store, "local").unwrap().contains("Deleted"));
         assert!(store.get("local").unwrap().is_none());

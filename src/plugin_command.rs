@@ -23,6 +23,8 @@ use std::time::Duration;
 
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
+use crate::plugin_trust::PluginTrust;
+
 /// サブコマンドの名前
 pub const SUBCOMMAND: &str = "plugin";
 
@@ -52,8 +54,10 @@ const HELP: &str = "Usage: mcp-rs plugin list [--config <path>]
 Manages the plugins ([[plugins]]) in the config file, and searches the MCP
 Registry for MCP servers to use as plugins.
 
-  list     Shows each plugin: its name, whether it is enabled, how it runs
-           (process, container or kubernetes) and its image or command
+  list     Shows each plugin: its name, whether it is enabled, its trust level
+           (official, community or unverified; for now every plugin is
+           unverified), how it runs (process, container or kubernetes) and
+           its image or command
   enable   Sets enabled = true in the plugin's [[plugins]]
   disable  Sets enabled = false in the plugin's [[plugins]]
   remove   Removes the plugin's [[plugins]] (with [plugins.container] and the
@@ -408,6 +412,8 @@ pub(crate) struct PluginSummary {
     /// 画面からは操作させない（PR #847のレビュー）
     named: bool,
     enabled: bool,
+    /// 信頼度（#844。`official`・`community`・`unverified`）
+    trust: &'static str,
     runs_in: &'static str,
     what: String,
 }
@@ -449,6 +455,10 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
         let network = string_of(runtime, "network").unwrap_or("none");
         format!("{image} (network: {network})")
     };
+    let image = nested("container")
+        .or_else(|| nested("kubernetes"))
+        .and_then(|runtime| string_of(runtime, "image"));
+    let trust = PluginTrust::of(image).label();
     let (runs_in, what) = if let Some(container) = nested("container") {
         ("container", with_network(container))
     } else if let Some(kubernetes) = nested("kubernetes") {
@@ -472,6 +482,7 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
         name,
         named,
         enabled,
+        trust,
         runs_in,
         what,
     }
@@ -496,7 +507,7 @@ fn list_text(path: &Path, content: &str) -> Result<String, String> {
             printable(&path.display().to_string())
         ));
     }
-    let rows: Vec<[String; 4]> = plugins
+    let rows: Vec<[String; 5]> = plugins
         .iter()
         .map(|plugin| {
             [
@@ -507,13 +518,14 @@ fn list_text(path: &Path, content: &str) -> Result<String, String> {
                     "disabled"
                 }
                 .to_string(),
+                plugin.trust.to_string(),
                 plugin.runs_in.to_string(),
                 printable(&plugin.what),
             ]
         })
         .collect();
-    let header = ["NAME", "STATE", "RUNS IN", "IMAGE OR COMMAND"].map(str::to_string);
-    let mut widths = [0usize; 3];
+    let header = ["NAME", "STATE", "TRUST", "RUNS IN", "IMAGE OR COMMAND"].map(str::to_string);
+    let mut widths = [0usize; 4];
     for row in std::iter::once(&header).chain(&rows) {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
@@ -525,9 +537,18 @@ fn list_text(path: &Path, content: &str) -> Result<String, String> {
         for (width, cell) in widths.iter().zip(row) {
             line.push_str(&format!("{cell:<width$}  "));
         }
-        line.push_str(&row[3]);
+        line.push_str(&row[4]);
         text.push_str(line.trim_end());
         text.push('\n');
+    }
+    // 信頼度の意味（#844）
+    if plugins
+        .iter()
+        .any(|plugin| plugin.trust == PluginTrust::Unverified.label())
+    {
+        text.push_str(
+            "\nunverified: mcp-rs has not checked who made the plugin or what it does. Prefer running it in a container.\n",
+        );
     }
     Ok(text)
 }
@@ -1115,10 +1136,12 @@ image = "registry.example.com/cluster:1"
         assert_eq!(
             lines,
             [
-                "NAME     STATE     RUNS IN     IMAGE OR COMMAND",
-                "search   enabled   process     npx (+2 arguments)",
-                "web      disabled  container   ghcr.io/example/web@sha256:abc (network: allowlist)",
-                "cluster  enabled   kubernetes  registry.example.com/cluster:1 (network: none)",
+                "NAME     STATE     TRUST       RUNS IN     IMAGE OR COMMAND",
+                "search   enabled   unverified  process     npx (+2 arguments)",
+                "web      disabled  unverified  container   ghcr.io/example/web@sha256:abc (network: allowlist)",
+                "cluster  enabled   unverified  kubernetes  registry.example.com/cluster:1 (network: none)",
+                "",
+                "unverified: mcp-rs has not checked who made the plugin or what it does. Prefer running it in a container.",
             ]
         );
         let empty = list_text(Path::new("config.toml"), "[server]\n").unwrap();
@@ -1131,7 +1154,10 @@ image = "registry.example.com/cluster:1"
             "plugins = [{ name = \"a\", command = \"x\", enabled = false }]\n",
         )
         .unwrap();
-        assert!(inline.contains("a     disabled  process  x"), "{inline}");
+        assert!(
+            inline.contains("a     disabled  unverified  process  x"),
+            "{inline}"
+        );
     }
 
     #[test]
