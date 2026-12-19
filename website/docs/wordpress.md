@@ -538,6 +538,8 @@ Or change the slug of an existing post or page. Only the slug is changed:
 }
 ```
 
+Changing the slug of a published post or page changes its URL, so links and search results to the old URL may stop working. WordPress itself sends visitors from a post's old slug to the new one in many cases, but not in all (for example, for pages). When the site uses the WordPress plugin Redirection, the AI can add a 301 from the old URL with [the Redirection plugin of mcp-rs](../plugins/#the-redirection-plugin) (v0.34.0 and later)
+
 Notes:
 
 - WordPress may change the slug you pass. It removes characters that cannot be used in a URL, and appends `-2` and so on if another post already uses the slug. The tool result shows the actual slug, for example `Slug: my-first-post-2`

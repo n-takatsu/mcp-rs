@@ -315,6 +315,42 @@ call_timeout_seconds = 60
 - When posting fails after the request may have reached Mastodon (Mastodon answered with success but the rest of the answer could not be read, answered with a server error (5xx), answered a scheduled post without its time, or the request failed while waiting for the answer), the error says so: check your profile and `get_scheduled_posts` before trying again, so that the announcement is not posted twice. When the tool call itself reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`) and does not say so, but the post may still have been made. mcp-rs has stopped the plugin then, so `get_scheduled_posts` fails until mcp-rs restarts: check your profile and scheduled posts on Mastodon itself, or restart mcp-rs and call `get_scheduled_posts`. A failed call is not a sign that nothing was posted or scheduled
 - The plugin does not connect to the internet itself, so it can also run in a container with `network = "none"`; the repository does not publish an image for it
 
+### The Redirection plugin
+
+From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [Redirection](https://redirection.me/): [`plugins/redirection`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/redirection). It uses [`wordpress_sites`](#using-a-wordpress-site-registered-in-mcp-rs), so it uses a site registered in mcp-rs without being given its password. Use it, for example, after changing an article's slug with `update_post`: add a 301 from the old URL, so that visitors and search engines reach the new one. With the config below, mcp-rs offers its tools as `redirection__<tool>`.
+
+| Tool (offered as `redirection__<tool>`) | What it does | Request to the site |
+|---|---|---|
+| `get_redirects` | Lists the redirects, one page at a time (`per_page` up to 200, `page` from 1), with the total. `search` (in the source), `target`, `group_id` and `enabled` narrow it. Each redirect has its ID, source, target, HTTP code, whether it is enabled, hits and last access | `GET /wp-json/redirection/v1/redirect` |
+| `get_redirect_groups` | Lists the groups (Redirection keeps each redirect in a group), with their IDs, names and how many redirects they have | `GET /wp-json/redirection/v1/group` |
+| `create_redirect` | Adds a redirect from `source` (a path on the site, such as `/2024/05/old-slug/`) to `target` (a path on the site, or a URL starting with `https://` or `http://`), with `code` 301 (default), 302, 307 or 308, and an optional `title` (a note). It goes in `group_id`, or in the first enabled group of WordPress redirects (usually "Redirections") | `GET` the groups and the redirects of the source and target, then `POST /wp-json/redirection/v1/redirect` |
+| `update_redirect` | Changes a redirect (`redirect_id`): its `target`, `code` or `title`, or turns it off (`enabled: false`) or on again. Only redirects to a URL; the source cannot be changed | `GET` the redirect, then `POST /wp-json/redirection/v1/redirect/<id>` |
+
+- **Checks before adding**: `create_redirect` refuses a source that already has a redirect (it names the redirect, to change with `update_redirect`), a redirect to itself, and a redirect whose target already sends visitors back to the source (they would be sent back and forth). Sources and targets are compared ignoring case and a `/` at the end. Redirects with regular expressions are not compared, and the plugin does not add them
+- **No deleting**: the plugin does not delete redirects. Turn one off with `update_redirect` (`enabled: false`), and delete it in Redirection's admin screen (**Tools** → **Redirection**) if needed. Redirects added and changed by the plugin work at once on the site
+- **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to manage Redirection, which usually means an administrator. If the user is not, the tools fail with 401 or 403. If Redirection is not active on the site, they fail with 404
+- `get_redirects` and `get_redirect_groups` are marked read-only, so mcp-rs lets them send only `GET`. `create_redirect` and `update_redirect` are not, so MCP clients that ask before running such tools ask you first
+- When adding or changing fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_redirects` before trying again
+
+Build it from a clone of the repository:
+
+```bash
+cargo build --release --manifest-path plugins/redirection/Cargo.toml
+# the program: plugins/redirection/target/release/mcp-rs-redirection (.exe on Windows)
+```
+
+Then name the site (`blog` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
+
+```toml
+[[plugins]]
+name = "redirection"
+command = "C:/tools/mcp-rs-redirection.exe"   # where you put the program
+wordpress_sites = ["blog"]
+```
+
+- With more than one site in `wordpress_sites`, every tool takes `site`
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
 ## Managing plugins from the command line
 
 From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins, and adds them:
