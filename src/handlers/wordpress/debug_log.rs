@@ -36,13 +36,19 @@ static DEFINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `password=...`・`'api_key' => '...'`・`token: ...`等、名前の付いた値。
 /// 名前に`password`等を含むもの（`DB_PASSWORD`・`user_pass`は含む。
-/// `passed`・`bypass`は含まない）
+/// `passed`・`bypass`は含まない）。引用符で囲んだ値は、空白を含めて全体を
+/// 伏せる。伏せた後の`[REDACTED]`には、もう一致しない（値は`[`で始まらない）
 static KEY_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)((?:^|[^a-z0-9_])[a-z0-9_\-]*(?:password|passwd|pwd|secret|token|api_?key|auth_?key|access_?key|private_?key|_pass|nonce|salt|cookie|authorization|session_?id)[a-z0-9_\-]*['"\]]*\s*(?:=>|=|:)\s*['"]?)([^\s'",;&)\]]+)"#,
+        r#"(?i)((?:^|[^a-z0-9_])[a-z0-9_\-]*(?:password|passwd|pwd|secret|token|api_?key|auth_?key|access_?key|private_?key|_pass|nonce|salt|cookie|authorization|session_?id)[a-z0-9_\-]*['"\]]*\s*(?:=>|=|:)\s*)("[^"]*"|'[^']*'|[^\s'",;&)\]\[]+)"#,
     )
     .expect("valid regex")
 });
+
+/// `Cookie:`・`Set-Cookie:`の見出し。`;`で区切った値がいくつも続くので、
+/// 行の終わりまで伏せる
+static COOKIE_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b((?:set-)?cookie\s*:\s*)\S.*$").expect("valid regex"));
 
 /// `Bearer ...`・`Basic ...`等、Authorizationの値
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -121,20 +127,9 @@ pub(super) fn debug_log_tool_definition() -> Tool {
 pub(super) fn redact_line(line: &str) -> (String, bool) {
     let mut text = line.to_string();
     let mut redacted = false;
-    let mut apply = |re: &Regex, replacement: &str| {
-        if re.is_match(&text) {
-            text = re.replace_all(&text, replacement).into_owned();
-            redacted = true;
-        }
-    };
-    apply(&DEFINE_RE, "${1}'[REDACTED]'");
-    apply(&URL_USERINFO_RE, "${1}[REDACTED]@");
-    apply(&AUTH_SCHEME_RE, "${1} [REDACTED]");
-    apply(&JWT_RE, REDACTED);
-    apply(&KEY_VALUE_RE, "${1}[REDACTED]");
-    apply(&EMAIL_RE, "[EMAIL]");
-    // ふつうの英単語の並び（`this text that will have some`）は伏せない。
-    // アプリケーションパスワードは、数字と英字が混ざる
+    // アプリケーションパスワードは、`password=`等の置き換えで組が分かれる
+    // 前に伏せる。ふつうの英単語の並び（`this text that will have some`）は
+    // 伏せない。アプリケーションパスワードは、数字と英字が混ざる
     let replaced = APP_PASSWORD_RE.replace_all(&text, |caps: &regex::Captures| {
         let found = &caps[0];
         if found.chars().any(|c| c.is_ascii_digit())
@@ -149,11 +144,37 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
         text = replaced.into_owned();
         redacted = true;
     }
+    let mut apply = |re: &Regex, replacement: &str| {
+        if re.is_match(&text) {
+            text = re.replace_all(&text, replacement).into_owned();
+            redacted = true;
+        }
+    };
+    apply(&DEFINE_RE, "${1}'[REDACTED]'");
+    apply(&URL_USERINFO_RE, "${1}[REDACTED]@");
+    apply(&AUTH_SCHEME_RE, "${1} [REDACTED]");
+    apply(&JWT_RE, REDACTED);
+    apply(&COOKIE_HEADER_RE, "${1}[REDACTED]");
+    apply(&EMAIL_RE, "[EMAIL]");
+    // 引用符で囲んだ値は、引用符を残す
+    if KEY_VALUE_RE.is_match(&text) {
+        text = KEY_VALUE_RE
+            .replace_all(&text, |caps: &regex::Captures| {
+                let quote = match caps[2].chars().next() {
+                    Some(q @ ('"' | '\'')) => q.to_string(),
+                    _ => String::new(),
+                };
+                format!("{}{quote}{REDACTED}{quote}", &caps[1])
+            })
+            .into_owned();
+        redacted = true;
+    }
     (text, redacted)
 }
 
-/// ファイルの末尾（`MAX_READ_BYTES`まで）の行。途中から読んだときは、
-/// 最初の切れた行を除く。ファイルが無ければ`None`
+/// ファイルの末尾（`MAX_READ_BYTES`まで）の行。行の途中から読んだときは、
+/// 最初の切れた行を除く（読み始めの直前が改行なら、最初の行は欠けていない）。
+/// ファイルが無ければ`None`
 fn read_tail(path: &Path) -> std::io::Result<Option<(Vec<String>, u64)>> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -162,12 +183,20 @@ fn read_tail(path: &Path) -> std::io::Result<Option<(Vec<String>, u64)>> {
     };
     let size = file.metadata()?.len();
     let start = size.saturating_sub(MAX_READ_BYTES);
-    file.seek(SeekFrom::Start(start))?;
+    // 途中から読むときは、直前の1バイトも読み、改行かを見る
+    let before = u64::from(start > 0);
+    file.seek(SeekFrom::Start(start - before))?;
     let mut bytes = Vec::new();
-    file.take(MAX_READ_BYTES).read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
+    file.take(MAX_READ_BYTES + before).read_to_end(&mut bytes)?;
+    let cut = before == 1 && bytes.first() != Some(&b'\n');
+    let body = if before == 1 && !bytes.is_empty() {
+        &bytes[1..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(body);
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if start > 0 && !lines.is_empty() {
+    if cut && !lines.is_empty() {
         lines.remove(0);
     }
     Ok(Some((lines, size)))
@@ -225,25 +254,23 @@ impl WordPressHandler {
         let Some((all, size)) = tail else {
             return Ok("There is no debug.log yet. WordPress writes it when WP_DEBUG and WP_DEBUG_LOG are true in wp-config.php and a PHP error or warning happens. Check that debug_log in the mcp-rs config is where WordPress writes it (by default wp-content/debug.log).".to_string());
         };
-        let matching: Vec<&String> = all
+        // 伏せてから絞り込む（伏せる前の値で絞ると、一致するかどうかで
+        // 伏せた値を当てられる）。切るのは伏せた後（切ると、値の終わりの
+        // 引用符が無くなり、伏せられなくなる）
+        let matching: Vec<(String, bool)> = all
             .iter()
-            .filter(|line| {
+            .map(|line| redact_line(line))
+            .filter(|(line, _)| {
                 contains
                     .as_deref()
                     .is_none_or(|text| line.to_lowercase().contains(text))
             })
             .collect();
         let from = matching.len().saturating_sub(lines as usize);
-        let mut redacted_lines = 0;
+        let redacted_lines = matching[from..].iter().filter(|(_, r)| *r).count();
         let shown: Vec<String> = matching[from..]
             .iter()
-            .map(|line| {
-                let (line, redacted) = redact_line(&truncate_line(line));
-                if redacted {
-                    redacted_lines += 1;
-                }
-                line
-            })
+            .map(|(line, _)| truncate_line(line))
             .collect();
         let mut text = format!(
             "debug.log: {size} bytes. {} of {} lines{} from the last {} KB, the newest last.",
@@ -318,11 +345,25 @@ mod tests {
                 "mail to [EMAIL] failed",
             ),
             ("Cookie: wordpress_logged_in=abc123", "Cookie: [REDACTED]"),
+            // 引用符の中の空白、`;`の後のCookie、`password=`の後の
+            // アプリケーションパスワードも、全体を伏せる（PR #925のレビュー）
+            (
+                "{\"password\": \"alpha bravo\", \"ok\": 1}",
+                "\"password\": \"[REDACTED]\", \"ok\": 1",
+            ),
+            ("Cookie: foo=abc; sid=secret", "Cookie: [REDACTED]"),
+            (
+                "password=abcd EFGH 1234 ijkl MNOP 5678 end",
+                "password=[REDACTED] end",
+            ),
         ];
         for (line, expected) in cases {
             let (text, redacted) = redact_line(line);
             assert!(redacted, "{line}");
             assert!(text.contains(expected), "{line} -> {text}");
+            for secret in ["bravo", "sid=secret", "MNOP"] {
+                assert!(!text.contains(secret), "{line} -> {text}");
+            }
         }
         // 伏せないもの
         for line in [
@@ -412,6 +453,24 @@ mod tests {
         let text = read_log(&handler, serde_json::json!({})).await;
         assert!(text.contains("1 of 1 lines"), "{text}");
         assert!(text.ends_with("last line"), "{text}");
+
+        // 読み始めの直前が改行なら、最初の行は欠けていないので残す
+        let first = "Fatal error\n";
+        let rest = "x\n".repeat((MAX_READ_BYTES as usize - first.len()) / 2);
+        std::fs::write(&path, format!("\n{first}{rest}")).unwrap();
+        let text = read_log(&handler, serde_json::json!({ "contains": "fatal error" })).await;
+        assert!(text.contains("1 of 1 lines"), "{text}");
+
+        // 伏せた値では絞り込めない。長い行は、伏せてから切る
+        let long = format!("define('DB_PASSWORD', '{}');", "s".repeat(1100));
+        std::fs::write(&path, format!("token=123456\n{long}\n")).unwrap();
+        let text = read_log(&handler, serde_json::json!({ "contains": "token=123" })).await;
+        assert!(text.contains("No lines."), "{text}");
+        let text = read_log(&handler, serde_json::json!({ "contains": "DB_PASSWORD" })).await;
+        assert!(
+            text.contains("'[REDACTED]'") && !text.contains("sss"),
+            "{text}"
+        );
 
         for bad in [
             serde_json::json!({ "lines": 0 }),

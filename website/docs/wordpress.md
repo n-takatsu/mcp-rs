@@ -209,7 +209,7 @@ Before an AI changes a theme or CSS on the real site, it can try the change on a
 
 2. Run `npx @wordpress/env start` in that folder. The site is at `http://localhost:8888`
 3. Make an Application Password: `npx @wordpress/env run cli wp user application-password create admin mcp-rs --porcelain`, and store it with `mcp-rs wordpress-keyring set sandbox` (the site URL `http://localhost:8888`, the user `admin`, and the password printed)
-4. Add the site to the config file, with the full path of the log:
+4. Add the site to the config file, with the full path of the log. If your config has the one-site form (`url` and the credentials directly in `[handlers.wordpress]`), first move your site to its own table under `sites` and set `default_site` (see [Using more than one site](#sites)), or run `mcp-rs init` and add the site there:
 
    ```toml
    [handlers.wordpress.sites.sandbox]

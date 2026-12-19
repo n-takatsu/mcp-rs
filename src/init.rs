@@ -2839,13 +2839,14 @@ fn suggested_site_name(url: &str, taken: &[String]) -> String {
 }
 
 /// `[handlers.wordpress]`のうち、サイトごとに書くもの（`sites`の形では、
-/// 各サイトの表に書く。#640）
-const SITE_KEYS: [&str; 5] = [
+/// 各サイトの表に書く。#640。`debug_log`は#839）
+const SITE_KEYS: [&str; 6] = [
     "url",
     "username",
     "password",
     "keyring",
     "encrypted_credentials",
+    "debug_log",
 ];
 
 /// 設定ファイルの中身に、サイトを足す（#657）。コメント等は残す。
@@ -6114,6 +6115,32 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
             sites[1].1.rate_limit.as_ref().unwrap().requests_per_second,
             5
         );
+    }
+
+    /// 今のサイトの`debug_log`も、そのサイトの表に移す（#839）
+    #[test]
+    fn test_add_site_toml_moves_the_debug_log() {
+        let text = config_toml(Some(("https://example.com", "example.com")));
+        let text = text.replacen(
+            "url = \"https://example.com\"",
+            "url = \"https://example.com\"\ndebug_log = \"C:/wp/debug.log\"",
+            1,
+        );
+        assert!(text.contains("debug_log"), "{text}");
+        let (new_text, _) = add_site_toml(
+            &text,
+            Some("example"),
+            "shop",
+            "https://shop.example.com",
+            "shop.example.com",
+        )
+        .unwrap();
+        let config: crate::config::McpConfig = toml::from_str(&new_text).unwrap();
+        let wordpress = config.handlers.wordpress.unwrap();
+        assert_eq!(wordpress.debug_log, None);
+        let sites = wordpress.site_list().unwrap();
+        assert_eq!(sites[0].1.debug_log.as_deref(), Some("C:/wp/debug.log"));
+        assert_eq!(sites[1].1.debug_log, None);
     }
 
     /// 既に`sites`の形なら、サイトを足すだけ。`default_site`は変えない
