@@ -68,9 +68,10 @@ static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(bearer|basic|digest)\s+[a-z0-9._~+/=\-]{8,}").expect("valid regex")
 });
 
-/// URLのユーザー名・パスワード（`mysql://user:pass@host`）
+/// URLのユーザー名・パスワード（`mysql://user:pass@host`）。パスワードに
+/// `@`があっても、最後の`@`まで伏せる（PR #925の5回目のレビュー）
 static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@:]+:[^\s/@]+@").expect("valid regex")
+    Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@:]+:[^\s/?#]+@").expect("valid regex")
 });
 
 /// JWT（`eyJ...`の3つの部分）
@@ -82,11 +83,11 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static APP_PASSWORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[a-zA-Z0-9]{4}(?: [a-zA-Z0-9]{4}){5}\b").expect("valid regex"));
 
-/// `password`・`pass`等の名前の後のアプリケーションパスワード。英字だけの
-/// ものも伏せる（名前の`pass`を1組目と数えないよう、名前から探す。PR #925の
-/// 4回目のレビュー）
+/// `password`・`pass`等の名前の後（20文字まで。`password is ...`等）の
+/// アプリケーションパスワード。英字だけのものも伏せる（名前の`pass`を1組目と
+/// 数えないよう、名前から探す。PR #925の4回目・5回目のレビュー）
 static LABELED_APP_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(pass[a-z_]*[^a-z0-9\n]{1,6})[a-z0-9]{4}(?: [a-z0-9]{4}){5}\b")
+    Regex::new(r"(?i)(pass[a-z_]*\b[^\n]{0,20}?[^a-z0-9\n])[a-z0-9]{4}(?: [a-z0-9]{4}){5}\b")
         .expect("valid regex")
 });
 
@@ -421,6 +422,15 @@ mod tests {
                 "app pass abcd EFGH ijkl MNOP qrst UVWX used",
                 "app pass [REDACTED] used",
             ),
+            // 名前と値の間に言葉がある。パスワードの中の`@`（PR #925の5回目）
+            (
+                "app password is abcd EFGH ijkl MNOP qrst UVWX used",
+                "app password is [REDACTED] used",
+            ),
+            (
+                "dsn mysql://user:p@ss@w0rd@host/db",
+                "mysql://[REDACTED]@host/db",
+            ),
             (
                 "{\"password\": \"ab\\\"bravo\", \"ok\": 1}",
                 "\"password\": \"[REDACTED]\", \"ok\": 1",
@@ -438,7 +448,7 @@ mod tests {
             let (text, redacted) = redact_line(line);
             assert!(redacted, "{line}");
             assert!(text.contains(expected), "{line} -> {text}");
-            for secret in ["bravo", "sid=secret", "MNOP", "hunter2", "dTpw"] {
+            for secret in ["bravo", "sid=secret", "MNOP", "hunter2", "dTpw", "w0rd"] {
                 assert!(!text.contains(secret), "{line} -> {text}");
             }
         }
