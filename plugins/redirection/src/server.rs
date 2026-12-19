@@ -341,7 +341,7 @@ mod tests {
             out[0],
             json!({ "jsonrpc": "2.0", "id": "wp-1", "method": "mcp-rs/wordpress/request",
                     "params": { "requestId": 7, "method": "GET", "path": "/wp-json/redirection/v1/group",
-                                "query": { "page": 0, "per_page": 200 } } })
+                                "query": { "orderby": "id", "direction": "asc", "page": 0, "per_page": 200 } } })
         );
         assert_eq!(out[1], json!({ "jsonrpc": "2.0", "id": 8, "result": {} }));
         assert_eq!(out[2]["id"], 9);

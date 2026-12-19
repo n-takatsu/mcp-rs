@@ -544,7 +544,7 @@ Notes:
 
 - WordPress may change the slug you pass. It removes characters that cannot be used in a URL, and appends `-2` and so on if another post already uses the slug. The tool result shows the actual slug, for example `Slug: my-first-post-2`
 - For a draft, WordPress keeps the slug as given and makes it unique when the post is published
-- Changing the slug of a published post changes its URL. Whether the old URL redirects depends on WordPress and your plugins; mcp-rs does not set up redirects
+- Changing the slug of a published post changes its URL. Whether the old URL redirects depends on WordPress and your plugins; `update_post` itself does not set up a redirect. With the Redirection plugin of mcp-rs configured, add one separately with its `create_redirect` (offered as `redirection__create_redirect`)
 - An empty `slug`, or one with no letters or digits once HTML tags and entities are removed and percent-encoding is decoded (such as `!!!`, `&amp;` or `%c2%a0`, which WordPress would make empty), is rejected. Omit `slug` to leave it unchanged
 
 ## Content Retrieval
