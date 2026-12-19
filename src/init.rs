@@ -1096,7 +1096,7 @@ impl Setup<'_> {
                     None => break url,
                 },
                 None => self.io.say(
-                    "Enter a URL that starts with https:// (mcp-rs connects to WordPress over HTTPS only).",
+                    "Enter a URL that starts with https:// (mcp-rs connects to WordPress over HTTPS only, and over http:// only to a site on this machine, such as http://localhost:8888).",
                 ),
             }
         };
@@ -2462,8 +2462,16 @@ fn normalize_site_url(input: &str) -> Option<String> {
     if url_has_credentials(url) {
         return None;
     }
-    // ハンドラーと同じく、小文字の`https://`だけを受け付ける
-    url.starts_with("https://").then(|| url.to_string())
+    // ハンドラーと同じく、小文字の`https://`だけを受け付ける。手元の機械の
+    // 使い捨てのサイトは、`http://`も受け付ける（#839）
+    // `?`・`#`の付いたURLは、ハンドラーが断るので、ここで聞き直す
+    // （PR #925のレビュー）
+    if url.contains(['?', '#']) {
+        return None;
+    }
+    (url.starts_with("https://")
+        || (url.starts_with("http://") && crate::security::keyring_store::is_local_http_url(url)))
+    .then(|| url.to_string())
 }
 
 /// 資格情報の名前の既定（サイトのホスト名。既定でないポートがあれば付ける）
@@ -2836,13 +2844,14 @@ fn suggested_site_name(url: &str, taken: &[String]) -> String {
 }
 
 /// `[handlers.wordpress]`のうち、サイトごとに書くもの（`sites`の形では、
-/// 各サイトの表に書く。#640）
-const SITE_KEYS: [&str; 5] = [
+/// 各サイトの表に書く。#640。`debug_log`は#839）
+const SITE_KEYS: [&str; 6] = [
     "url",
     "username",
     "password",
     "keyring",
     "encrypted_credentials",
+    "debug_log",
 ];
 
 /// 設定ファイルの中身に、サイトを足す（#657）。コメント等は残す。
@@ -2956,6 +2965,16 @@ fn add_first_site_toml(text: &str, url: &str, entry: &str) -> Result<String, Str
         // （`timeout_seconds`等）は残す（PR #778のレビュー）
         for key in ["username", "password", "encrypted_credentials"] {
             wordpress.remove(key);
+        }
+        // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない
+        // （新しいサイトのログとして、前のサイトのログを返すため。PR #925の
+        // レビュー）
+        if !wordpress
+            .get("url")
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|old| crate::handlers::wordpress_sites::same_site(old, url))
+        {
+            wordpress.remove("debug_log");
         }
         wordpress.insert("enabled", toml_edit::value(true));
         wordpress.insert("url", toml_edit::value(url));
@@ -3948,6 +3967,14 @@ fn carry_over_toml(
             for key in WORDPRESS_CREDENTIAL_KEYS {
                 wordpress.remove(key);
             }
+            // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない
+            if !wordpress
+                .get("url")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|old| crate::handlers::wordpress_sites::same_site(old, url))
+            {
+                wordpress.remove("debug_log");
+            }
             wordpress.insert("enabled".to_string(), toml::Value::Boolean(true));
             wordpress.insert("url".to_string(), toml::Value::String(url.to_string()));
             wordpress.insert(
@@ -4839,6 +4866,15 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         // mcp-rsは、https://でしかWordPressにつながない（PR #583のレビュー）
         assert_eq!(normalize_site_url("http://example.com"), None);
         assert_eq!(normalize_site_url("HTTPS://example.com"), None);
+        // 手元の機械の使い捨てのサイトは、http://でもよい（#839）
+        assert_eq!(
+            normalize_site_url("http://localhost:8888/"),
+            Some("http://localhost:8888".to_string())
+        );
+        assert_eq!(normalize_site_url("http://192.168.0.2"), None);
+        // `?`・`#`の付いたURLは、聞き直す（PR #925のレビュー）
+        assert_eq!(normalize_site_url("http://localhost:8888/?p=1"), None);
+        assert_eq!(normalize_site_url("https://example.com/#top"), None);
         // ユーザー名・パスワードの入ったURLは、設定ファイルに書かない（#710）
         assert_eq!(normalize_site_url("https://admin:secret@example.com"), None);
         assert_eq!(normalize_site_url("https://admin@example.com"), None);
@@ -6107,6 +6143,32 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         );
     }
 
+    /// 今のサイトの`debug_log`も、そのサイトの表に移す（#839）
+    #[test]
+    fn test_add_site_toml_moves_the_debug_log() {
+        let text = config_toml(Some(("https://example.com", "example.com")));
+        let text = text.replacen(
+            "url = \"https://example.com\"",
+            "url = \"https://example.com\"\ndebug_log = \"C:/wp/debug.log\"",
+            1,
+        );
+        assert!(text.contains("debug_log"), "{text}");
+        let (new_text, _) = add_site_toml(
+            &text,
+            Some("example"),
+            "shop",
+            "https://shop.example.com",
+            "shop.example.com",
+        )
+        .unwrap();
+        let config: crate::config::McpConfig = toml::from_str(&new_text).unwrap();
+        let wordpress = config.handlers.wordpress.unwrap();
+        assert_eq!(wordpress.debug_log, None);
+        let sites = wordpress.site_list().unwrap();
+        assert_eq!(sites[0].1.debug_log.as_deref(), Some("C:/wp/debug.log"));
+        assert_eq!(sites[1].1.debug_log, None);
+    }
+
     /// 既に`sites`の形なら、サイトを足すだけ。`default_site`は変えない
     #[test]
     fn test_add_site_toml_to_the_sites_form() {
@@ -6409,6 +6471,16 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         let new_text =
             add_first_site_toml(&config_toml(None), "https://example.com", "example.com").unwrap();
         assert!(new_text.contains("mcp-rs wordpress-keyring show example.com"));
+        // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない。
+        // 同じサイトなら残す（PR #925のレビュー）
+        let text = "[transport]\n[server]\n\n[handlers.wordpress]\nenabled = false\nurl = \"http://localhost:8888/\"\ndebug_log = \"C:/wp/debug.log\"\n";
+        for (url, kept) in [
+            ("https://example.com", false),
+            ("http://localhost:8888", true),
+        ] {
+            let new_text = add_first_site_toml(text, url, "example.com").unwrap();
+            assert_eq!(new_text.contains("debug_log"), kept, "{url}: {new_text}");
+        }
     }
 
     /// `default_site`が無ければ、足す前に使っていた（有効な最初の）サイトを

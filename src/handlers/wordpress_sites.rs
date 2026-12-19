@@ -226,6 +226,34 @@ impl WordPressSites {
     }
 }
 
+/// 一部のサイトにだけあるツール（#839）に、それらのサイトから選ぶ、
+/// 省けない引数`site`を足す
+fn with_required_site(mut tool: Tool, names: &[&str]) -> Tool {
+    if let Some(schema) = tool.input_schema.as_object_mut() {
+        if let Some(properties) = schema
+            .entry("properties")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            properties.insert(
+                SITE_ARGUMENT.to_string(),
+                serde_json::json!({
+                    "type": "string",
+                    "enum": names,
+                    "description": format!("WordPress site to use: {} (only these sites have this tool)", names.join(", ")),
+                }),
+            );
+        }
+        let required = schema
+            .entry("required")
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(required) = required.as_array_mut() {
+            required.push(serde_json::json!(SITE_ARGUMENT));
+        }
+    }
+    tool
+}
+
 /// ツールの引数`post_type`の`enum`（`post`・`page`と、許したカスタム投稿タイプ）
 fn post_type_values(tool: &Tool) -> Option<Vec<String>> {
     let values = tool
@@ -323,7 +351,7 @@ fn merge_rest_namespaces(tool: &mut Tool, per_site: &[(&str, &Tool)]) {
 
 /// 2つのURLが、同じWordPressのサイトか（スキーム・ホスト・ポートと、末尾の
 /// `/`を除いたパスで比べる。同じホストの別のフォルダーのサイトは、別のサイト）
-fn same_site(a: &str, b: &str) -> bool {
+pub(crate) fn same_site(a: &str, b: &str) -> bool {
     let key = |url: &str| {
         url::Url::parse(url)
             .ok()
@@ -367,10 +395,31 @@ impl McpHandler for WordPressSites {
                 .collect();
             merge_rest_namespaces(tool, &per_site);
         }
+        // 既定のサイトに無く、ほかのサイトにだけあるツール（`debug_log`を
+        // 設定したサイトの`get_debug_log`。#839）も出す。ほかのサイトでは、
+        // 呼ぶと、使えない理由を返す
+        let mut only_some: Vec<Tool> = Vec::new();
+        for list in &others {
+            for tool in list {
+                if !tools.iter().chain(&only_some).any(|t| t.name == tool.name) {
+                    only_some.push(tool.clone());
+                }
+            }
+        }
         let mut tools: Vec<Tool> = tools
             .into_iter()
             .map(|tool| self.with_site_argument(tool))
             .collect();
+        // 既定のサイトに無いツールは、使えるサイトを`site`で必ず選ばせる
+        for tool in only_some {
+            let names: Vec<&str> = others
+                .iter()
+                .zip(&self.sites[1..])
+                .filter(|(list, _)| list.iter().any(|t| t.name == tool.name))
+                .map(|(_, (name, _))| name.as_str())
+                .collect();
+            tools.push(with_required_site(tool, &names));
+        }
         // サイトの間で記事を写すツール（#813）。サイトを`from_site`・`to_site`で
         // 選ぶので、引数`site`は足さない
         if self.can_copy() {
@@ -653,6 +702,69 @@ password = \"p\"
         assert_eq!(description.matches("Allowed in rest_namespaces").count(), 1);
     }
 
+    /// `debug_log`を設定したサイトにだけある`get_debug_log`も出し、使える
+    /// サイトを`site`で必ず選ばせる。手元の機械の`http://`のサイトも使える
+    /// （#839）
+    #[tokio::test]
+    async fn test_debug_log_tool_of_a_local_site() {
+        use crate::handlers::wordpress::WordPressHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("debug.log");
+        std::fs::write(&log, "PHP Warning: x\n").unwrap();
+        let handler = |url: &str, extra: &str| -> Arc<dyn McpHandler> {
+            let config: crate::config::WordPressConfig = toml::from_str(&format!(
+                "url = \"{url}\"
+enabled = true
+username = \"u\"
+password = \"p\"
+{extra}"
+            ))
+            .unwrap();
+            Arc::new(WordPressHandler::try_new(config).unwrap())
+        };
+        let sites = WordPressSites::new(vec![
+            ("blog".to_string(), handler("https://blog.example.com", "")),
+            (
+                "sandbox".to_string(),
+                handler(
+                    "http://localhost:8888",
+                    &format!("debug_log = {:?}\n", log.to_str().unwrap()),
+                ),
+            ),
+        ]);
+        let tools = sites.list_tools().await.unwrap();
+        let tool = tools.iter().find(|t| t.name == "get_debug_log").unwrap();
+        assert_eq!(
+            tool.input_schema["properties"]["site"]["enum"],
+            serde_json::json!(["sandbox"])
+        );
+        assert_eq!(tool.input_schema["required"], serde_json::json!(["site"]));
+        assert_eq!(
+            tools.iter().filter(|t| t.name == "get_debug_log").count(),
+            1
+        );
+        assert_eq!(
+            tool.annotations.as_ref().unwrap().read_only_hint,
+            Some(true)
+        );
+
+        let call = |site: &str| ToolCallParams {
+            name: "get_debug_log".to_string(),
+            arguments: Some(
+                [("site".to_string(), serde_json::json!(site))]
+                    .into_iter()
+                    .collect(),
+            ),
+        };
+        let result = sites.call_tool(call("sandbox")).await.unwrap();
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("PHP Warning: x"));
+        let error = sites.call_tool(call("blog")).await.unwrap_err();
+        assert!(error.to_string().contains("not set up"), "{error}");
+    }
+
     /// 既定でないサイトだけで許したカスタム投稿タイプも、`post_type`で
     /// 選べる。使えるかは、サイトごとに確かめる（#684）
     #[tokio::test]
@@ -786,6 +898,7 @@ password = \"p\"
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
