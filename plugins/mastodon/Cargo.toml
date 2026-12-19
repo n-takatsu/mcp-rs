@@ -1,0 +1,17 @@
+[package]
+name = "mcp-rs-mastodon"
+version = "0.1.0"
+edition = "2021"
+# mcp-rs本体と同じMSRV
+rust-version = "1.98"
+description = "An mcp-rs plugin that drafts, posts and schedules Mastodon announcements of your articles and reads their reactions, through mcp-rs and without holding the access token"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/n-takatsu/mcp-rs"
+publish = false
+
+# mcp-rs本体とは別のパッケージ（本体のワークスペースには入れない）
+[workspace]
+
+[dependencies]
+serde_json = "1.0.157"
+unicode-segmentation = "1.12.0"
