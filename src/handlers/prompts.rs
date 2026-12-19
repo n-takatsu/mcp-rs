@@ -126,7 +126,7 @@ pub fn wordpress_prompts() -> Vec<PromptSpec> {
                 ),
                 argument("notes", "Points to stress, audience or tone (optional)", false),
             ],
-            &["get_post", "check_social_preview"],
+            &["get_post", "check_post"],
         ),
     ]
 }
@@ -162,7 +162,7 @@ pub fn wordpress_prompt(
                 .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
             format!(
                 "Review the SEO of post {post_id} on my WordPress site.\n\n\
-                 1. Read it with get_post (format \"raw\"), and check its headings, links and images: with check_post_structure if you can use it, otherwise from the content. If the site has an SEO plugin and you can use get_abilities and get_ability_result, also read the post's SEO title, meta description and robots with the plugin's ability (get_abilities lists them; run read-only ones such as yoast-seo/get-post-seo-data or rank-math/get-post-seo-meta with get_ability_result).\n\
+                 1. Read it with get_post (format \"raw\"), and check its headings, links and images: with check_post (check 'structure') if you can use it, otherwise from the content. If the site has an SEO plugin and you can use get_abilities and get_ability_result, also read the post's SEO title, meta description and robots with the plugin's ability (get_abilities lists them; run read-only ones such as yoast-seo/get-post-seo-data or rank-math/get-post-seo-meta with get_ability_result).\n\
                  2. Check the title and SEO title (about 30 to 60 characters, the main keyword near the start), the slug (short and readable), the meta description or the excerpt used as one (about 120 characters), the heading structure, internal links (broken or redirected ones, and other posts worth linking to), image alt text and readability.\n\
                  3. List concrete improvements, with a proposed title, slug, excerpt and meta description.\n\n\
                  Do not change the post. If I approve changes, make them with update_post and keep its status as it is; change SEO plugin values with run_ability if you can use it and the mcp-rs config allows it.\n\n\
@@ -195,7 +195,7 @@ pub fn wordpress_prompt(
             format!(
                 "Write social media posts announcing post {post_id} on my WordPress site.\n\nPlatforms: {platforms}\n{notes}\n\
                  1. Read the post with get_post (format \"text\"): its title, excerpt, content, status and link. If it is not published, its URL will change when it is published: write the posts with a placeholder such as [URL] and tell me.\n\
-                 2. Check how it will look when shared with check_social_preview, and tell me about any warnings.\n\
+                 2. Check how it will look when shared with check_post (check 'social_preview'), and tell me about any warnings.\n\
                  3. For each platform, write one post in the language of the article that fits the platform's limit and style: X 280 (a URL counts as 23 and a CJK character as 2), Bluesky 300 characters including the URL, Threads 500 characters, Mastodon 500 (a URL counts as 23), Facebook and LinkedIn a few short paragraphs. Say what the reader gets from the article, include the URL once, and add a few hashtags only where the platform uses them. Show each post's length as the platform counts it.\n\n\
                  Do not post anything and do not change the post.\n\n\
                  {REPLY_IN_USER_LANGUAGE}"
@@ -277,8 +277,8 @@ mod tests {
     fn test_review_post_seo_needs_a_post_id() {
         let result = wordpress_prompt("review_post_seo", &args(&[("post_id", "483")])).unwrap();
         assert!(text(&result).starts_with("Review the SEO of post 483"));
-        // 見出し・リンク・画像は、check_post_structureで確かめる（#783）
-        assert!(text(&result).contains("check_post_structure"));
+        // 見出し・リンク・画像は、check_post（structure）で確かめる（#783、#926）
+        assert!(text(&result).contains("check_post (check 'structure')"));
         for value in ["abc", "0", "-1"] {
             let err =
                 wordpress_prompt("review_post_seo", &args(&[("post_id", value)])).unwrap_err();
@@ -311,7 +311,10 @@ mod tests {
             text.contains("Platforms: X, Bluesky, Threads and Facebook"),
             "{text}"
         );
-        assert!(text.contains("check_social_preview"), "{text}");
+        assert!(
+            text.contains("check_post (check 'social_preview')"),
+            "{text}"
+        );
         assert!(text.contains("Do not post anything"), "{text}");
         let result = wordpress_prompt(
             "announce_post",
@@ -355,9 +358,9 @@ mod tests {
         assert_eq!(spec.tools, ["get_post"]);
         let result = wordpress_prompt("review_post_seo", &args(&[("post_id", "483")])).unwrap();
         let text = serde_json::to_string(&result).unwrap();
-        // check_post_structureも、使えるときだけ（#909）
+        // check_postも、使えるときだけ（#909）
         assert!(
-            text.contains("with check_post_structure if you can use it"),
+            text.contains("with check_post (check 'structure') if you can use it"),
             "{text}"
         );
         assert!(

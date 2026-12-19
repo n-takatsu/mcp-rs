@@ -9,6 +9,49 @@ impl WordPressHandler {
     /// 構造的に保証する）。
     pub(super) async fn dispatch_tool(
         &self,
+        mut params: ToolCallParams,
+    ) -> Result<serde_json::Value, McpError> {
+        // 一覧に出さなくなった、前の版のツールの名前（#926）。今のツールとして
+        // 動かし、結果に、次の版でなくなることと、代わりのツールの使い方を
+        // 書き添える
+        let Some(renamed) = renamed_tool(&params.name) else {
+            return self.dispatch_operation(operation_for(params)?).await;
+        };
+        let old = std::mem::replace(&mut params.name, renamed.current.to_string());
+        let args = params.arguments.get_or_insert_with(HashMap::new);
+        args.retain(|key, _| renamed.arguments.contains(&key.as_str()));
+        // 前の版で必須だった引数が無ければ、代わりのツールの別の動き
+        // （一覧等）にせず、前の版と同じく断る
+        if let Some(missing) = renamed
+            .required
+            .iter()
+            .find(|key| args.get(**key).is_none_or(|value| value.is_null()))
+        {
+            return Err(McpError::InvalidParams(format!("Missing {missing}")));
+        }
+        for (old_key, new_key) in renamed.renamed_arguments {
+            if let Some(value) = args.remove(*old_key) {
+                args.insert(new_key.to_string(), value);
+            }
+        }
+        for (key, value) in renamed.fixed_arguments {
+            args.insert(key.to_string(), value.json());
+        }
+        let mut result = self.dispatch_operation(operation_for(params)?).await?;
+        let note = format!(
+            "\n\nNote: the tool {old} will be removed in the next version of mcp-rs. {}",
+            renamed.usage()
+        );
+        if let Some(text) = result["content"][0]["text"].as_str() {
+            result["content"][0]["text"] = serde_json::json!(format!("{text}{note}"));
+        }
+        Ok(result)
+    }
+
+    /// もとの処理を、名前に応じて実行する。まとめたツール（#926）は、
+    /// `operation_for`が、ここの名前と引数に直してから渡す
+    async fn dispatch_operation(
+        &self,
         params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
         match params.name.as_str() {
@@ -981,7 +1024,7 @@ impl WordPressHandler {
                     let without_alt: Vec<WordPressMedia> =
                         media_list.into_iter().filter(media_has_no_alt).collect();
                     format!(
-                        "Found {} images without alt text, of {} images:\n{}\nSet the alt text with update_media (alt_text): describe what the image shows, and leave it empty only for decorative images. This does not change images already in posts: each image in a post keeps the alt text it was inserted with. check_post_structure lists the images without alt text in a post.",
+                        "Found {} images without alt text, of {} images:\n{}\nSet the alt text with update_media (alt_text): describe what the image shows, and leave it empty only for decorative images. This does not change images already in posts: each image in a post keeps the alt text it was inserted with. check_post with check 'structure' lists the images without alt text in a post.",
                         without_alt.len(),
                         images,
                         serde_json::to_string_pretty(&summarize_media(&without_alt))
@@ -1615,7 +1658,7 @@ impl WordPressHandler {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| {
                         McpError::InvalidParams(
-                            "Missing version: pass the version value from get_post_blocks"
+                            "Missing version: pass the version value from get_post with format 'blocks'"
                                 .to_string(),
                         )
                     })?;
@@ -2130,7 +2173,7 @@ fn taxonomy_arg(args: &HashMap<String, serde_json::Value>) -> Result<&str, McpEr
             Ok(taxonomy.trim())
         }
         None | Some(serde_json::Value::Null) => Err(McpError::InvalidParams(
-            "Missing taxonomy: 'category', 'post_tag', or a taxonomy from get_taxonomies"
+            "Missing taxonomy: 'category', 'post_tag', or a taxonomy from get_site_info with type 'taxonomies'"
                 .to_string(),
         )),
         Some(_) => Err(McpError::InvalidParams(

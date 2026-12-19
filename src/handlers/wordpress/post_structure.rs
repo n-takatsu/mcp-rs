@@ -1071,8 +1071,8 @@ mod tests {
         for (id, why) in [(1, "did not return its content"), (2, "password protected")] {
             let result = call_tool_with(
                 &handler,
-                "check_post_structure",
-                serde_json::json!({"post_id": id}),
+                "check_post",
+                serde_json::json!({"check": "structure", "post_id": id}),
             )
             .await;
             match result {
@@ -1088,8 +1088,8 @@ mod tests {
         let handler = handler_for_local_server(base_url.clone());
         let result = call_tool_with(
             &handler,
-            "check_post_structure",
-            serde_json::json!({"post_id": 7}),
+            "check_post",
+            serde_json::json!({"check": "structure", "post_id": 7}),
         )
         .await
         .unwrap();
@@ -1136,8 +1136,8 @@ mod tests {
         // check_linksが偽なら、リンクを読まない
         let result = call_tool_with(
             &handler,
-            "check_post_structure",
-            serde_json::json!({"post_id": 7, "check_links": false}),
+            "check_post",
+            serde_json::json!({"check": "structure", "post_id": 7, "check_links": false}),
         )
         .await
         .unwrap();

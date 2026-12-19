@@ -3,20 +3,29 @@
 use super::*;
 
 /// 項目のツールの引数`taxonomy`の説明（#876）
-const TAXONOMY_ARGUMENT: &str = "'category' (post categories), 'post_tag' (post tags), or another taxonomy's name or rest_base from get_taxonomies. If it is the name of one taxonomy and the rest_base of another, the one with that rest_base is used";
+const TAXONOMY_ARGUMENT: &str = "'category' (post categories), 'post_tag' (post tags), or another taxonomy's name or rest_base from get_site_info with type 'taxonomies'. If it is the name of one taxonomy and the rest_base of another, the one with that rest_base is used";
+
+/// `delete_item`の引数`taxonomy`の説明（#926）
+const TAXONOMY_ARGUMENT_FOR_DELETE: &str = "For type 'term' (required): 'category' (post categories), 'post_tag' (post tags), or another taxonomy's name or rest_base from get_site_info with type 'taxonomies'";
 
 /// mcp-rsのWordPressのツールの定義。注釈（`annotations`）と、許可した
 /// カスタム投稿タイプの案内は、`list_tools`が付ける
 pub(super) fn tool_definitions() -> Vec<Tool> {
     vec![
         Tool {
-            name: "wordpress_health_check".to_string(),
-            title: Some("Check the WordPress connection".to_string()),
-            description: "Check that mcp-rs can use the WordPress site: whether the site and its REST API answer, whether the credentials sign in, whether the user has the permissions the tools need, and whether the media library can be read. Changes nothing. Use it first when other tools fail. Returns a report with the site name and URL, each check's result, and the reason for each failure.".to_string(),
+            name: "check_site".to_string(),
+            title: Some("Check the connection or Site Health".to_string()),
+            description: "Check the WordPress site, one check at a time. Changes nothing. check 'connection': whether mcp-rs can use the site, that is, whether the site and its REST API answer, whether the credentials sign in, whether the user has the permissions the tools need, and whether the media library can be read. Use it first when other tools fail. Returns a report with the site name and URL, each check's result, and the reason for each failure. check 'site_health': run the WordPress Site Health checks that WordPress offers over the REST API (automatic updates, loopback requests, HTTPS, connection to WordPress.org, page cache) and return each one's result ('critical', 'recommended' or 'good') and what to do, the ones to fix first. The Authorization header check is not run: only the Site Health screen can run it. Some checks take several seconds. The Site Health screen in the WordPress admin has more checks (such as the PHP version). Needs a WordPress user who may view Site Health (administrators).".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {},
-                "required": []
+                "properties": {
+                    "check": {
+                        "type": "string",
+                        "enum": ["connection", "site_health"],
+                        "description": "'connection': whether mcp-rs can use the site. 'site_health': the WordPress Site Health checks"
+                    }
+                },
+                "required": ["check"]
             }),
             ..Default::default()
         },
@@ -97,7 +106,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_post".to_string(),
             title: Some("Read a post or page".to_string()),
-            description: "Read one WordPress post, page, or custom post type item by ID, with its full content. Returns the ID, title, status, date, slug, link (for an item that is not published, a preview URL to open while signed in to WordPress), categories, tags, featured image and content. By default the content is the editable source (with Gutenberg block markup), which can be passed back to update_post unchanged. If the credentials cannot edit the item, the content is rendered HTML instead and is labeled so; do not write that back with update_post, because it would replace the blocks. Use get_posts to find the ID (post_type 'page' for pages).".to_string(),
+            description: "Read one WordPress post, page, or custom post type item by ID, with its full content. Changes nothing. Returns the ID, title, status, date, slug, link (for an item that is not published, a preview URL to open while signed in to WordPress), categories, tags, featured image and content. By default the content is the editable source (with Gutenberg block markup), which can be passed back to update_post unchanged. If the credentials cannot edit the item, the content is rendered HTML instead and is labeled so; do not write that back with update_post, because it would replace the blocks. With format 'markdown', returns the item as Markdown with YAML front matter (title, ID, status, dates, link, slug, author, category and tag names, excerpt and featured image URL), to keep a copy or to move it to another system: headings, paragraphs, lists, quotes, code, tables, links and images become Markdown; images and embeds keep their URLs on the site, so download them separately if the copy must not depend on the site; layout that Markdown has no form for (columns, buttons, colors) is reduced to its text; shortcodes stay as written. With format 'blocks', lists the editor blocks in order (block number, with nested blocks as 3.1, 3.2, block name, attributes and the start of the text) and the post's version, which update_post_block needs, to change one part of a long post without sending the whole body; pass block to read one block's full source. Posts written in the classic editor have no blocks. 'blocks' needs credentials with edit permission on the post. Use get_posts to find the ID (post_type 'page' for pages).".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -113,9 +122,13 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "format": {
                         "type": "string",
-                        "enum": ["raw", "rendered", "text"],
-                        "description": "How to return the content. 'raw': editable source (requires edit permission; falls back to rendered HTML otherwise). 'rendered': HTML as displayed on the site. 'text': plain text with tags removed. Defaults to 'raw'.",
+                        "enum": ["raw", "rendered", "text", "markdown", "blocks"],
+                        "description": "How to return the content. 'raw': editable source (requires edit permission; falls back to rendered HTML otherwise). 'rendered': HTML as displayed on the site. 'text': plain text with tags removed. 'markdown': Markdown with YAML front matter. 'blocks': the list of editor blocks, or one block with block. Defaults to 'raw'.",
                         "default": "raw"
+                    },
+                    "block": {
+                        "type": "string",
+                        "description": "With format 'blocks': a block number from the list, such as \"3\" or \"3.2\", to read that block's full source. Omit it to list all blocks"
                     }
                 },
                 "required": ["post_id"]
@@ -123,9 +136,9 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "check_social_preview".to_string(),
-            title: Some("Check how a post looks when shared".to_string()),
-            description: "Check, before publishing, the title, description and image that social media (X, Facebook and others) will show when a post, page or custom post type item is shared. Changes nothing. The values come from Yoast SEO if it is installed, and otherwise from the post's title, excerpt and featured image, which themes and SEO plugins usually use (WordPress itself does not output these OGP tags). Warns when the title or description is empty, when there is no featured image, and when the image is smaller than 1200x630 or taller than it is wide. Also returns the post's link, or its preview URL if it is not published.".to_string(),
+            name: "check_post".to_string(),
+            title: Some("Check a post before publishing".to_string()),
+            description: "Check a post, page or custom post type item, one check at a time. Changes nothing. check 'structure': the structure for SEO, as the content is shown on the site. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested (check_external_links requests those). At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. check 'social_preview': the title, description and image that social media (X, Facebook and others) will show when the item is shared. The values come from Yoast SEO if it is installed, and otherwise from the post's title, excerpt and featured image, which themes and SEO plugins usually use (WordPress itself does not output these OGP tags). Warns when the title or description is empty, when there is no featured image, and when the image is smaller than 1200x630 or taller than it is wide. Also returns the post's link, or its preview URL if it is not published. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -133,14 +146,24 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                         "type": "number",
                         "description": "Post or page ID to check"
                     },
+                    "check": {
+                        "type": "string",
+                        "enum": ["structure", "social_preview"],
+                        "description": "'structure': headings, links and images. 'social_preview': how the item looks when shared on social media"
+                    },
                     "post_type": {
                         "type": "string",
                         "enum": ["post", "page"],
                         "description": "Content type. Defaults to 'post'.",
                         "default": "post"
+                    },
+                    "check_links": {
+                        "type": "boolean",
+                        "description": "For check 'structure': request each link to this site to find broken and redirected links (default true). false only lists the links",
+                        "default": true
                     }
                 },
-                "required": ["post_id"]
+                "required": ["post_id", "check"]
             }),
             ..Default::default()
         },
@@ -288,67 +311,28 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "get_plugins".to_string(),
-            title: Some("List plugins".to_string()),
-            description: "List the plugins installed on the site, with their version and whether each is active, to know which features the site has (for example, which SEO plugin is in use). Changes nothing: mcp-rs does not activate, deactivate or install plugins. WordPress lists plugins only to users who may manage them (administrators); otherwise the error says so.".to_string(),
+            name: "get_site_info".to_string(),
+            title: Some("List plugins, themes, authors, post types or taxonomies".to_string()),
+            description: "List what the site has, one kind at a time. Changes nothing. type 'plugins': the installed plugins with their version and whether each is active, to know which features the site has (for example, which SEO plugin is in use). mcp-rs does not activate, deactivate or install plugins. WordPress lists plugins only to users who may manage them (administrators); otherwise the error says so. type 'themes': the installed themes with their version, whether each is the active theme, its parent theme (for a child theme), and whether it is a block theme. If the credentials may not switch themes, only the active theme is listed, and the result says so. type 'users': the site's users with their ID, display name and slug, to find the ID to pass as author to get_posts. Returns no email addresses or other personal data. WordPress lists only users who have published posts, unless the WordPress user in the mcp-rs config may list users (administrators). type 'post_types': the post types (post, page, and custom ones such as products or events) with their taxonomies, and whether mcp-rs may use each. Custom post types are used only when listed in post_types in the mcp-rs config. type 'taxonomies': the taxonomies (categories, tags, and custom ones such as product categories) with the post types they belong to and the rest_base to use as the key in the terms argument of create_post and update_post. Use get_terms next to get the term IDs of one taxonomy.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["plugins", "themes", "users", "post_types", "taxonomies"],
+                        "description": "What to list"
+                    },
                     "status": {
                         "type": "string",
                         "enum": ["active", "inactive"],
-                        "description": "Only active or only inactive plugins (optional)"
-                    }
-                },
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_themes".to_string(),
-            title: Some("List themes".to_string()),
-            description: "List the themes installed on the site, with their version, whether each is the active theme, its parent theme (for a child theme), and whether it is a block theme. Changes nothing. If the credentials may not switch themes, only the active theme is listed, and the result says so.".to_string(),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_site_health".to_string(),
-            title: Some("Check Site Health".to_string()),
-            description: "Run the WordPress Site Health checks that WordPress offers over the REST API (automatic updates, loopback requests, HTTPS, connection to WordPress.org, page cache) and return each one's result ('critical', 'recommended' or 'good') and what to do, the ones to fix first. The Authorization header check is not run: only the Site Health screen can run it. Changes nothing. Some checks take several seconds. The Site Health screen in the WordPress admin has more checks (such as the PHP version). Needs a WordPress user who may view Site Health (administrators). wordpress_health_check, by contrast, checks only whether mcp-rs can use the site.".to_string(),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_users".to_string(),
-            title: Some("List authors".to_string()),
-            description: "List the site's users with their ID, display name and slug, to find the ID to pass as author to get_posts. Changes nothing. Returns no email addresses or other personal data. WordPress lists only users who have published posts, unless the WordPress user in the mcp-rs config may list users (administrators).".to_string(),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_unused_media".to_string(),
-            title: Some("Find unused media".to_string()),
-            description: format!("List media files that no post seems to use: not in the content or as the featured image of any post or page (or allowed custom post type) in any status, and not the site logo or icon. Changes nothing and deletes nothing. Reads the whole media library and every post, so it can take a while on a large site, and needs credentials that may edit others' posts (Editor or Administrator). The result is a list of candidates, the oldest first (at most {MAX_UNUSED_MEDIA_LISTED}): widgets, theme header and background images, menus, custom fields and plugin data are not checked, so check each one before deleting it with delete_media (which deletes permanently)."),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_post_markdown".to_string(),
-            title: Some("Export a post as Markdown".to_string()),
-            description: "Return a post, page or allowed custom post type item as Markdown with YAML front matter (title, ID, status, dates, link, slug, author, category and tag names, excerpt and featured image URL), to keep a copy or to move it to another system. Changes nothing. Headings, paragraphs, lists, quotes, code, tables, links and images become Markdown; images and embeds keep their URLs on the site, so download them separately if the copy must not depend on the site. Layout that Markdown has no form for (columns, buttons, colors) is reduced to its text. Shortcodes stay as written.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
-                        "type": "number",
-                        "description": "Post ID"
+                        "description": "For type 'plugins': only active or only inactive plugins (optional)"
                     },
                     "post_type": {
                         "type": "string",
-                        "description": "'post' (default), 'page', or an allowed custom post type"
+                        "description": "For type 'taxonomies': only the taxonomies of this post type (optional)"
                     }
                 },
-                "required": ["post_id"]
+                "required": ["type"]
             }),
             ..Default::default()
         },
@@ -437,24 +421,17 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "get_menus".to_string(),
-            title: Some("List navigation menus".to_string()),
-            description: "List the site's navigation menus (ID, name, the locations where each is shown) and the theme's menu locations (such as the header or footer). On a block theme, also lists the navigation posts that the Navigation block uses instead, and how to change them. Changes nothing. Menus need a WordPress user who may change the theme's options (administrators).".to_string(),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_menu_items".to_string(),
-            title: Some("List a menu's items".to_string()),
-            description: "List the items of one navigation menu in the order they are shown, with each item's ID, title, URL, what it links to (a post, page, category or a url), its parent, its position among the items with the same parent, and its depth (0 is the top level). Use the IDs with update_menu_item and delete_menu_item.".to_string(),
+            title: Some("List navigation menus or a menu's items".to_string()),
+            description: "Read the site's navigation menus. Changes nothing. With no arguments, lists the menus (ID, name, the locations where each is shown) and the theme's menu locations (such as the header or footer). On a block theme, also lists the navigation posts that the Navigation block uses instead, and how to change them. With menu_id, lists the items of that menu in the order they are shown, with each item's ID, title, URL, what it links to (a post, page, category or a url), its parent, its position among the items with the same parent, and its depth (0 is the top level). Use the item IDs with update_menu_item and delete_item. Menus need a WordPress user who may change the theme's options (administrators).".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "menu_id": {
                         "type": "number",
-                        "description": "The menu's ID (see get_menus)"
+                        "description": "A menu's ID from the list, to list its items (optional)"
                     }
                 },
-                "required": ["menu_id"]
+                "required": []
             }),
             ..Default::default()
         },
@@ -515,7 +492,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                 "properties": {
                     "item_id": {
                         "type": "number",
-                        "description": "The menu item's ID (see get_menu_items)"
+                        "description": "The menu item's ID (see get_menus with menu_id)"
                     },
                     "title": {
                         "type": "string",
@@ -539,52 +516,9 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "delete_menu_item".to_string(),
-            title: Some("Remove an item from a menu".to_string()),
-            description: "Remove an item from a navigation menu, permanently (menu items have no trash). Its sub-items move up to its place. The linked post or page is not changed. Confirm with the user first.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "item_id": {
-                        "type": "number",
-                        "description": "The menu item's ID (see get_menu_items)"
-                    }
-                },
-                "required": ["item_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "check_post_structure".to_string(),
-            title: Some("Check a post's headings, links and images".to_string()),
-            description: "Check the structure of a post, page or custom post type item for SEO, as its content is shown on the site. Changes nothing. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested. At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
-                        "type": "number",
-                        "description": "Post or page ID to check"
-                    },
-                    "post_type": {
-                        "type": "string",
-                        "enum": ["post", "page"],
-                        "description": "Content type. Defaults to 'post'.",
-                        "default": "post"
-                    },
-                    "check_links": {
-                        "type": "boolean",
-                        "description": "Request each link to this site to find broken and redirected links (default true). false only lists the links",
-                        "default": true
-                    }
-                },
-                "required": ["post_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "check_external_links".to_string(),
             title: Some("Check links to other sites".to_string()),
-            description: "Check the links to other sites in published posts or pages, and report, post by post, the broken ones (404 or 410), the redirected ones (with where they go) and the ones that could not be checked. Changes nothing. Each link is requested once without signing in, with HEAD (GET without reading the body when HEAD is refused); redirects are reported, not followed. For safety, only http and https links on port 80 or 443 to public addresses are requested (never this machine or a private network). Without post_id, it reads the published items of post_type in order of ID, oldest first: count items from offset; when it cannot finish them all (at most 100 links per call, one request at a time to each site with a pause between, and a time limit), it says which offset (and link_offset, when it stopped in the middle of an item) to use next. With post_id, it checks that item only. Links to this site are not checked here: use check_post_structure. Use update_post or replace_in_posts to fix links.".to_string(),
+            description: "Check the links to other sites in published posts or pages, and report, post by post, the broken ones (404 or 410), the redirected ones (with where they go) and the ones that could not be checked. Changes nothing. Each link is requested once without signing in, with HEAD (GET without reading the body when HEAD is refused); redirects are reported, not followed. For safety, only http and https links on port 80 or 443 to public addresses are requested (never this machine or a private network). Without post_id, it reads the published items of post_type in order of ID, oldest first: count items from offset; when it cannot finish them all (at most 100 links per call, one request at a time to each site with a pause between, and a time limit), it says which offset (and link_offset, when it stopped in the middle of an item) to use next. With post_id, it checks that item only. Links to this site are not checked here: use check_post with check 'structure'. Use update_post or replace_in_posts to fix links.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -650,7 +584,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                 "properties": {
                     "terms": {
                         "type": "object",
-                        "description": "Terms of taxonomies, such as a custom post type's own categories: {\"<taxonomy rest_base>\": [term IDs]}, e.g. {\"product_cat\": [12, 15]}. Each listed taxonomy's terms are replaced with the given ones. See get_taxonomies and get_terms",
+                        "description": "Terms of taxonomies, such as a custom post type's own categories: {\"<taxonomy rest_base>\": [term IDs]}, e.g. {\"product_cat\": [12, 15]}. Each listed taxonomy's terms are replaced with the given ones. See get_site_info with type 'taxonomies' and get_terms",
                         "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}}
                     },
                     "title": {
@@ -727,7 +661,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_comments".to_string(),
             title: Some("List comments".to_string()),
-            description: "List WordPress comments, optionally for one post: ID, post, parent, status, author name, date and content. Only approved comments by default; use status 'hold' to find comments awaiting moderation. Commenters' email and IP addresses are never returned. Use update_comment to approve, hold or mark as spam, create_comment to reply, and delete_comment to delete.".to_string(),
+            description: "List WordPress comments, optionally for one post: ID, post, parent, status, author name, date and content. Only approved comments by default; use status 'hold' to find comments awaiting moderation. Commenters' email and IP addresses are never returned. Use update_comment to approve, hold or mark as spam, create_comment to reply, and delete_item with type 'comment' to delete.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -739,29 +673,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                         "type": "string",
                         "enum": COMMENT_LIST_STATUSES,
                         "description": "Comment status: 'approve' (approved, the default), 'hold' (awaiting moderation), 'spam', 'trash', or 'all' (approved and awaiting moderation)"
-                    }
-                },
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_post_types".to_string(),
-            title: Some("List post types".to_string()),
-            description: "List the site's post types (post, page, and custom ones such as products or events) with their taxonomies, and whether mcp-rs may use each. Custom post types are used only when listed in post_types in the mcp-rs config. Use it before working with custom post types, then get_taxonomies and get_terms for their categories.".to_string(),
-            input_schema: serde_json::json!({"type": "object", "properties": {}, "required": []}),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_taxonomies".to_string(),
-            title: Some("List taxonomies".to_string()),
-            description: "List the site's taxonomies (categories, tags, and custom ones such as product categories) with the post types they belong to and the rest_base to use as the key in the terms argument of create_post and update_post. Use get_terms next to get the term IDs of one taxonomy.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_type": {
-                        "type": "string",
-                        "description": "Only the taxonomies of this post type"
                     }
                 },
                 "required": []
@@ -853,33 +764,44 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "delete_term".to_string(),
-            title: Some("Delete a category, tag or term".to_string()),
-            description: "Delete a term permanently: a post category ('category'), a post tag ('post_tag'), or a term of a custom taxonomy. WordPress has no trash for terms, so force must be true. The term is removed from every post that has it; posts that were only in a deleted category are moved to the default category, which itself cannot be deleted. Returns the term ID.".to_string(),
+            name: "delete_item".to_string(),
+            title: Some("Delete a post, comment, media file, term or menu item".to_string()),
+            description: "Delete one item, chosen by type and id: a post, page or custom post type item ('post'), a comment ('comment'), a file of the media library ('media'), a category, tag or term of a custom taxonomy ('term'), or an item of a navigation menu ('menu_item'). Confirm with the user first. A post or a comment is moved to the trash by default, where it can be restored in the WordPress admin; with force: true it is deleted permanently (a post with its revisions) and cannot be restored. Media and terms have no trash (media: by default), so force must be true, and they are then deleted permanently. A media file is deleted together with its resized copies, and posts that show it (in their content or as a featured image) will show a broken image. A term is removed from every post that has it; posts that were only in a deleted category are moved to the default category, which itself cannot be deleted. A menu item is removed permanently without force (menu items have no trash); its sub-items move up to its place, and the linked post or page is not changed. To only take a post off the site, use update_post with status 'draft' or 'private' instead; to only hide a comment, use update_comment with status 'hold' or 'spam'. Returns the ID and whether the item was trashed or deleted.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["post", "comment", "media", "term", "menu_item"],
+                        "description": "What to delete. 'post' is also for pages and custom post type items (see post_type)"
+                    },
+                    "id": {
+                        "type": "number",
+                        "description": "The ID of the item to delete: a post or page ID (from get_posts), comment ID (get_comments), media ID (get_media), term ID (get_terms) or menu item ID (get_menus with menu_id)"
+                    },
+                    "post_type": {
+                        "type": "string",
+                        "enum": ["post", "page"],
+                        "description": "For type 'post': the content type being deleted. Defaults to 'post'.",
+                        "default": "post"
+                    },
                     "taxonomy": {
                         "type": "string",
-                        "description": TAXONOMY_ARGUMENT
-                    },
-                    "term_id": {
-                        "type": "number",
-                        "description": "Term ID to delete, from get_terms"
+                        "description": TAXONOMY_ARGUMENT_FOR_DELETE
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "Must be true: WordPress has no trash for terms, so they can only be deleted permanently"
+                        "description": "Delete permanently instead of moving to the trash (default false). It cannot be undone. Must be true for type 'term', and usually for 'media', which have no trash. Not used for 'menu_item'"
                     }
                 },
-                "required": ["taxonomy", "term_id"]
+                "required": ["type", "id"]
             }),
             ..Default::default()
         },
         Tool {
             name: "get_revisions".to_string(),
-            title: Some("List revisions".to_string()),
-            description: "List the revisions (saved earlier versions) of a post or page, newest first: revision ID, date, author, title, length and the start of the content. Needs credentials with edit permission on the post. Use get_revision to read one in full, and restore_revision to go back to it.".to_string(),
+            title: Some("List, read or compare revisions".to_string()),
+            description: "Read the revisions (saved earlier versions) of a post or page. Changes nothing. With only post_id, lists them, newest first: revision ID, date, author, title, length and the start of the content. With revision_id, reads that revision: its title, excerpt and full content, as editable source by default. With from_revision_id, shows what changed between two versions (that revision and the current content, or that revision and to_revision_id): a unified diff of the title, content and excerpt, compared line by line as editable source (HTML with block comments). Fields that did not change are only named. A long diff is cut at 400 lines or 32 KB, and the result says so. Use the diff to see the differences before restore_revision; the restore itself writes the revision's source as it is then. Needs credentials with edit permission on the post.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -892,63 +814,24 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                         "enum": ["post", "page"],
                         "description": "Post type of post_id: 'post' (the default), 'page', or an allowed custom post type.",
                         "default": "post"
-                    }
-                },
-                "required": ["post_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_revision".to_string(),
-            title: Some("Read a revision".to_string()),
-            description: "Read one revision (an earlier saved version) of a post or page: its title, excerpt and full content, as editable source by default. To see only what changed between two versions, use compare_revisions instead. Get the revision ID from get_revisions.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
-                        "type": "number",
-                        "description": "Post or page ID"
                     },
                     "revision_id": {
                         "type": "number",
-                        "description": "Revision ID, from get_revisions"
-                    },
-                    "post_type": {
-                        "type": "string",
-                        "enum": ["post", "page"],
-                        "description": "Post type of post_id: 'post' (the default), 'page', or an allowed custom post type.",
-                        "default": "post"
+                        "description": "A revision ID from the list, to read that revision in full (optional). Not with from_revision_id"
                     },
                     "format": {
                         "type": "string",
                         "enum": ["raw", "rendered", "text"],
-                        "description": "'raw' (editable source, the default), 'rendered' (HTML), or 'text' (plain text)",
+                        "description": "With revision_id: 'raw' (editable source, the default), 'rendered' (HTML), or 'text' (plain text)",
                         "default": "raw"
-                    }
-                },
-                "required": ["post_id", "revision_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_post_blocks".to_string(),
-            title: Some("List the blocks of a post".to_string()),
-            description: "List the editor blocks of a post or page, in order: block number (nested blocks as 3.1, 3.2), block name, attributes and the start of the text. Pass block to read one block's full source. Returns the post's version, which update_post_block needs. Use it with update_post_block to change one part of a long post without sending the whole body. Posts written in the classic editor have no blocks: use get_post and update_post for them. Needs credentials with edit permission on the post.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
+                    },
+                    "from_revision_id": {
                         "type": "number",
-                        "description": "Post or page ID"
+                        "description": "To compare: the revision ID of the older version (the '-' side) (optional)"
                     },
-                    "post_type": {
-                        "type": "string",
-                        "description": "Post type of post_id: 'post' (the default), 'page', or an allowed custom post type.",
-                        "default": "post"
-                    },
-                    "block": {
-                        "type": "string",
-                        "description": "Block number from the list, such as \"3\" or \"3.2\". Omit it to list all blocks"
+                    "to_revision_id": {
+                        "type": "number",
+                        "description": "With from_revision_id: the revision ID of the newer version (the '+' side). Omit it to compare with the current content of the post"
                     }
                 },
                 "required": ["post_id"]
@@ -958,7 +841,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "update_post_block".to_string(),
             title: Some("Change one block of a post".to_string()),
-            description: "Replace, insert or delete one editor block of a post or page, sending the rest of the body unchanged (WordPress may still adjust the HTML when it saves, for example removing HTML this account may not use; the result says so). Get the block number and version from get_post_blocks. If the post was changed after it was read (version differs), nothing is changed: read it again. The check is not atomic: a save made by someone else between the check and this save can still be overwritten. content is block markup (<!-- wp:paragraph --><p>...</p><!-- /wp:paragraph -->) or Markdown with content_format 'markdown', and may hold several blocks. The change is saved at once, so on a published post it is shown on the site. Block numbers after the changed block may shift: read them again before the next change. Returns the new version.".to_string(),
+            description: "Replace, insert or delete one editor block of a post or page, sending the rest of the body unchanged (WordPress may still adjust the HTML when it saves, for example removing HTML this account may not use; the result says so). Get the block number and version from get_post with format 'blocks'. If the post was changed after it was read (version differs), nothing is changed: read it again. The check is not atomic: a save made by someone else between the check and this save can still be overwritten. content is block markup (<!-- wp:paragraph --><p>...</p><!-- /wp:paragraph -->) or Markdown with content_format 'markdown', and may hold several blocks. The change is saved at once, so on a published post it is shown on the site. Block numbers after the changed block may shift: read them again before the next change. Returns the new version.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -973,7 +856,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "block": {
                         "type": "string",
-                        "description": "Block number from get_post_blocks, such as \"3\" or \"3.2\""
+                        "description": "Block number from get_post with format 'blocks', such as \"3\" or \"3.2\""
                     },
                     "action": {
                         "type": "string",
@@ -993,7 +876,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "version": {
                         "type": "string",
-                        "description": "The version from get_post_blocks (its modified time and a hash of the content), to make sure the post did not change since it was read"
+                        "description": "The version from get_post with format 'blocks' (its modified time and a hash of the content), to make sure the post did not change since it was read"
                     }
                 },
                 "required": ["post_id", "block", "version"]
@@ -1080,39 +963,9 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "compare_revisions".to_string(),
-            title: Some("Compare two versions".to_string()),
-            description: "Show what changed between two versions of a post or page: a revision and the current content, or two revisions. Returns a unified diff of the title, content and excerpt, compared line by line as editable source (HTML with block comments). Fields that did not change are only named. A long diff is cut at 400 lines or 32 KB, and the result says so. Use it to see the differences before restore_revision; the restore itself writes the revision's source as it is then. Get revision IDs from get_revisions; needs credentials with edit permission on the post.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
-                        "type": "number",
-                        "description": "Post or page ID"
-                    },
-                    "from_revision_id": {
-                        "type": "number",
-                        "description": "Revision ID of the older version (the '-' side), from get_revisions"
-                    },
-                    "to_revision_id": {
-                        "type": "number",
-                        "description": "Revision ID of the newer version (the '+' side). Omit it to compare with the current content of the post"
-                    },
-                    "post_type": {
-                        "type": "string",
-                        "enum": ["post", "page"],
-                        "description": "Post type of post_id: 'post' (the default), 'page', or an allowed custom post type.",
-                        "default": "post"
-                    }
-                },
-                "required": ["post_id", "from_revision_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "restore_revision".to_string(),
             title: Some("Restore a revision".to_string()),
-            description: "Restore a post or page to one of its revisions: its title, content and excerpt are replaced with the revision's. Check what will change with compare_revisions first. The status, publish date, slug, categories and tags are not changed, so a published post stays published with the restored content. The restore can usually be undone the same way, because WordPress keeps the previous content as a revision when revisions are enabled; depending on the site's revision settings it may not be kept, so read the current content with get_post first if it must be kept. Returns the post's ID, title and the restored revision.".to_string(),
+            description: "Restore a post or page to one of its revisions: its title, content and excerpt are replaced with the revision's. Check what will change with get_revisions (from_revision_id) first. The status, publish date, slug, categories and tags are not changed, so a published post stays published with the restored content. The restore can usually be undone the same way, because WordPress keeps the previous content as a revision when revisions are enabled; depending on the site's revision settings it may not be kept, so read the current content with get_post first if it must be kept. Returns the post's ID, title and the restored revision.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1168,7 +1021,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "update_comment".to_string(),
             title: Some("Moderate or edit a comment".to_string()),
-            description: "Change a comment's status (approve, hold for moderation, mark as spam, move to trash) or its text. Approving a comment publishes it on the site; marking it as spam or moving it to the trash takes it off the site. Use delete_comment to delete it permanently. Returns the comment's ID, post, parent and new status.".to_string(),
+            description: "Change a comment's status (approve, hold for moderation, mark as spam, move to trash) or its text. Approving a comment publishes it on the site; marking it as spam or moving it to the trash takes it off the site. Use delete_item with type 'comment' to delete it permanently. Returns the comment's ID, post, parent and new status.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1219,26 +1072,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     }
                 },
                 "required": ["comments"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "delete_comment".to_string(),
-            title: Some("Delete a comment".to_string()),
-            description: "Delete a comment. By default it is moved to the trash, where it can be restored in the WordPress admin; with force: true it is deleted permanently and cannot be restored. To only hide a comment, use update_comment with status 'hold' or 'spam' instead. Returns the comment ID and whether it was trashed or deleted.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "comment_id": {
-                        "type": "number",
-                        "description": "Comment ID"
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "Delete permanently instead of moving to the trash"
-                    }
-                },
-                "required": ["comment_id"]
             }),
             ..Default::default()
         },
@@ -1299,34 +1132,27 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "get_media".to_string(),
-            title: Some("List media files".to_string()),
-            description: "List the files in the WordPress media library (at most 10,000): ID, title, MIME type, URL, alt text and date, with the total number of files. With missing_alt, list only the images without alt text, to fix them with update_media. Use get_media_item for one file, update_media to change its title, alt text or caption, and the ID as featured_media_id or with set_featured_image.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "missing_alt": {
-                        "type": "boolean",
-                        "description": "List only the images whose alt text is empty (optional, default false). Alt text describes the image for screen readers and search engines",
-                        "default": false
-                    }
-                },
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "get_media_item".to_string(),
-            title: Some("Read a media file's details".to_string()),
-            description: "Read one file of the WordPress media library by ID: its title, alt text and URL. Use get_media to find the ID, and update_media to change the title, alt text, caption or description.".to_string(),
+            title: Some("List or read media files".to_string()),
+            description: format!("Read the WordPress media library. Changes nothing and deletes nothing. With no arguments, lists the files (at most 10,000): ID, title, MIME type, URL, alt text and date, with the total number of files. With media_id, reads one file: its title, alt text and URL. With missing_alt, lists only the images without alt text, to fix them with update_media. With unused, lists the media files that no post seems to use: not in the content or as the featured image of any post or page (or allowed custom post type) in any status, and not the site logo or icon. That reads the whole media library and every post, so it can take a while on a large site, and needs credentials that may edit others' posts (Editor or Administrator). The result is a list of candidates, the oldest first (at most {MAX_UNUSED_MEDIA_LISTED}): widgets, theme header and background images, menus, custom fields and plugin data are not checked, so check each one before deleting it with delete_item (which deletes media permanently). Use update_media to change a file's title, alt text or caption, and the ID as featured_media_id or with set_featured_image."),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "media_id": {
                         "type": "number",
-                        "description": "Media ID to retrieve"
+                        "description": "One file's media ID, to read its details (optional). Not with missing_alt or unused"
+                    },
+                    "missing_alt": {
+                        "type": "boolean",
+                        "description": "List only the images whose alt text is empty (optional, default false). Alt text describes the image for screen readers and search engines",
+                        "default": false
+                    },
+                    "unused": {
+                        "type": "boolean",
+                        "description": "List only the files that no post seems to use (optional, default false). Not with missing_alt",
+                        "default": false
                     }
                 },
-                "required": ["media_id"]
+                "required": []
             }),
             ..Default::default()
         },
@@ -1367,26 +1193,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "delete_media".to_string(),
-            title: Some("Delete a media file".to_string()),
-            description: "Delete a file from the WordPress media library, together with its resized copies. WordPress has no trash for media by default, so force: true is usually required, and the file is then deleted permanently and cannot be restored. Posts that show the file (in their content or as a featured image) will show a broken image. Returns the media ID.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "media_id": {
-                        "type": "number",
-                        "description": "Media ID to delete"
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "Permanently delete (bypass trash). Usually required for media, since WordPress does not support trashing media by default"
-                    }
-                },
-                "required": ["media_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "set_featured_image".to_string(),
             title: Some("Set a post's featured image".to_string()),
             description: "Set or replace the featured image (thumbnail) of an existing post, using a media ID from upload_media or get_media, for example right after uploading it. Only the featured image is changed; to change it together with other fields, use update_post with featured_media_id. Returns the post ID.".to_string(),
@@ -1415,7 +1221,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                 "properties": {
                     "terms": {
                         "type": "object",
-                        "description": "Terms of taxonomies, such as a custom post type's own categories: {\"<taxonomy rest_base>\": [term IDs]}, e.g. {\"product_cat\": [12, 15]}. Each listed taxonomy's terms are replaced with the given ones. See get_taxonomies and get_terms",
+                        "description": "Terms of taxonomies, such as a custom post type's own categories: {\"<taxonomy rest_base>\": [term IDs]}, e.g. {\"product_cat\": [12, 15]}. Each listed taxonomy's terms are replaced with the given ones. See get_site_info with type 'taxonomies' and get_terms",
                         "additionalProperties": {"type": "array", "items": {"type": "integer", "minimum": 1}}
                     },
                     "post_id": {
@@ -1471,32 +1277,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "slug": {
                         "type": "string",
                         "description": "New URL slug (optional, e.g. an ASCII slug for a post with a Japanese title). WordPress does not update the slug when the title changes. Changing the slug of a published post changes its URL"
-                    }
-                },
-                "required": ["post_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "delete_post".to_string(),
-            title: Some("Delete a post or page".to_string()),
-            description: "Delete a post, page or custom post type item. By default it is moved to the trash, where it can be restored in the WordPress admin; with force: true it is deleted permanently, with its revisions, and cannot be restored. To only take it off the site, use update_post with status 'draft' or 'private' instead. Returns the ID and whether it was trashed or deleted.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
-                        "type": "number",
-                        "description": "Post or page ID to delete"
-                    },
-                    "post_type": {
-                        "type": "string",
-                        "enum": ["post", "page"],
-                        "description": "Content type being deleted. Defaults to 'post'.",
-                        "default": "post"
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "Delete permanently instead of moving to the trash (optional, default false). It cannot be undone"
                     }
                 },
                 "required": ["post_id"]
