@@ -79,18 +79,11 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\beyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+").expect("valid regex")
 });
 
-/// WordPressのアプリケーションパスワード（4文字の組が6つ）
-static APP_PASSWORD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[a-zA-Z0-9]{4}(?: [a-zA-Z0-9]{4}){5}\b").expect("valid regex"));
-
-/// `password`・`pass`等の名前の後（20文字まで。`password is ...`等）の
-/// アプリケーションパスワード。英字だけのものも伏せる（名前の`pass`を1組目と
-/// 数えないよう、名前から探す。PR #925の4回目・5回目のレビュー）。間の言葉に
-/// `pass`があると、それを1組目と数えるので、そのときは7組目まで伏せる
-/// （PR #925の6回目のレビュー）
-static LABELED_APP_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(pass[a-z_]*\b[^\n]{0,20}?[^a-z0-9\n])([a-z0-9]{4}(?: [a-z0-9]{4}){5,6})\b")
-        .expect("valid regex")
+/// WordPressのアプリケーションパスワード（4文字の組が6つ）らしい、4文字の組が
+/// 6つ以上続くまとまり。まとまり全体を1つとして伏せるかを決める（組の数え方で
+/// パスワードの一部が残らないよう。PR #925の4〜7回目のレビュー）
+static APP_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b[a-zA-Z0-9]{4}(?: [a-zA-Z0-9]{4}){5,}\b").expect("valid regex")
 });
 
 /// メールアドレス
@@ -152,31 +145,20 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     let mut text = line.to_string();
     let mut redacted = false;
     // アプリケーションパスワードは、`password=`等の置き換えで組が分かれる
-    // 前に伏せる。`password`等の名前の後なら、英字だけでも伏せる（英字だけの
-    // アプリケーションパスワードもある。PR #925の3回目のレビュー）
-    if LABELED_APP_PASSWORD_RE.is_match(&text) {
-        text = LABELED_APP_PASSWORD_RE
-            .replace_all(&text, |caps: &regex::Captures| {
-                let value = &caps[2];
-                // 7組あるのは、1組目が間の言葉の`pass`のときだけ伏せる。
-                // ほかは、6組の後のふつうの語（`used`等）を残す
-                let groups: Vec<&str> = value.split(' ').collect();
-                if groups.len() == 7 && !groups[0].eq_ignore_ascii_case("pass") {
-                    format!("{}{REDACTED} {}", &caps[1], groups[6])
-                } else {
-                    format!("{}{REDACTED}", &caps[1])
-                }
-            })
-            .into_owned();
-        redacted = true;
-    }
-    // 名前の無いものは、ふつうの英単語の並び（`this text that will have
-    // some`）と見分けるため、数字と英字が混ざるときだけ伏せる
+    // 前に伏せる。4文字の組が6つ以上続くまとまりは、直前40文字かまとまりの
+    // 中に`pass`（`password`等）があるか、数字と英字が混ざれば、まとまり全体を
+    // 伏せる（英字だけのアプリケーションパスワードもある）。後ろに続く4文字の
+    // 語（`used`等）も伏せることがあるが、パスワードの一部は残さない。
+    // ふつうの英単語の並び（`this text that will have some`）は残す
     let replaced = APP_PASSWORD_RE.replace_all(&text, |caps: &regex::Captures| {
         let found = &caps[0];
-        if found.chars().any(|c| c.is_ascii_digit())
-            && found.chars().any(|c| c.is_ascii_alphabetic())
-        {
+        let start = caps.get(0).map_or(0, |m| m.start());
+        let before: String = line[..start].chars().rev().take(40).collect();
+        let near_pass =
+            before.to_lowercase().contains("ssap") || found.to_lowercase().contains("pass");
+        let mixed = found.chars().any(|c| c.is_ascii_digit())
+            && found.chars().any(|c| c.is_ascii_alphabetic());
+        if near_pass || mixed {
             REDACTED.to_string()
         } else {
             found.to_string()
@@ -396,7 +378,7 @@ mod tests {
             ),
             (
                 "app password abcd EFGH 1234 ijkl MNOP 5678 used",
-                "app password [REDACTED] used",
+                "app password [REDACTED]",
             ),
             (
                 "mail to taro.yamada@example.co.jp failed",
@@ -427,22 +409,27 @@ mod tests {
             ),
             (
                 "app password abcd EFGH ijkl MNOP qrst UVWX used",
-                "app password [REDACTED] used",
+                "app password [REDACTED]",
             ),
             // 名前の`pass`が4文字でも、1組目と数えない（PR #925の4回目）
             (
                 "app pass abcd EFGH ijkl MNOP qrst UVWX used",
-                "app pass [REDACTED] used",
+                "app [REDACTED]",
             ),
             // 名前と値の間に言葉がある。パスワードの中の`@`（PR #925の5回目）
             (
                 "app password is abcd EFGH ijkl MNOP qrst UVWX used",
-                "app password is [REDACTED] used",
+                "app password is [REDACTED]",
             ),
             // 間の言葉の`pass`を1組目と数えても、6組とも伏せる（6回目）
             (
                 "password failed; pass abcd EFGH ijkl MNOP qrst UVWX used",
-                "[REDACTED] used",
+                "password failed; [REDACTED]",
+            ),
+            // 1行に2つ（PR #925の7回目）
+            (
+                "password abcd EFGH ijkl MNOP qrst UVWX pass zzzz YYYY xxxx WWWW vvvv UUUU",
+                "password [REDACTED]",
             ),
             (
                 "dsn mysql://user:p@ss@w0rd@host/db",
@@ -473,6 +460,7 @@ mod tests {
                 "dTpw",
                 "w0rd",
                 "UVWX",
+                "UUUU",
             ] {
                 assert!(!text.contains(secret), "{line} -> {text}");
             }
