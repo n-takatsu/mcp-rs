@@ -1096,7 +1096,7 @@ impl Setup<'_> {
                     None => break url,
                 },
                 None => self.io.say(
-                    "Enter a URL that starts with https:// (mcp-rs connects to WordPress over HTTPS only).",
+                    "Enter a URL that starts with https:// (mcp-rs connects to WordPress over HTTPS only, and over http:// only to a site on this machine, such as http://localhost:8888).",
                 ),
             }
         };
@@ -2462,8 +2462,11 @@ fn normalize_site_url(input: &str) -> Option<String> {
     if url_has_credentials(url) {
         return None;
     }
-    // ハンドラーと同じく、小文字の`https://`だけを受け付ける
-    url.starts_with("https://").then(|| url.to_string())
+    // ハンドラーと同じく、小文字の`https://`だけを受け付ける。手元の機械の
+    // 使い捨てのサイトは、`http://`も受け付ける（#839）
+    (url.starts_with("https://")
+        || (url.starts_with("http://") && crate::security::keyring_store::is_local_http_url(url)))
+    .then(|| url.to_string())
 }
 
 /// 資格情報の名前の既定（サイトのホスト名。既定でないポートがあれば付ける）
@@ -4839,6 +4842,12 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         // mcp-rsは、https://でしかWordPressにつながない（PR #583のレビュー）
         assert_eq!(normalize_site_url("http://example.com"), None);
         assert_eq!(normalize_site_url("HTTPS://example.com"), None);
+        // 手元の機械の使い捨てのサイトは、http://でもよい（#839）
+        assert_eq!(
+            normalize_site_url("http://localhost:8888/"),
+            Some("http://localhost:8888".to_string())
+        );
+        assert_eq!(normalize_site_url("http://192.168.0.2"), None);
         // ユーザー名・パスワードの入ったURLは、設定ファイルに書かない（#710）
         assert_eq!(normalize_site_url("https://admin:secret@example.com"), None);
         assert_eq!(normalize_site_url("https://admin@example.com"), None);

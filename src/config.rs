@@ -1431,6 +1431,12 @@ pub struct WordPressConfig {
     /// `[]`と書くと、そのサイトでは使わない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest_namespaces: Option<Vec<RestNamespaceConfig>>,
+    /// このサイトの`debug.log`の、mcp-rsが動く機械の上の場所（#839。例:
+    /// 使い捨ての環境の`wp-content`を写したフォルダの`debug.log`）。書くと
+    /// `get_debug_log`で末尾を読める。省略（既定）なら読まない。サイトごとの
+    /// ものなので、`sites`では各サイトに書く
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_log: Option<String>,
     /// ツールの`site`の引数を省いたときに使うサイトの名前（#640）。
     /// `[handlers.wordpress]`にだけ書く。使うサイトが1つなら省ける
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1532,6 +1538,7 @@ impl fmt::Debug for WordPressConfig {
             .field("post_types", &self.post_types)
             .field("abilities", &self.abilities)
             .field("rest_namespaces", &self.rest_namespaces)
+            .field("debug_log", &self.debug_log)
             .field("default_site", &self.default_site)
             .field("sites", &self.sites)
             .finish()
@@ -1591,6 +1598,7 @@ impl WordPressConfig {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         })
@@ -1740,6 +1748,7 @@ impl WordPressConfig {
                 "encrypted_credentials",
                 self.encrypted_credentials.is_some(),
             ),
+            ("debug_log", self.debug_log.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
@@ -2139,6 +2148,7 @@ fn apply_wordpress_env_overrides(
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                debug_log: None,
                 default_site: None,
                 sites: Default::default(),
             });
@@ -2828,6 +2838,7 @@ impl McpConfig {
                     post_types: None,
                     abilities: None,
                     rest_namespaces: None,
+                    debug_log: None,
                     default_site: None,
                     sites: Default::default(),
                 }),
@@ -4519,6 +4530,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4568,6 +4580,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         });
@@ -4605,6 +4618,7 @@ mod additional_tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                debug_log: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -4625,6 +4639,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4646,6 +4661,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4680,6 +4696,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4724,6 +4741,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4753,6 +4771,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4778,6 +4797,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4804,6 +4824,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };

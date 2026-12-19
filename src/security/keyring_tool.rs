@@ -195,12 +195,14 @@ fn check_input(
     // 入力は文に入れない。2行の形のまま渡すと、1行目はユーザー名で、
     // 取り違えるとパスワードが表示される（PR #551のレビュー）
     // WordPressのハンドラーは`https://`のサイトしか使わないので、`http://`は
-    // 登録しない（#724。以前は登録でき、使えなかった）
+    // 登録しない（#724。以前は登録でき、使えなかった）。手元の機械の
+    // 使い捨てのサイトは、`http://`も使う（#839）
     if super::keyring_store::site_origin(&site_url).is_none()
-        || !site_url.trim().starts_with("https://")
+        || !(site_url.trim().starts_with("https://")
+            || super::keyring_store::is_local_http_url(&site_url))
     {
         return Err(
-            "the first line (the site URL) is not a URL starting with https:// (mcp-rs connects to WordPress over HTTPS only). Provide three lines: site URL, username, Application Password"
+            "the first line (the site URL) is not a URL starting with https:// (mcp-rs connects to WordPress over HTTPS only, and over http:// only to a site on this machine, such as http://localhost:8888). Provide three lines: site URL, username, Application Password"
                 .into(),
         );
     }
@@ -289,6 +291,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("https://"), "{err}");
+        // 手元の機械の使い捨てのサイトは、http://でもよい（#839）
+        let parsed = read_lines("http://localhost:8888\neditor\npw\n".as_bytes()).unwrap();
+        assert_eq!(parsed.site_url, "http://localhost:8888");
     }
 
     /// 表示する設定の例は、TOMLの文字列として読める（#724）

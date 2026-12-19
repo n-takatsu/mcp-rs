@@ -108,6 +108,7 @@ async fn test_nonexistent_host_http() {
         post_types: None,
         abilities: None,
         rest_namespaces: None,
+        debug_log: None,
         default_site: None,
         sites: Default::default(),
     };
@@ -163,6 +164,7 @@ async fn test_invalid_url_http() {
         post_types: None,
         abilities: None,
         rest_namespaces: None,
+        debug_log: None,
         default_site: None,
         sites: Default::default(),
     };
