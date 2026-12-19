@@ -85,9 +85,11 @@ static APP_PASSWORD_RE: LazyLock<Regex> =
 
 /// `password`・`pass`等の名前の後（20文字まで。`password is ...`等）の
 /// アプリケーションパスワード。英字だけのものも伏せる（名前の`pass`を1組目と
-/// 数えないよう、名前から探す。PR #925の4回目・5回目のレビュー）
+/// 数えないよう、名前から探す。PR #925の4回目・5回目のレビュー）。間の言葉に
+/// `pass`があると、それを1組目と数えるので、そのときは7組目まで伏せる
+/// （PR #925の6回目のレビュー）
 static LABELED_APP_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(pass[a-z_]*\b[^\n]{0,20}?[^a-z0-9\n])[a-z0-9]{4}(?: [a-z0-9]{4}){5}\b")
+    Regex::new(r"(?i)(pass[a-z_]*\b[^\n]{0,20}?[^a-z0-9\n])([a-z0-9]{4}(?: [a-z0-9]{4}){5,6})\b")
         .expect("valid regex")
 });
 
@@ -154,7 +156,17 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     // アプリケーションパスワードもある。PR #925の3回目のレビュー）
     if LABELED_APP_PASSWORD_RE.is_match(&text) {
         text = LABELED_APP_PASSWORD_RE
-            .replace_all(&text, "${1}[REDACTED]")
+            .replace_all(&text, |caps: &regex::Captures| {
+                let value = &caps[2];
+                // 7組あるのは、1組目が間の言葉の`pass`のときだけ伏せる。
+                // ほかは、6組の後のふつうの語（`used`等）を残す
+                let groups: Vec<&str> = value.split(' ').collect();
+                if groups.len() == 7 && !groups[0].eq_ignore_ascii_case("pass") {
+                    format!("{}{REDACTED} {}", &caps[1], groups[6])
+                } else {
+                    format!("{}{REDACTED}", &caps[1])
+                }
+            })
             .into_owned();
         redacted = true;
     }
@@ -427,6 +439,11 @@ mod tests {
                 "app password is abcd EFGH ijkl MNOP qrst UVWX used",
                 "app password is [REDACTED] used",
             ),
+            // 間の言葉の`pass`を1組目と数えても、6組とも伏せる（6回目）
+            (
+                "password failed; pass abcd EFGH ijkl MNOP qrst UVWX used",
+                "[REDACTED] used",
+            ),
             (
                 "dsn mysql://user:p@ss@w0rd@host/db",
                 "mysql://[REDACTED]@host/db",
@@ -448,7 +465,15 @@ mod tests {
             let (text, redacted) = redact_line(line);
             assert!(redacted, "{line}");
             assert!(text.contains(expected), "{line} -> {text}");
-            for secret in ["bravo", "sid=secret", "MNOP", "hunter2", "dTpw", "w0rd"] {
+            for secret in [
+                "bravo",
+                "sid=secret",
+                "MNOP",
+                "hunter2",
+                "dTpw",
+                "w0rd",
+                "UVWX",
+            ] {
                 assert!(!text.contains(secret), "{line} -> {text}");
             }
         }
