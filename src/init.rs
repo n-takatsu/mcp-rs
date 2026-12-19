@@ -2464,6 +2464,11 @@ fn normalize_site_url(input: &str) -> Option<String> {
     }
     // ハンドラーと同じく、小文字の`https://`だけを受け付ける。手元の機械の
     // 使い捨てのサイトは、`http://`も受け付ける（#839）
+    // `?`・`#`の付いたURLは、ハンドラーが断るので、ここで聞き直す
+    // （PR #925のレビュー）
+    if url.contains(['?', '#']) {
+        return None;
+    }
     (url.starts_with("https://")
         || (url.starts_with("http://") && crate::security::keyring_store::is_local_http_url(url)))
     .then(|| url.to_string())
@@ -2960,6 +2965,12 @@ fn add_first_site_toml(text: &str, url: &str, entry: &str) -> Result<String, Str
         // （`timeout_seconds`等）は残す（PR #778のレビュー）
         for key in ["username", "password", "encrypted_credentials"] {
             wordpress.remove(key);
+        }
+        // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない
+        // （新しいサイトのログとして、前のサイトのログを返すため。PR #925の
+        // レビュー）
+        if wordpress.get("url").and_then(toml_edit::Item::as_str) != Some(url) {
+            wordpress.remove("debug_log");
         }
         wordpress.insert("enabled", toml_edit::value(true));
         wordpress.insert("url", toml_edit::value(url));
@@ -3952,6 +3963,10 @@ fn carry_over_toml(
             for key in WORDPRESS_CREDENTIAL_KEYS {
                 wordpress.remove(key);
             }
+            // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない
+            if wordpress.get("url").and_then(toml::Value::as_str) != Some(url) {
+                wordpress.remove("debug_log");
+            }
             wordpress.insert("enabled".to_string(), toml::Value::Boolean(true));
             wordpress.insert("url".to_string(), toml::Value::String(url.to_string()));
             wordpress.insert(
@@ -4849,6 +4864,9 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
             Some("http://localhost:8888".to_string())
         );
         assert_eq!(normalize_site_url("http://192.168.0.2"), None);
+        // `?`・`#`の付いたURLは、聞き直す（PR #925のレビュー）
+        assert_eq!(normalize_site_url("http://localhost:8888/?p=1"), None);
+        assert_eq!(normalize_site_url("https://example.com/#top"), None);
         // ユーザー名・パスワードの入ったURLは、設定ファイルに書かない（#710）
         assert_eq!(normalize_site_url("https://admin:secret@example.com"), None);
         assert_eq!(normalize_site_url("https://admin@example.com"), None);
@@ -6445,6 +6463,16 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         let new_text =
             add_first_site_toml(&config_toml(None), "https://example.com", "example.com").unwrap();
         assert!(new_text.contains("mcp-rs wordpress-keyring show example.com"));
+        // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない。
+        // 同じサイトなら残す（PR #925のレビュー）
+        let text = "[transport]\n[server]\n\n[handlers.wordpress]\nenabled = false\nurl = \"http://localhost:8888\"\ndebug_log = \"C:/wp/debug.log\"\n";
+        for (url, kept) in [
+            ("https://example.com", false),
+            ("http://localhost:8888", true),
+        ] {
+            let new_text = add_first_site_toml(text, url, "example.com").unwrap();
+            assert_eq!(new_text.contains("debug_log"), kept, "{url}: {new_text}");
+        }
     }
 
     /// `default_site`が無ければ、足す前に使っていた（有効な最初の）サイトを

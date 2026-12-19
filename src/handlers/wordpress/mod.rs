@@ -508,12 +508,20 @@ impl WordPressHandler {
         // タイムアウト設定付きのHTTPクライアントを作成
         let timeout_secs = config.timeout_seconds.unwrap_or(30);
         let builder = || {
-            Client::builder()
+            let builder = Client::builder()
                 .timeout(Duration::from_secs(timeout_secs)) // 設定可能なタイムアウト
                 .connect_timeout(Duration::from_secs(10)) // 接続タイムアウト: 10秒
                 .user_agent("mcp-rs/1.0") // User-Agentを設定
                 .https_only(!local) // HTTPS強制（手元の機械のサイトを除く）
-                .min_tls_version(reqwest::tls::Version::TLS_1_2) // TLS 1.2以上を要求
+                .min_tls_version(reqwest::tls::Version::TLS_1_2); // TLS 1.2以上を要求
+                                                                  // 手元の機械のサイトには、プロキシ（環境変数の`HTTP_PROXY`等）を
+                                                                  // 通さない。通すと、資格情報が`http://`のまま機械の外へ出る
+                                                                  // （PR #925のレビュー）
+            if local {
+                builder.no_proxy()
+            } else {
+                builder
+            }
         };
         // 手元の機械のサイトからは、機械の外へ転送されない（資格情報を
         // `http://`で外へ送らない。#839）

@@ -28,20 +28,26 @@ const MAX_FILTER_CHARS: usize = 200;
 /// 伏せた部分に入れる文字列
 const REDACTED: &str = "[REDACTED]";
 
+/// 引用符で囲んだ値。`\"`等のエスケープを含めて、閉じる引用符まで。閉じる
+/// 引用符が無ければ（切れた最後の行等）、行の終わりまで
+const QUOTED: &str = r#""(?:[^"\\]|\\.)*(?:"|\\?$)|'(?:[^'\\]|\\.)*(?:'|\\?$)"#;
+
 /// `define( 'DB_PASSWORD', '...' )`等、PHPの定数の値
 static DEFINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(define\s*\(\s*['"][a-z0-9_]*(?:password|passwd|secret|token|key|salt)[a-z0-9_]*['"]\s*,\s*)(?:'[^']*'|"[^"]*")"#)
-        .expect("valid regex")
+    Regex::new(&format!(
+        r#"(?i)(define\s*\(\s*['"][a-z0-9_]*(?:password|passwd|secret|token|key|salt)[a-z0-9_]*['"]\s*,\s*)(?:{QUOTED})"#
+    ))
+    .expect("valid regex")
 });
 
 /// `password=...`・`'api_key' => '...'`・`token: ...`等、名前の付いた値。
 /// 名前に`password`等を含むもの（`DB_PASSWORD`・`user_pass`は含む。
 /// `passed`・`bypass`は含まない）。引用符で囲んだ値は、空白を含めて全体を
-/// 伏せる。伏せた後の`[REDACTED]`には、もう一致しない（値は`[`で始まらない）
+/// 伏せる
 static KEY_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)((?:^|[^a-z0-9_])[a-z0-9_\-]*(?:password|passwd|pwd|secret|token|api_?key|auth_?key|access_?key|private_?key|_pass|nonce|salt|cookie|authorization|session_?id)[a-z0-9_\-]*['"\]]*\s*(?:=>|=|:)\s*)("[^"]*"|'[^']*'|[^\s'",;&)\]\[]+)"#,
-    )
+    Regex::new(&format!(
+        r#"(?i)((?:^|[^a-z0-9_])[a-z0-9_\-]*(?:password|passwd|pwd|secret|token|api_?key|auth_?key|access_?key|private_?key|_pass|nonce|salt|cookie|authorization|session_?id)[a-z0-9_\-]*['"\]]*\s*(?:=>|=|:)\s*)({QUOTED}|[^\s'",;&)]+)"#
+    ))
     .expect("valid regex")
 });
 
@@ -156,17 +162,21 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     apply(&JWT_RE, REDACTED);
     apply(&COOKIE_HEADER_RE, "${1}[REDACTED]");
     apply(&EMAIL_RE, "[EMAIL]");
-    // 引用符で囲んだ値は、引用符を残す
-    if KEY_VALUE_RE.is_match(&text) {
-        text = KEY_VALUE_RE
-            .replace_all(&text, |caps: &regex::Captures| {
-                let quote = match caps[2].chars().next() {
-                    Some(q @ ('"' | '\'')) => q.to_string(),
-                    _ => String::new(),
-                };
-                format!("{}{quote}{REDACTED}{quote}", &caps[1])
-            })
-            .into_owned();
+    // 引用符で囲んだ値は、引用符を残す。伏せた後の`[REDACTED]`・`[EMAIL]`は
+    // そのまま（`[`で始まる値も伏せるので、伏せた印とだけ見分ける）
+    let replaced = KEY_VALUE_RE.replace_all(&text, |caps: &regex::Captures| {
+        let value = &caps[2];
+        if value == REDACTED || value == "[EMAIL]" {
+            return caps[0].to_string();
+        }
+        let quote = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => q.to_string(),
+            _ => String::new(),
+        };
+        format!("{}{quote}{REDACTED}{quote}", &caps[1])
+    });
+    if replaced != text {
+        text = replaced.into_owned();
         redacted = true;
     }
     (text, redacted)
@@ -176,6 +186,17 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
 /// 最初の切れた行を除く（読み始めの直前が改行なら、最初の行は欠けていない）。
 /// ファイルが無ければ`None`
 fn read_tail(path: &Path) -> std::io::Result<Option<(Vec<String>, u64)>> {
+    // ふつうのファイルでなければ（FIFO等）、開かない。開くと、書く側が
+    // 来るまで止まり、スレッドを占め続ける（PR #925のレビュー）
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        _ => {}
+    }
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -356,12 +377,28 @@ mod tests {
                 "password=abcd EFGH 1234 ijkl MNOP 5678 end",
                 "password=[REDACTED] end",
             ),
+            // `[`を含む値、エスケープした引用符、閉じる引用符の無い値
+            // （PR #925の2回目のレビュー）
+            ("login password=[hunter2] x", "password=[REDACTED] x"),
+            ("login password=alpha[bravo x", "password=[REDACTED] x"),
+            (
+                "{\"password\": \"ab\\\"bravo\", \"ok\": 1}",
+                "\"password\": \"[REDACTED]\", \"ok\": 1",
+            ),
+            (
+                "{\"password\": \"hunter2bravo",
+                "\"password\": \"[REDACTED]\"",
+            ),
+            (
+                "define('DB_PASSWORD', 'ab\\'bravo');",
+                "define('DB_PASSWORD', '[REDACTED]');",
+            ),
         ];
         for (line, expected) in cases {
             let (text, redacted) = redact_line(line);
             assert!(redacted, "{line}");
             assert!(text.contains(expected), "{line} -> {text}");
-            for secret in ["bravo", "sid=secret", "MNOP"] {
+            for secret in ["bravo", "sid=secret", "MNOP", "hunter2"] {
                 assert!(!text.contains(secret), "{line} -> {text}");
             }
         }
@@ -466,6 +503,19 @@ mod tests {
         std::fs::write(&path, format!("token=123456\n{long}\n")).unwrap();
         let text = read_log(&handler, serde_json::json!({ "contains": "token=123" })).await;
         assert!(text.contains("No lines."), "{text}");
+        let text = read_log(&handler, serde_json::json!({ "contains": "DB_PASSWORD" })).await;
+        assert!(
+            text.contains("'[REDACTED]'") && !text.contains("sss"),
+            "{text}"
+        );
+
+        // ふつうのファイルでなければ、読まない
+        handler.debug_log = Some(dir.path().to_path_buf());
+        let error = call_tool_with(&handler, DEBUG_LOG_TOOL_NAME, serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Could not read"), "{error}");
+        handler.debug_log = Some(path.clone());
         let text = read_log(&handler, serde_json::json!({ "contains": "DB_PASSWORD" })).await;
         assert!(
             text.contains("'[REDACTED]'") && !text.contains("sss"),
