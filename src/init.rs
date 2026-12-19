@@ -2969,7 +2969,11 @@ fn add_first_site_toml(text: &str, url: &str, entry: &str) -> Result<String, Str
         // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない
         // （新しいサイトのログとして、前のサイトのログを返すため。PR #925の
         // レビュー）
-        if wordpress.get("url").and_then(toml_edit::Item::as_str) != Some(url) {
+        if !wordpress
+            .get("url")
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|old| crate::handlers::wordpress_sites::same_site(old, url))
+        {
             wordpress.remove("debug_log");
         }
         wordpress.insert("enabled", toml_edit::value(true));
@@ -3964,7 +3968,11 @@ fn carry_over_toml(
                 wordpress.remove(key);
             }
             // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない
-            if wordpress.get("url").and_then(toml::Value::as_str) != Some(url) {
+            if !wordpress
+                .get("url")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|old| crate::handlers::wordpress_sites::same_site(old, url))
+            {
                 wordpress.remove("debug_log");
             }
             wordpress.insert("enabled".to_string(), toml::Value::Boolean(true));
@@ -6465,7 +6473,7 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         assert!(new_text.contains("mcp-rs wordpress-keyring show example.com"));
         // 別のサイトに替えるときは、前のサイトの`debug_log`を残さない。
         // 同じサイトなら残す（PR #925のレビュー）
-        let text = "[transport]\n[server]\n\n[handlers.wordpress]\nenabled = false\nurl = \"http://localhost:8888\"\ndebug_log = \"C:/wp/debug.log\"\n";
+        let text = "[transport]\n[server]\n\n[handlers.wordpress]\nenabled = false\nurl = \"http://localhost:8888/\"\ndebug_log = \"C:/wp/debug.log\"\n";
         for (url, kept) in [
             ("https://example.com", false),
             ("http://localhost:8888", true),

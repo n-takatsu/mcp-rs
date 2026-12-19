@@ -351,7 +351,7 @@ fn merge_rest_namespaces(tool: &mut Tool, per_site: &[(&str, &Tool)]) {
 
 /// 2つのURLが、同じWordPressのサイトか（スキーム・ホスト・ポートと、末尾の
 /// `/`を除いたパスで比べる。同じホストの別のフォルダーのサイトは、別のサイト）
-fn same_site(a: &str, b: &str) -> bool {
+pub(crate) fn same_site(a: &str, b: &str) -> bool {
     let key = |url: &str| {
         url::Url::parse(url)
             .ok()

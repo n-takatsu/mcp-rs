@@ -51,6 +51,13 @@ static KEY_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
+/// `Authorization:`・`Proxy-Authorization:`の見出し。`Basic`の短い値や、
+/// `Digest`の`response=`等が残らないよう、行の終わりまで伏せる
+/// （PR #925の3回目のレビュー）
+static AUTHORIZATION_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b((?:proxy-)?authorization\s*:\s*)\S.*$").expect("valid regex")
+});
+
 /// `Cookie:`・`Set-Cookie:`の見出し。`;`で区切った値がいくつも続くので、
 /// 行の終わりまで伏せる
 static COOKIE_HEADER_RE: LazyLock<Regex> =
@@ -135,11 +142,17 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     let mut redacted = false;
     // アプリケーションパスワードは、`password=`等の置き換えで組が分かれる
     // 前に伏せる。ふつうの英単語の並び（`this text that will have some`）は
-    // 伏せない。アプリケーションパスワードは、数字と英字が混ざる
+    // 伏せない。数字と英字が混ざるか、直前に`pass`（`password`等）があれば
+    // 伏せる（英字だけのアプリケーションパスワードもある。PR #925の3回目の
+    // レビュー）
     let replaced = APP_PASSWORD_RE.replace_all(&text, |caps: &regex::Captures| {
         let found = &caps[0];
-        if found.chars().any(|c| c.is_ascii_digit())
-            && found.chars().any(|c| c.is_ascii_alphabetic())
+        let start = caps.get(0).map_or(0, |m| m.start());
+        let before: String = line[..start].chars().rev().take(40).collect();
+        let after_pass = before.to_lowercase().contains("ssap");
+        if after_pass
+            || (found.chars().any(|c| c.is_ascii_digit())
+                && found.chars().any(|c| c.is_ascii_alphabetic()))
         {
             REDACTED.to_string()
         } else {
@@ -158,6 +171,7 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     };
     apply(&DEFINE_RE, "${1}'[REDACTED]'");
     apply(&URL_USERINFO_RE, "${1}[REDACTED]@");
+    apply(&AUTHORIZATION_HEADER_RE, "${1}[REDACTED]");
     apply(&AUTH_SCHEME_RE, "${1} [REDACTED]");
     apply(&JWT_RE, REDACTED);
     apply(&COOKIE_HEADER_RE, "${1}[REDACTED]");
@@ -381,6 +395,17 @@ mod tests {
             // （PR #925の2回目のレビュー）
             ("login password=[hunter2] x", "password=[REDACTED] x"),
             ("login password=alpha[bravo x", "password=[REDACTED] x"),
+            // `Authorization:`の短い値・`Digest`の`response=`、英字だけの
+            // アプリケーションパスワード（PR #925の3回目のレビュー）
+            ("Authorization: Basic dTpw", "Authorization: [REDACTED]"),
+            (
+                "Authorization: Digest username=\"editor\", response=\"0123bravo\"",
+                "Authorization: [REDACTED]",
+            ),
+            (
+                "app password abcd EFGH ijkl MNOP qrst UVWX used",
+                "app password [REDACTED] used",
+            ),
             (
                 "{\"password\": \"ab\\\"bravo\", \"ok\": 1}",
                 "\"password\": \"[REDACTED]\", \"ok\": 1",
@@ -398,7 +423,7 @@ mod tests {
             let (text, redacted) = redact_line(line);
             assert!(redacted, "{line}");
             assert!(text.contains(expected), "{line} -> {text}");
-            for secret in ["bravo", "sid=secret", "MNOP", "hunter2"] {
+            for secret in ["bravo", "sid=secret", "MNOP", "hunter2", "dTpw"] {
                 assert!(!text.contains(secret), "{line} -> {text}");
             }
         }
