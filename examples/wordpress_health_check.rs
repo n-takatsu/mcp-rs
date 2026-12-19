@@ -22,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         post_types: None,
         abilities: None,
         rest_namespaces: None,
+        debug_log: None,
         default_site: None,
         sites: Default::default(),
     };

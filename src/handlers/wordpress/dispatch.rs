@@ -433,6 +433,14 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            debug_log::DEBUG_LOG_TOOL_NAME => {
+                let args = params.arguments.unwrap_or_default();
+                let text = self.get_debug_log_text(&args).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "get_post_markdown" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = positive_id_arg(&args, "post_id")?
