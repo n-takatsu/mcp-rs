@@ -354,7 +354,7 @@ impl WordPressHandler {
         };
         if !unsafe_posts.is_empty() {
             text.push_str(&format!(
-                "\nNot replaceable, because the change would break the editor blocks (for example, text inside a block's settings): {}. Change them one by one with get_post_blocks and update_post_block.",
+                "\nNot replaceable, because the change would break the editor blocks (for example, text inside a block's settings): {}. Change them one by one with get_post (format 'blocks') and update_post_block.",
                 ids(&unsafe_posts)
             ));
         }

@@ -409,8 +409,8 @@ mod tests {
         let handler = handler_for_local_server(base_url);
         let plugins = call_tool_with(
             &handler,
-            "get_plugins",
-            serde_json::json!({"status": "active"}),
+            "get_site_info",
+            serde_json::json!({"type": "plugins", "status": "active"}),
         )
         .await
         .unwrap();
@@ -419,9 +419,13 @@ mod tests {
         assert!(text.contains("\"plugin\": \"seo-by-rank-math/rank-math\""));
         assert!(text.contains("\"description\": \"SEO plugin\""), "{text}");
 
-        let themes = call_tool_with(&handler, "get_themes", serde_json::json!({}))
-            .await
-            .unwrap();
+        let themes = call_tool_with(
+            &handler,
+            "get_site_info",
+            serde_json::json!({"type": "themes"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&themes);
         assert!(text.starts_with("Found 1 themes (status"), "{text}");
         assert!(
@@ -432,8 +436,8 @@ mod tests {
 
         let error = call_tool_with(
             &handler,
-            "get_plugins",
-            serde_json::json!({"status": "all"}),
+            "get_site_info",
+            serde_json::json!({"type": "plugins", "status": "all"}),
         )
         .await
         .unwrap_err();
@@ -465,18 +469,26 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base_url);
-        let error = call_tool_with(&handler, "get_plugins", serde_json::json!({}))
-            .await
-            .unwrap_err();
+        let error = call_tool_with(
+            &handler,
+            "get_site_info",
+            serde_json::json!({"type": "plugins"}),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("needs the activate_plugins capability"),
             "{error}"
         );
-        let themes = call_tool_with(&handler, "get_themes", serde_json::json!({}))
-            .await
-            .unwrap();
+        let themes = call_tool_with(
+            &handler,
+            "get_site_info",
+            serde_json::json!({"type": "themes"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&themes);
         assert!(text.contains("only the active theme"), "{text}");
         assert!(!text.contains("parent_theme"), "{text}");

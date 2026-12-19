@@ -30,7 +30,7 @@ const HEALTH_DESCRIPTION_CHARS: usize = 400;
 pub(super) const MAX_UNUSED_MEDIA_LISTED: usize = 200;
 
 /// 使われていないメディアを探すときに、あわせて見ないもの（結果に書く）
-const UNUSED_MEDIA_NOTE: &str = "These are candidates only. mcp-rs did not look at widgets, the theme's header and background images, menus, custom fields, or data that plugins keep (such as product galleries), and it cannot see other sites that link to a file. Check each one before deleting it: delete_media deletes a file permanently (the media library has no trash).";
+const UNUSED_MEDIA_NOTE: &str = "These are candidates only. mcp-rs did not look at widgets, the theme's header and background images, menus, custom fields, or data that plugins keep (such as product galleries), and it cannot see other sites that link to a file. Check each one before deleting it: delete_item with type 'media' deletes a file permanently (the media library has no trash).";
 
 /// 同期パターンの中の同期パターンを、何段まで展開するか
 const MAX_PATTERN_DEPTH: usize = 3;
@@ -381,7 +381,7 @@ impl WordPressHandler {
                 Err(error) if endpoint == "posts" || endpoint == "pages" => {
                     if is_edit_context_denied(&error) {
                         return Err(McpError::ExternalApi(format!(
-                            "{error}. get_unused_media reads every post, including drafts, so it needs credentials that may edit others' posts (Editor or Administrator)"
+                            "{error}. get_media with unused reads every post, including drafts, so it needs credentials that may edit others' posts (Editor or Administrator)"
                         )));
                     }
                     return Err(error);
@@ -542,7 +542,7 @@ impl WordPressHandler {
             .is_some_and(|c| c.protected && c.raw.is_none())
         {
             return Err(McpError::ExternalApi(
-                "This post is password-protected, and WordPress hid its content: get_post_markdown needs credentials that may edit it".to_string(),
+                "This post is password-protected, and WordPress hid its content: get_post with format 'markdown' needs credentials that may edit it".to_string(),
             ));
         }
         let body = match post.content.as_ref() {
@@ -950,9 +950,13 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_site_health", serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = call_tool_with(
+            &handler,
+            "check_site",
+            serde_json::json!({"check": "site_health"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&result);
         assert!(
             text.starts_with("Site Health: 1 critical, 1 recommended, 1 good"),
@@ -992,9 +996,13 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let error = call_tool_with(&handler, "get_site_health", serde_json::json!({}))
-            .await
-            .unwrap_err();
+        let error = call_tool_with(
+            &handler,
+            "check_site",
+            serde_json::json!({"check": "site_health"}),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.to_string().contains("view_site_health_checks"),
             "{error}"
@@ -1009,10 +1017,14 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let error = call_tool_with(&handler, "get_site_health", serde_json::json!({}))
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = call_tool_with(
+            &handler,
+            "check_site",
+            serde_json::json!({"check": "site_health"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("No Site Health check could be run: background-updates:"),
             "{error}"
@@ -1028,9 +1040,13 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_users", serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = call_tool_with(
+            &handler,
+            "get_site_info",
+            serde_json::json!({"type": "users"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&result);
         assert!(text.starts_with("Found 1 users"), "{text}");
         assert!(text.contains("\"name\": \"Ann & Bob\""), "{text}");
@@ -1086,7 +1102,7 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_unused_media", serde_json::json!({}))
+        let result = call_tool_with(&handler, "get_media", serde_json::json!({"unused": true}))
             .await
             .unwrap();
         let text = tool_text(&result);
@@ -1099,7 +1115,7 @@ mod tests {
             assert!(!text.contains(used), "{used}: {text}");
         }
         assert!(
-            text.contains("delete_media deletes a file permanently"),
+            text.contains("delete_item with type 'media' deletes a file permanently"),
             "{text}"
         );
         assert!(
@@ -1122,7 +1138,7 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_unused_media", serde_json::json!({}))
+        let result = call_tool_with(&handler, "get_media", serde_json::json!({"unused": true}))
             .await
             .unwrap();
         let text = tool_text(&result);
@@ -1159,7 +1175,7 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_unused_media", serde_json::json!({}))
+        let result = call_tool_with(&handler, "get_media", serde_json::json!({"unused": true}))
             .await
             .unwrap();
         let text = tool_text(&result);
@@ -1273,8 +1289,8 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 7}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 7}),
         )
         .await
         .unwrap();
@@ -1286,8 +1302,8 @@ mod tests {
         // アイキャッチのURLが無ければ、IDを書く（PR #896のレビュー）
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 8}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 8}),
         )
         .await
         .unwrap();
@@ -1299,8 +1315,8 @@ mod tests {
 
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 11}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 11}),
         )
         .await
         .unwrap();
@@ -1316,8 +1332,8 @@ mod tests {
 
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 12}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 12}),
         )
         .await
         .unwrap();
@@ -1336,8 +1352,8 @@ mod tests {
         // 許していない投稿タイプは、読まずに断る
         let error = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 7, "post_type": "event"}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 7, "post_type": "event"}),
         )
         .await
         .unwrap_err();

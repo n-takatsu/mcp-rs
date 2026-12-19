@@ -69,6 +69,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ツールをどの項目も許していないときだけ警告する。新しいツールはできることが
   広いので、自動では読み替えない
 
+### Deprecated
+
+- WordPressの`wordpress_health_check`・`get_site_health`・`get_plugins`・
+  `get_themes`・`get_users`・`get_post_types`・`get_taxonomies`・
+  `get_post_markdown`・`get_post_blocks`・`check_social_preview`・
+  `check_post_structure`・`get_revision`・`compare_revisions`・
+  `get_media_item`・`get_unused_media`・`get_menu_items`・`delete_post`・
+  `delete_comment`・`delete_media`・`delete_term`・`delete_menu_item`（#926）。
+  下の「Changed」のとおり、ほかのツールにまとめた。ツールの一覧には出さないが、
+  この版のあいだは前の版の引数で受け付け、代わりのツールとして動かし、結果に
+  次の版でなくなることと使い方を書き添える。#795・#876のときと同じ扱い:
+  - APIキー・アクセストークンの`tools`は、古い名前で判定する（新しい名前だけを
+    書いたキーでは、古い名前は使えない）。古い名前だけを許したキーでは、
+    その名前のツールにできたことだけができる（`delete_post`だけを許したキーで、
+    メディアは消せない）。前の版に無かった引数は使わず、前の版が決めていた
+    対象（`type`・`format`等）は、渡された値より先に使う
+  - 前の版で必須だった引数（`get_media_item`の`media_id`等）が無ければ、
+    一覧を返す等の別の動きにせず、前の版と同じく断る
+  - 監査ログには、呼ばれた名前（古い名前）で記録する
+  - `mcp-rs check`が、`tools`・`scope_tools`に残った古い名前を、代わりの名前と
+    合わせて警告する。クライアントはツールの一覧で古い名前を見られないので、
+    新しい名前に替える
+  - ライブラリとして使う場合: トレイト`McpHandler`に`renamed_tool`（一覧に
+    出さなくなった名前から、代わりのツールの名前）を戻した。#914で`removed_tool`に
+    替えたものと、両方がある
+
 ### Removed
 
 - **WordPressの古いツール名16個をなくした**（#914。互換性の無い変更）:
@@ -88,6 +114,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **WordPressの読み取りのツールと削除のツールをまとめ、ツールを58個から
+  41個にした**（#926。WordPressのツールは57個から40個。一覧に出る名前が
+  変わるので、互換性の無い変更。古い名前は、この版のあいだ受け付ける。上の
+  「Deprecated」）。Glamaの評価で、ツールの数が、AIが選び分けられる数を超えて
+  いると指摘されたことへの対応。読み取りは読み取りと、削除は削除とだけ
+  まとめたので、読み取り専用の印（`readOnlyHint`）・`tools`の`@read_only`・
+  実行の前のクライアントの確認は、これまでどおりに働く
+  - `check_site`（新しいツール）: `check`が`connection`なら接続の確かめ
+    （これまでの`wordpress_health_check`）、`site_health`ならサイトヘルスの検査
+    （`get_site_health`）
+  - `get_site_info`（新しいツール）: `type`で、プラグイン（`plugins`）・テーマ
+    （`themes`）・投稿者（`users`）・投稿タイプ（`post_types`）・タクソノミー
+    （`taxonomies`）の一覧を選ぶ
+  - `get_post`: `format`に、`markdown`（これまでの`get_post_markdown`）と
+    `blocks`（`get_post_blocks`。`block`で1つのブロック）を足した
+  - `check_post`（新しいツール）: `check`が`structure`なら見出し・リンク・画像
+    （これまでの`check_post_structure`）、`social_preview`ならSNSでの見え方
+    （`check_social_preview`）
+  - `get_revisions`: `revision_id`で1つのリビジョンを読み（これまでの
+    `get_revision`）、`from_revision_id`（と`to_revision_id`）で差分を返す
+    （`compare_revisions`）。両方は渡せない
+  - `get_media`: `media_id`で1つのファイルを読み（これまでの`get_media_item`）、
+    `unused`で使われていないメディアの候補を並べる（`get_unused_media`）。
+    `media_id`・`missing_alt`・`unused`は、いっしょに渡せない
+  - `get_menus`: `menu_id`で、そのメニューの項目を並べる（これまでの
+    `get_menu_items`）
+  - `delete_item`（新しいツール）: `type`（`post`・`comment`・`media`・`term`・
+    `menu_item`）と`id`で、1つを消す。`post_type`は`type`が`post`のとき、
+    `taxonomy`は`term`のときだけ使う。これまでの`delete_post`・
+    `delete_comment`・`delete_media`・`delete_term`・`delete_menu_item`
+  - 監査ログ: `delete_item`の記録には、`target_id`のほかに`target_type`
+    （消したものの種類）を付ける
+  - ツールの説明・エラーの文・プロンプト（`review_post_seo`・`announce_post`）に
+    出てくるツール名を、新しい名前にした
+- 互換性: プロンプト`announce_post`が使うツールを、`check_social_preview`から
+  `check_post`にした。HTTPモードで、APIキー・アクセストークンの`tools`に
+  `check_social_preview`だけを書いていると、このプロンプトは一覧に出ない。
+  `check_post`を足す（#926）
+- 互換性: リソース`wordpress://media/{id}`は、`get_media`を許したキーで読める
+  （これまでは`get_media_item`）。`get_media_item`だけを書いたキーでは、古い
+  名前のツールは使えるが、このリソースは読めなくなる。`get_media`を足す（#926）
+- 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に新しい名前を書くと、
+  そのツールにできることは全部できる（#926）。`delete_item`は、投稿・コメント・
+  メディア・項目・メニューの項目のどれも消せる。`get_site_info`は、プラグインの
+  一覧も投稿者の一覧も読める。前の版から名前の変わらない`get_post`・
+  `get_revisions`・`get_media`・`get_menus`を許していたキーは、まとめた分
+  （Markdownとブロックの一覧、リビジョンの本文と差分、1つのファイルと
+  使われていないメディア、メニューの項目）も読めるようになる。投稿だけを
+  消せるようにしたいときは、WordPressのユーザーの権限で絞る
+- なくしたツール`delete_category`・`delete_tag`を呼んだときのエラーが知らせる
+  代わりのツールを、`delete_term`から`delete_item`にした（#926）
 - `mcp-rs plugin add`（`plugin ui`の画面も）で、未検証のプラグインを足すかの
   確認の既定を「足さない」にした（#844。以前は「足す」）。`y`と答えたときだけ
   足す。`mcp-rs check`のプラグインの行は、ツールの数に加えて、動かし方・

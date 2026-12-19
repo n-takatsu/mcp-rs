@@ -207,7 +207,7 @@ pub(super) fn move_menu_item(
     if new_parent != 0 {
         if !items.iter().any(|item| item.id == new_parent) {
             return Err(McpError::InvalidParams(format!(
-                "parent {new_parent} is not an item of the same menu (see get_menu_items)"
+                "parent {new_parent} is not an item of the same menu (see get_menus with menu_id)"
             )));
         }
         if is_in_subtree(&children, id, new_parent) {
@@ -466,7 +466,7 @@ impl WordPressHandler {
                     "The menu's order was not changed".to_string()
                 } else {
                     format!(
-                        "The menu's order is now partly changed: {done} of {} changes were confirmed, and the rest were not tried. Check it with get_menu_items",
+                        "The menu's order is now partly changed: {done} of {} changes were confirmed, and the rest were not tried. Check it with get_menus (menu_id)",
                         changes.len()
                     )
                 };
@@ -486,7 +486,7 @@ impl WordPressHandler {
                 .await
             else {
                 return Err(McpError::ExternalApi(format!(
-                    "{STOPPED_BEFORE_LIMIT} {done} of {} changes to the menu's order were confirmed, whether menu item ID {id} was changed is not known ({STOPPED_WAITING}), and the rest were not tried. Check it with get_menu_items",
+                    "{STOPPED_BEFORE_LIMIT} {done} of {} changes to the menu's order were confirmed, whether menu item ID {id} was changed is not known ({STOPPED_WAITING}), and the rest were not tried. Check it with get_menus (menu_id)",
                     changes.len()
                 )));
             };
@@ -498,11 +498,11 @@ impl WordPressHandler {
                         "WordPress refused the change to menu item ID {id}, so the menu's order was not changed"
                     ),
                     (true, _) => format!(
-                        "The menu's order is now partly changed: {done} of {} changes were confirmed, and WordPress refused the one to menu item ID {id}. Check it with get_menu_items",
+                        "The menu's order is now partly changed: {done} of {} changes were confirmed, and WordPress refused the one to menu item ID {id}. Check it with get_menus (menu_id)",
                         changes.len()
                     ),
                     (false, _) => format!(
-                        "{done} of {} changes to the menu's order were confirmed, and whether menu item ID {id} was changed is not known. Check it with get_menu_items",
+                        "{done} of {} changes to the menu's order were confirmed, and whether menu item ID {id} was changed is not known. Check it with get_menus (menu_id)",
                         changes.len()
                     ),
                 };
@@ -551,7 +551,7 @@ impl WordPressHandler {
             })
             .unwrap_or_default();
         let mut text = format!(
-            "Found {} menus. Use get_menu_items with a menu's id for its items:\n{}\nThe theme's menu locations (menu_id 0: no menu shown there):\n{}",
+            "Found {} menus. Use get_menus with a menu's ID as menu_id for its items:\n{}\nThe theme's menu locations (menu_id 0: no menu shown there):\n{}",
             menus.len(),
             serde_json::to_string_pretty(&menus).unwrap_or_default(),
             serde_json::to_string_pretty(&locations).unwrap_or_default()
@@ -597,7 +597,7 @@ impl WordPressHandler {
                 Err(error) => format!("(could not list them: {error})"),
             };
             text.push_str(&format!(
-                "\nThe active theme is a block theme: its navigation is usually a Navigation block whose links are blocks in a navigation post (below), not these menus. To change one, add wp_navigation to post_types in the mcp-rs config, then use get_post_blocks and update_post_block with post_type 'wp_navigation':\n{list}"
+                "\nThe active theme is a block theme: its navigation is usually a Navigation block whose links are blocks in a navigation post (below), not these menus. To change one, add wp_navigation to post_types in the mcp-rs config, then use get_post with format 'blocks' and update_post_block with post_type 'wp_navigation':\n{list}"
             ));
         }
         Ok(text)
@@ -671,7 +671,7 @@ impl WordPressHandler {
                 && !self.allowed_post_types.iter().any(|t| t == post_type)
             {
                 return Err(McpError::InvalidParams(format!(
-                    "post_type '{post_type}' is not allowed: mcp-rs uses only post, page{}. To use it, add it to post_types in [handlers.wordpress] (see get_post_types)",
+                    "post_type '{post_type}' is not allowed: mcp-rs uses only post, page{}. To use it, add it to post_types in [handlers.wordpress] (see get_site_info with type 'post_types')",
                     self.allowed_post_types
                         .iter()
                         .map(|t| format!(", {t}"))
@@ -685,7 +685,7 @@ impl WordPressHandler {
         if let Some(parent) = parent.filter(|parent| *parent != 0) {
             if !items.iter().any(|item| item.id == parent) {
                 return Err(McpError::InvalidParams(format!(
-                    "parent {parent} is not an item of menu {menu_id} (see get_menu_items)"
+                    "parent {parent} is not an item of menu {menu_id} (see get_menus with menu_id)"
                 )));
             }
         }
@@ -728,7 +728,7 @@ impl WordPressHandler {
             };
             if let Err(error) = moved {
                 return Err(McpError::ExternalApi(format!(
-                    "Added menu item ID {} to menu {menu_id}, but could not move it to position {}: {error}. Do not add it again: check the whole menu's order with get_menu_items, then move it with update_menu_item (item_id {})",
+                    "Added menu item ID {} to menu {menu_id}, but could not move it to position {}: {error}. Do not add it again: check the whole menu's order with get_menus (menu_id), then move it with update_menu_item (item_id {})",
                     created.id,
                     position.unwrap_or(0),
                     created.id
@@ -834,7 +834,7 @@ impl WordPressHandler {
             Err(_) => item.title(),
         };
         Ok(format!(
-            "Updated menu item ID {item_id} ('{title}') in menu {menu_id}: {}. Check the order with get_menu_items",
+            "Updated menu item ID {item_id} ('{title}') in menu {menu_id}: {}. Check the order with get_menus (menu_id)",
             done.join(", ")
         ))
     }
@@ -860,7 +860,7 @@ impl WordPressHandler {
                 // 送った後で応答が失われたら、消えたかどうかは分からない
                 // （PR #890のレビュー）
                 McpError::ExternalApi(format!(
-                    "{error}. Whether menu item ID {item_id} was deleted is not known: check with get_menu_items before calling delete_menu_item again{}",
+                    "{error}. Whether menu item ID {item_id} was deleted is not known: check with get_menus (menu_id) before calling delete_item with type 'menu_item' again{}",
                     if changes.is_empty() {
                         String::new()
                     } else {
@@ -871,7 +871,7 @@ impl WordPressHandler {
                 error
             } else {
                 McpError::ExternalApi(format!(
-                    "{error}. Menu item ID {item_id} is still in menu {menu_id}, but its {moved_up} sub-items were already moved up to its place: check with get_menu_items, and call delete_menu_item again to remove it"
+                    "{error}. Menu item ID {item_id} is still in menu {menu_id}, but its {moved_up} sub-items were already moved up to its place: check with get_menus (menu_id), and call delete_item with type 'menu_item' again to remove it"
                 ))
             });
         }
@@ -1292,13 +1292,9 @@ mod tests {
         assert!(text.contains("\"description\": \"Header\""), "{text}");
         assert!(!text.contains("block theme"), "{text}");
 
-        let items = call_tool_with(
-            &handler,
-            "get_menu_items",
-            serde_json::json!({"menu_id": 2}),
-        )
-        .await
-        .unwrap();
+        let items = call_tool_with(&handler, "get_menus", serde_json::json!({"menu_id": 2}))
+            .await
+            .unwrap();
         let text = tool_text(&items);
         assert!(text.starts_with("Menu 2 ('Main') has 3 items"), "{text}");
         assert!(text.contains("\"title\": \"Item & 11\""), "{text}");
@@ -1338,8 +1334,8 @@ mod tests {
 
         let deleted = call_tool_with(
             &handler,
-            "delete_menu_item",
-            serde_json::json!({"item_id": 10}),
+            "delete_item",
+            serde_json::json!({"type": "menu_item", "id": 10}),
         )
         .await
         .unwrap();
@@ -1482,7 +1478,11 @@ mod tests {
                 serde_json::json!({"item_id": 11, "title": "<i></i>"}),
                 "no text",
             ),
-            ("delete_menu_item", serde_json::json!({}), "item_id"),
+            (
+                "delete_item",
+                serde_json::json!({"type": "menu_item"}),
+                "Missing id",
+            ),
         ] {
             let error = call_tool_with(&handler, tool, args.clone())
                 .await

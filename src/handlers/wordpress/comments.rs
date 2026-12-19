@@ -821,16 +821,16 @@ X-WP-TotalPages: 1",
         let handler = handler_for_local_server(base_url);
         let trashed = call_tool_with(
             &handler,
-            "delete_comment",
-            serde_json::json!({"comment_id": 1}),
+            "delete_item",
+            serde_json::json!({"type": "comment", "id": 1}),
         )
         .await
         .unwrap();
         assert_eq!(tool_text(&trashed), "Deleted comment ID 1 (moved to trash)");
         let deleted = call_tool_with(
             &handler,
-            "delete_comment",
-            serde_json::json!({"comment_id": 1, "force": true}),
+            "delete_item",
+            serde_json::json!({"type": "comment", "id": 1, "force": true}),
         )
         .await
         .unwrap();
@@ -847,17 +847,17 @@ X-WP-TotalPages: 1",
         let create = wordpress_tool_annotations("create_comment");
         assert_eq!(create.read_only_hint, Some(false));
         assert_eq!(create.destructive_hint, Some(false));
-        for name in ["update_comment", "delete_comment"] {
+        for name in ["update_comment", "delete_item"] {
             let a = wordpress_tool_annotations(name);
             assert_eq!(a.read_only_hint, Some(false), "{name}");
             assert_eq!(a.destructive_hint, Some(true), "{name}");
         }
-        for name in ["create_comment", "update_comment", "delete_comment"] {
+        for name in ["create_comment", "update_comment", "delete_item"] {
             assert!(is_mutating_tool(name), "{name}");
         }
         let handler = handler_for_local_server("http://127.0.0.1:9".to_string());
         let tools = handler.list_tools().await.unwrap();
-        for name in ["create_comment", "update_comment", "delete_comment"] {
+        for name in ["create_comment", "update_comment", "delete_item"] {
             assert!(tools.iter().any(|t| t.name == name), "{name}");
         }
     }
