@@ -82,6 +82,14 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 static APP_PASSWORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[a-zA-Z0-9]{4}(?: [a-zA-Z0-9]{4}){5}\b").expect("valid regex"));
 
+/// `password`・`pass`等の名前の後のアプリケーションパスワード。英字だけの
+/// ものも伏せる（名前の`pass`を1組目と数えないよう、名前から探す。PR #925の
+/// 4回目のレビュー）
+static LABELED_APP_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(pass[a-z_]*[^a-z0-9\n]{1,6})[a-z0-9]{4}(?: [a-z0-9]{4}){5}\b")
+        .expect("valid regex")
+});
+
 /// メールアドレス
 static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)*\.[a-zA-Z]{2,}")
@@ -141,18 +149,20 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     let mut text = line.to_string();
     let mut redacted = false;
     // アプリケーションパスワードは、`password=`等の置き換えで組が分かれる
-    // 前に伏せる。ふつうの英単語の並び（`this text that will have some`）は
-    // 伏せない。数字と英字が混ざるか、直前に`pass`（`password`等）があれば
-    // 伏せる（英字だけのアプリケーションパスワードもある。PR #925の3回目の
-    // レビュー）
+    // 前に伏せる。`password`等の名前の後なら、英字だけでも伏せる（英字だけの
+    // アプリケーションパスワードもある。PR #925の3回目のレビュー）
+    if LABELED_APP_PASSWORD_RE.is_match(&text) {
+        text = LABELED_APP_PASSWORD_RE
+            .replace_all(&text, "${1}[REDACTED]")
+            .into_owned();
+        redacted = true;
+    }
+    // 名前の無いものは、ふつうの英単語の並び（`this text that will have
+    // some`）と見分けるため、数字と英字が混ざるときだけ伏せる
     let replaced = APP_PASSWORD_RE.replace_all(&text, |caps: &regex::Captures| {
         let found = &caps[0];
-        let start = caps.get(0).map_or(0, |m| m.start());
-        let before: String = line[..start].chars().rev().take(40).collect();
-        let after_pass = before.to_lowercase().contains("ssap");
-        if after_pass
-            || (found.chars().any(|c| c.is_ascii_digit())
-                && found.chars().any(|c| c.is_ascii_alphabetic()))
+        if found.chars().any(|c| c.is_ascii_digit())
+            && found.chars().any(|c| c.is_ascii_alphabetic())
         {
             REDACTED.to_string()
         } else {
@@ -405,6 +415,11 @@ mod tests {
             (
                 "app password abcd EFGH ijkl MNOP qrst UVWX used",
                 "app password [REDACTED] used",
+            ),
+            // 名前の`pass`が4文字でも、1組目と数えない（PR #925の4回目）
+            (
+                "app pass abcd EFGH ijkl MNOP qrst UVWX used",
+                "app pass [REDACTED] used",
             ),
             (
                 "{\"password\": \"ab\\\"bravo\", \"ok\": 1}",
