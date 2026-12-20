@@ -181,7 +181,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
         json!({
             "name": "get_redirect_groups",
             "title": "List the redirect groups",
-            "description": "List all the groups of the Redirection plugin (Redirection keeps each redirect in a group), with their IDs, names, whether they are enabled, and how many redirects they have. create_redirect puts a redirect in a group. Changes nothing.",
+            "description": "List the groups of the Redirection plugin (Redirection keeps each redirect in a group), with their IDs, names, whether they are enabled, and how many redirects they have: all of them, up to 1000 (by ID; see the rest in Redirection's admin screen). create_redirect puts a redirect in a group. Changes nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "site": site },
@@ -254,6 +254,7 @@ fn call_within(
         sent: 0,
         site_host: None,
         unchecked: false,
+        written: false,
     };
     match name {
         "get_redirects" => tool.get_redirects(),
@@ -278,6 +279,8 @@ struct Tool<'a> {
     site_host: Option<Option<String>>,
     /// A full-URL target could not be checked against the site's address
     unchecked: bool,
+    /// The change has been sent to the site
+    written: bool,
 }
 
 impl Tool<'_> {
@@ -451,9 +454,12 @@ impl Tool<'_> {
     }
 
     /// All the items of a list of Redirection, page by page (at most
-    /// `MAX_CHECK_PAGES` pages), and whether they are all of them
+    /// `MAX_CHECK_PAGES` pages), and whether they are all of them. They are
+    /// not when the total changed between the pages (a redirect added or
+    /// deleted meanwhile may have moved one to a page already read).
     fn all_pages(&mut self, route: &str, query: Value) -> Result<(Vec<Value>, bool), ToolError> {
         let mut all = Vec::new();
+        let mut first_total = None;
         for page in 0..MAX_CHECK_PAGES {
             let mut query = query.clone();
             query["page"] = json!(page);
@@ -463,6 +469,11 @@ impl Tool<'_> {
             let count = items.len() as u64;
             all.extend(items.iter().cloned());
             let total = body.get("total").and_then(Value::as_u64);
+            if page == 0 {
+                first_total = total;
+            } else if total != first_total {
+                return Ok((all, false));
+            }
             let done = match total {
                 Some(total) => all.len() as u64 >= total,
                 None => count < MAX_PER_PAGE,
@@ -514,7 +525,7 @@ impl Tool<'_> {
         let mut result = json!({ "groups": groups.iter().map(group).collect::<Vec<_>>() });
         if !complete {
             result["note"] = json!(format!(
-                "Only the first {} groups (by ID) are listed",
+                "Only {} groups (by ID) are listed: there are more, or the list changed while it was read. See all of them in Redirection's admin screen",
                 groups.len()
             ));
         }
@@ -526,18 +537,27 @@ impl Tool<'_> {
         self.all_pages("/group", json!({ "orderby": "id", "direction": "asc" }))
     }
 
-    /// All the redirects whose source contains `url` and is not a regular
-    /// expression. Fails when there are too many to read.
+    /// All the redirects whose source may be `url` (ignoring a `/` at the
+    /// end) and is not a regular expression. Fails when they cannot all be
+    /// read.
     fn redirects_of(&mut self, url: &str) -> Result<Vec<Value>, ToolError> {
+        // Redirectionは含む文字で探すので、/ を除いて探せば /old も /old/ も入る
+        let key = url.trim_end_matches('/');
+        let key = if key.is_empty() { url } else { key };
         let (items, complete) = self.all_pages(
             "/redirect",
-            json!({ "filterBy[url]": url, "filterBy[url-match]": "plain" }),
+            json!({ "filterBy[url]": key, "filterBy[url-match]": "plain" }),
         )?;
         if !complete {
             return Err(ToolError::Failed(format!(
-                "More than {} redirects have a source containing {}, so the plugin could not check them all. Nothing was changed: use Redirection's admin screen",
+                "The plugin could not read all the redirects whose source contains {} (there are more than {}, or the list changed while it was read){}",
+                truncate(key, MAX_MESSAGE_CHARS),
                 MAX_CHECK_PAGES * MAX_PER_PAGE,
-                truncate(url, MAX_MESSAGE_CHARS)
+                if self.written {
+                    ""
+                } else {
+                    ". Nothing was changed: try again, or use Redirection's admin screen"
+                }
             )));
         }
         Ok(items)
@@ -672,6 +692,7 @@ impl Tool<'_> {
             body["title"] = json!(title);
         }
         self.send("POST", "/redirect", None, Some(body))?;
+        self.written = true;
 
         // 足したリダイレクトを読み直して返す（Redirectionの答えは一覧の形で、
         // 足したものが入るとは限らない）。足す前に同じ元は無かったので、
@@ -811,8 +832,10 @@ impl Tool<'_> {
                 Some(json!({ "items": [id] })),
             )
             .map_err(|e| match (fields, e) {
+                // 一括の操作の結果は、その誤りの文が伝える（届いたか分からない
+                // こともある）
                 (true, ToolError::Failed(message)) => ToolError::Failed(format!(
-                    "The target, code or title was changed, but the redirect was not {done}: {message}"
+                    "The target, code or title was changed. Then the redirect was to be {done}, but that request failed: {message}"
                 )),
                 (_, e) => e,
             })?;
@@ -827,9 +850,14 @@ impl Tool<'_> {
 
     /// Say in the result when a full-URL target could not be checked
     fn note_unchecked(&self, result: &mut Value) {
-        if self.unchecked && result.get("note").is_none() {
-            result["note"] = json!("The site's address could not be read (from WordPress's settings), so full-URL targets were not checked for pointing back to the source on this site");
+        if !self.unchecked {
+            return;
         }
+        let unchecked = "The site's address could not be read (from WordPress's settings), so full-URL targets were not checked for pointing back to the source on this site";
+        result["note"] = json!(match result.get("note").and_then(Value::as_str) {
+            Some(note) => format!("{note}. {unchecked}"),
+            None => unchecked.to_string(),
+        });
     }
 }
 
@@ -960,10 +988,10 @@ fn decode_percent(text: &str) -> Option<String> {
 /// http(s) URL; the path is `/` when there is none
 fn split_full_url(url: &str) -> Option<(String, String)> {
     let lower = url.to_ascii_lowercase();
-    let rest = if lower.starts_with("https://") {
-        &url[8..]
+    let (rest, default_port) = if lower.starts_with("https://") {
+        (&url[8..], ":443")
     } else if lower.starts_with("http://") {
-        &url[7..]
+        (&url[7..], ":80")
     } else {
         return None;
     };
@@ -974,11 +1002,8 @@ fn split_full_url(url: &str) -> Option<(String, String)> {
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let host = host
-        .strip_suffix(":443")
-        .or_else(|| host.strip_suffix(":80"))
-        .unwrap_or(&host)
-        .to_string();
+    // その方式の既定のポートだけを省く（https の :80 は別の接続先）
+    let host = host.strip_suffix(default_port).unwrap_or(&host).to_string();
     if host.is_empty() {
         return None;
     }
@@ -1295,7 +1320,7 @@ mod tests {
         assert!(result.get("note").is_none());
         assert_eq!(
             relay.requests[1]["query"],
-            json!({ "filterBy[url]": "/old-slug/", "filterBy[url-match]": "plain", "page": 0, "per_page": 200 })
+            json!({ "filterBy[url]": "/old-slug", "filterBy[url-match]": "plain", "page": 0, "per_page": 200 })
         );
         assert_eq!(
             relay.requests[3],
@@ -1400,7 +1425,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["created"]["id"], 9);
-        assert_eq!(relay.requests[0]["query"]["filterBy[url]"], "/猫/");
+        // 末尾の / を除いて探す（/猫 も /猫/ も見つかる）
+        assert_eq!(relay.requests[0]["query"]["filterBy[url]"], "/猫");
         assert_eq!(relay.requests[2]["body"]["url"], "/猫/");
         let mut relay = FakeRelay::new(vec![]);
         let message = failed(run(
@@ -1431,8 +1457,20 @@ mod tests {
             json!({ "source": "/old/", "target": "/new/", "group_id": 1 }),
             &mut relay,
         ));
-        assert!(message.contains("could not check them all"), "{message}");
+        assert!(
+            message.contains("could not read all") && message.contains("Nothing was changed"),
+            "{message}"
+        );
         assert_eq!(relay.requests.len(), 5);
+        // 読む間に総数が変わったら、読みきれたとしない
+        let mut relay = FakeRelay::new(vec![page(many(100, 200), 201), page(vec![], 200)]);
+        let message = failed(run(
+            "create_redirect",
+            json!({ "source": "/old/", "target": "/new/", "group_id": 1 }),
+            &mut relay,
+        ));
+        assert!(message.contains("changed while it was read"), "{message}");
+        assert_eq!(relay.requests.len(), 2);
 
         // 止めてあるリダイレクトは、行き来にならない
         let mut off = item(6, "/new/", "/old/");
@@ -1475,7 +1513,7 @@ mod tests {
             &mut relay,
         ));
         assert!(message.contains("back and forth"), "{message}");
-        assert_eq!(relay.requests[2]["query"]["filterBy[url]"], "/new/");
+        assert_eq!(relay.requests[2]["query"]["filterBy[url]"], "/new");
 
         // 別のサイトへは、同じパスでも足せる
         let mut relay = FakeRelay::new(vec![
@@ -1510,6 +1548,25 @@ mod tests {
             result["note"].as_str().unwrap().contains("not checked"),
             "{result}"
         );
+
+        // ほかの注記があっても、確かめなかったことを書き添える
+        let mut relay = FakeRelay::new(vec![
+            Ok(json!({ "status": 403, "body": { "code": "rest_forbidden" } })),
+            list(vec![]),
+            ok(json!({ "items": [], "total": 0 })),
+            list(vec![]),
+        ]);
+        let result = run(
+            "create_redirect",
+            json!({ "source": "/old/", "target": "https://example.com/new/", "group_id": 1 }),
+            &mut relay,
+        )
+        .unwrap();
+        let note = result["note"].as_str().unwrap();
+        assert!(
+            note.contains("not found in the list") && note.contains("not checked"),
+            "{note}"
+        );
     }
 
     #[test]
@@ -1528,6 +1585,24 @@ mod tests {
         ));
         assert!(
             message.contains("was added, but reading it back failed"),
+            "{message}"
+        );
+        // 足した後に読みきれなくても、「何も変えていない」とは言わない
+        let mut relay = FakeRelay::new(vec![
+            page(many(100, 200), 200),
+            list(vec![]),
+            ok(json!({ "items": [], "total": 0 })),
+            page(many(100, 200), 201),
+            page(vec![], 200),
+        ]);
+        let message = failed(run(
+            "create_redirect",
+            json!({ "source": "/old/", "target": "/new/", "group_id": 1 }),
+            &mut relay,
+        ));
+        assert!(
+            message.contains("was added, but reading it back failed")
+                && !message.contains("Nothing was changed"),
             "{message}"
         );
         // 同じ元が2つになった（同時に足された）
@@ -1636,10 +1711,12 @@ mod tests {
         .unwrap();
         assert_eq!(relay.requests[1]["body"]["title"], "");
 
-        // 変えたが、止められなかった
+        // 変えたが、止める要求が失敗した（届いたかは分からない）
+        let mut code_changed = current.clone();
+        code_changed["action_code"] = json!(302);
         let mut relay = FakeRelay::new(vec![
             list(vec![current.clone()]),
-            ok(json!({ "item": current.clone() })),
+            ok(json!({ "item": code_changed })),
             Ok(json!({ "status": 500, "body": { "message": "oops" } })),
         ]);
         let message = failed(run(
@@ -1648,7 +1725,10 @@ mod tests {
             &mut relay,
         ));
         assert!(
-            message.contains("was changed, but the redirect was not turned off"),
+            message.contains(
+                "was changed. Then the redirect was to be turned off, but that request failed"
+            ) && message.contains("may have been done")
+                && !message.contains("was not turned off"),
             "{message}"
         );
     }
@@ -1719,6 +1799,15 @@ mod tests {
         assert_eq!(
             split_full_url("http://example.com"),
             Some(("example.com".to_string(), "/".to_string()))
+        );
+        // その方式の既定のポートだけを省く
+        assert_eq!(
+            split_full_url("https://example.com:80/a").unwrap().0,
+            "example.com:80"
+        );
+        assert_eq!(
+            split_full_url("http://example.com:80/a").unwrap().0,
+            "example.com"
         );
         assert_eq!(split_full_url("/a"), None);
         assert_eq!(

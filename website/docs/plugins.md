@@ -322,7 +322,7 @@ From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [
 | Tool (offered as `redirection__<tool>`) | What it does | Request to the site |
 |---|---|---|
 | `get_redirects` | Lists the redirects, one page at a time (`per_page` from 5 to 200, `page` from 1), with the total. `search` (in the source), `target`, `group_id` and `enabled` narrow it. Each redirect has its ID, source, target, HTTP code, whether it is enabled, hits and last access | `GET /wp-json/redirection/v1/redirect` |
-| `get_redirect_groups` | Lists all the groups (Redirection keeps each redirect in a group), with their IDs, names and how many redirects they have | `GET /wp-json/redirection/v1/group`, a page of 200 at a time |
+| `get_redirect_groups` | Lists the groups (Redirection keeps each redirect in a group), with their IDs, names and how many redirects they have: all of them, up to 1000 by ID. With more, the result says so; see the rest in Redirection's admin screen | `GET /wp-json/redirection/v1/group`, a page of 200 at a time |
 | `create_redirect` | Adds a redirect from `source` (a path on the site, such as `/2024/05/old-slug/`) to `target` (a path on the site, or a URL starting with `https://` or `http://`), with `code` 301 (default), 302, 307 or 308, and an optional `title` (a note, at most 500 bytes in UTF-8: about 160 Japanese characters). It goes in `group_id`, or in the first enabled group of WordPress redirects (usually "Redirections") | `GET` the groups and the redirects of the source and target (and, for a full-URL target, `GET /wp-json/wp/v2/settings` for the site's address), then `POST /wp-json/redirection/v1/redirect` |
 | `update_redirect` | Changes a redirect (`redirect_id`): its `target`, `code` or `title` (an empty `title` removes it), or turns it off (`enabled: false`) or on again. Only redirects to a URL, and the target only of redirects matched by URL alone (not, for example, by login status); the source cannot be changed | `GET` the redirect, then `POST /wp-json/redirection/v1/redirect/<id>` for the target, code and title, and `POST /wp-json/redirection/v1/bulk/redirect/disable` (or `enable`) to turn it off or on |
 
@@ -331,7 +331,7 @@ From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [
 - **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to manage Redirection, which usually means an administrator. If the user is not, the tools fail with 401 or 403. If Redirection is not active on the site, they fail with 404
 - `get_redirects` and `get_redirect_groups` are marked read-only, so mcp-rs lets them send only `GET`. `create_redirect` and `update_redirect` are not, so MCP clients that ask before running such tools ask you first
 - When adding or changing fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_redirects` before trying again. When the change was made but reading it back failed, or (with `update_redirect`) the target, code or title was changed but turning the redirect off or on failed, the error says that too
-- A tool sends several requests in one call (`create_redirect` more than 20 when many redirects contain the source or the target). It starts no new request after 40 seconds and then fails; when it stops before adding, nothing has been changed. Keep the site's `timeout_seconds` (in `[handlers.wordpress.sites.<name>]`, 30 seconds by default) short and the plugin's `call_timeout_seconds` long enough, for example `timeout_seconds = 10` and `call_timeout_seconds = 60` (as below), so that the call ends within about 50 seconds. If a call still reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`), and mcp-rs stops the plugin, so its tools fail until mcp-rs restarts: a redirect may have been added or changed anyway, so check in Redirection's admin screen (or with `get_redirects` after restarting mcp-rs) before trying again
+- A tool sends several requests in one call (`create_redirect` more than 20 when many redirects contain the source or the target). It starts no new request after 40 seconds and then fails; when it stops before adding, nothing has been changed. Keep the site's `timeout_seconds` (in `[handlers.wordpress.sites.<name>]`, 30 seconds by default) short and the plugin's `call_timeout_seconds` long enough, for example `timeout_seconds = 10` and `call_timeout_seconds = 60` (as below), so that the call ends within about 50 seconds of starting. The 50 seconds do not include waiting for an earlier call to the same plugin to finish, which `call_timeout_seconds` counts too: call the tools one at a time. If a call still reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`), and mcp-rs stops the plugin, so its tools fail until mcp-rs restarts: a redirect may have been added or changed anyway, so check in Redirection's admin screen (or with `get_redirects` after restarting mcp-rs) before trying again
 
 Build it from a clone of the repository:
 
@@ -343,6 +343,10 @@ cargo build --release --manifest-path plugins/redirection/Cargo.toml
 Then name the site (`blog` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
 
 ```toml
+[handlers.wordpress.sites.blog]
+# url and the credentials, as they are
+timeout_seconds = 10
+
 [[plugins]]
 name = "redirection"
 command = "C:/tools/mcp-rs-redirection.exe"   # where you put the program
