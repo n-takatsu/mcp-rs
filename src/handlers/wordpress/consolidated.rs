@@ -358,12 +358,18 @@ fn choice<'a>(
         })
 }
 
-/// 引数があるか（`null`・`false`は、無いのと同じ）
+/// 真偽値で渡す引数。`false`は、渡さないのと同じに扱う
+const FLAG_ARGUMENTS: &[&str] = &["missing_alt", "unused"];
+
+/// 引数があるか（`null`は、無いのと同じ）。`false`を無いものとするのは、
+/// 真偽値の引数だけ。IDに`false`を渡されたときに、IDが無いときの動き
+/// （一覧）へ切り替えないため。合わないIDは、もとの処理が断る
 fn given(args: &HashMap<String, serde_json::Value>, key: &str) -> bool {
-    !matches!(
-        args.get(key),
-        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false))
-    )
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(false)) => !FLAG_ARGUMENTS.contains(&key),
+        Some(_) => true,
+    }
 }
 
 /// いっしょに使えない引数が渡されていたら断る
@@ -906,6 +912,62 @@ mod tests {
             assert!(
                 matches!(result, Err(McpError::InvalidParams(ref text)) if text == missing),
                 "{old} {args}: {result:?}"
+            );
+        }
+        assert!(captured.lock().await.is_empty());
+    }
+
+    /// IDに`false`を渡しても、IDが無いときの動き（一覧）にしない。前の版の
+    /// 名前だけを許された呼び出し元が、一覧を読めてしまうため
+    #[tokio::test]
+    async fn test_false_id_does_not_switch_to_the_list() {
+        use serde_json::json;
+        for (name, args, operation) in [
+            ("get_media", json!({"media_id": false}), "get_media_item"),
+            ("get_menus", json!({"menu_id": false}), "get_menu_items"),
+            (
+                "get_revisions",
+                json!({"post_id": 1, "revision_id": false}),
+                "get_revision",
+            ),
+            (
+                "get_revisions",
+                json!({"post_id": 1, "from_revision_id": false}),
+                "compare_revisions",
+            ),
+        ] {
+            let params = ToolCallParams {
+                name: name.to_string(),
+                arguments: Some(serde_json::from_value(args.clone()).unwrap()),
+            };
+            assert_eq!(operation_for(params).unwrap().name, operation, "{args}");
+        }
+        // 真偽値の引数の`false`は、渡さないのと同じ
+        let params = ToolCallParams {
+            name: "get_media".to_string(),
+            arguments: Some(
+                serde_json::from_value(json!({"unused": false, "missing_alt": false})).unwrap(),
+            ),
+        };
+        assert_eq!(operation_for(params).unwrap().name, "get_media");
+
+        let (base_url, captured) = spawn_body_capturing_server("[]".to_string()).await;
+        let handler = handler_for_local_server(base_url);
+        for (name, args) in [
+            ("get_media_item", json!({"media_id": false})),
+            ("get_menu_items", json!({"menu_id": false})),
+            ("get_revision", json!({"post_id": 1, "revision_id": false})),
+            (
+                "compare_revisions",
+                json!({"post_id": 1, "from_revision_id": false}),
+            ),
+            ("get_media", json!({"media_id": false})),
+            ("get_menus", json!({"menu_id": false})),
+        ] {
+            let result = call_tool_with(&handler, name, args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(_))),
+                "{name} {args}: {result:?}"
             );
         }
         assert!(captured.lock().await.is_empty());
