@@ -49,11 +49,23 @@ pub(super) struct RenamedTool {
     /// 前の版のツールが決めていた対象（`type`・`format`等）。渡された値より
     /// 先に使う。投稿の削除だけを許したキーで、メディアを消させない
     pub(super) fixed_arguments: &'static [(&'static str, FixedValue)],
+    /// 名前を変えるだけでは、代わりのツールの引数にならないときの直し方。
+    /// 名前を変え、決まった値を入れた後に使う
+    pub(super) adapt: Option<ArgumentAdapter>,
+    /// 結果に書き添える使い方（`adapt`があるとき。無ければ、引数の表から作る）
+    pub(super) usage_text: Option<&'static str>,
 }
+
+/// 前の版のツールの引数を、代わりのツールの引数に直す（`RenamedTool::adapt`）
+pub(super) type ArgumentAdapter =
+    fn(&mut HashMap<String, serde_json::Value>) -> Result<(), McpError>;
 
 impl RenamedTool {
     /// 結果に書き添える、代わりのツールの使い方
     pub(super) fn usage(&self) -> String {
+        if let Some(text) = self.usage_text {
+            return format!("Use {} instead, with {text}", self.current);
+        }
         let mut parts: Vec<String> = self
             .fixed_arguments
             .iter()
@@ -88,6 +100,8 @@ const RENAMED_TOOLS: &[(&str, RenamedTool)] = {
             required,
             renamed_arguments,
             fixed_arguments,
+            adapt: None,
+            usage_text: None,
         }
     }
     &[
@@ -279,8 +293,110 @@ const RENAMED_TOOLS: &[(&str, RenamedTool)] = {
                 &[("type", Text("menu_item"))],
             ),
         ),
+        // 書き込み
+        (
+            "set_featured_image",
+            tool(
+                "update_post",
+                &["post_id", "media_id"],
+                &["media_id"],
+                &[("media_id", "featured_media_id")],
+                // 前の版は、投稿だけを変えた
+                &[("post_type", Text("post"))],
+            ),
+        ),
+        (
+            "update_comment",
+            RenamedTool {
+                adapt: Some(one_comment_change),
+                usage_text: Some("comments: [{comment_id, status, content}]"),
+                ..tool(
+                    "update_comments",
+                    &["comment_id", "status", "content"],
+                    &["comment_id"],
+                    &[],
+                    &[],
+                )
+            },
+        ),
+        (
+            "set_front_page",
+            RenamedTool {
+                adapt: Some(front_page_settings),
+                usage_text: Some(
+                    "show_on_front in place of show, page_on_front in place of page_id and page_for_posts in place of posts_page_id",
+                ),
+                ..tool(
+                    "update_settings",
+                    &["show", "page_id", "posts_page_id"],
+                    &[],
+                    &[],
+                    &[],
+                )
+            },
+        ),
     ]
 };
+
+/// 前の版の`update_comment`の引数（`comment_id`・`status`・`content`）を、
+/// `update_comments`の`comments`の1件にする
+fn one_comment_change(args: &mut HashMap<String, serde_json::Value>) -> Result<(), McpError> {
+    let change: serde_json::Map<String, serde_json::Value> = args.drain().collect();
+    args.insert("comments".to_string(), serde_json::json!([change]));
+    Ok(())
+}
+
+/// 前の版の`set_front_page`の引数（`show`・`page_id`・`posts_page_id`）を、
+/// `update_settings`の引数にする。前の版と同じく、固定ページ（`page_id`）か
+/// 最新の投稿（`show: "posts"`）かを必ず選ばせ、合わない組み合わせは断る
+fn front_page_settings(args: &mut HashMap<String, serde_json::Value>) -> Result<(), McpError> {
+    let page_id = positive_id_arg(args, "page_id")?;
+    // `posts_page_id: 0`は、投稿の一覧のページの割り当てを外す（#909）
+    let posts_page_id = match args.get("posts_page_id") {
+        Some(value) if value.as_u64() == Some(0) => Some(0),
+        _ => positive_id_arg(args, "posts_page_id")?,
+    };
+    let show = match args.get("show") {
+        None | Some(serde_json::Value::Null) if page_id.is_some() => "page",
+        None | Some(serde_json::Value::Null) => {
+            return Err(McpError::InvalidParams(
+                "Missing page_id: give the static page to show, or show 'posts' to show the latest posts".to_string(),
+            ))
+        }
+        Some(serde_json::Value::String(show)) if show == "page" => "page",
+        Some(serde_json::Value::String(show)) if show == "posts" => "posts",
+        Some(_) => {
+            return Err(McpError::InvalidParams(
+                "show must be 'page' or 'posts'".to_string(),
+            ))
+        }
+    };
+    args.clear();
+    args.insert("show_on_front".to_string(), serde_json::json!(show));
+    if show == "page" {
+        let page_id =
+            page_id.ok_or_else(|| McpError::InvalidParams("Missing page_id".to_string()))?;
+        if posts_page_id.is_some() {
+            return Err(McpError::InvalidParams(
+                "posts_page_id is used only with show 'posts'".to_string(),
+            ));
+        }
+        args.insert("page_on_front".to_string(), serde_json::json!(page_id));
+    } else {
+        if page_id.is_some() {
+            return Err(McpError::InvalidParams(
+                "page_id is used only with show 'page'; to set the page that lists the posts, use posts_page_id".to_string(),
+            ));
+        }
+        if let Some(posts_page_id) = posts_page_id {
+            args.insert(
+                "page_for_posts".to_string(),
+                serde_json::json!(posts_page_id),
+            );
+        }
+    }
+    Ok(())
+}
 
 /// 前の版のツールの名前から、代わりのツール（`RenamedTool`）
 pub(super) fn renamed_tool(name: &str) -> Option<&'static RenamedTool> {
@@ -799,9 +915,13 @@ mod tests {
                     .find(|(old_key, _)| *old_key == key)
                     .map_or(key.to_string(), |(_, new_key)| new_key.to_string())
             };
+            // 引数を直すもの（`adapt`）は、その直し方を別のテストで確かめる
             for key in renamed.arguments {
                 let key = renamed_key(key);
-                assert!(properties.contains_key(&key), "{old}: {key}");
+                assert!(
+                    renamed.adapt.is_some() || properties.contains_key(&key),
+                    "{old}: {key}"
+                );
             }
             for key in renamed.required {
                 assert!(renamed.arguments.contains(key), "{old}: {key}");
@@ -971,6 +1091,175 @@ mod tests {
             );
         }
         assert!(captured.lock().await.is_empty());
+    }
+
+    /// `update_comments`は、本文も変える（以前の`update_comment`の`content`）。
+    /// 前の版の名前は、1件の`comments`にして動かす
+    #[tokio::test]
+    async fn test_update_comments_changes_the_text() {
+        use serde_json::json;
+        let (base_url, captured) =
+            spawn_body_capturing_server(comment_json(1, "approved", 0).to_string()).await;
+        let handler = handler_for_local_server(base_url);
+
+        let result = call_tool_with(
+            &handler,
+            "update_comments",
+            json!({"comments": [
+                {"comment_id": 1, "content": "直した本文"},
+                {"comment_id": 2, "status": "approve", "content": "直した本文"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert_eq!(result["isError"], false, "{text}");
+        assert!(text.starts_with("Changed 2 comments:"), "{text}");
+        assert!(
+            text.contains("- ID 1 on post 7: text changed (status: approved)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- ID 2 on post 7: now approved, text changed"),
+            "{text}"
+        );
+        // 本文そのものは、結果に書かない
+        assert!(!text.contains("直した本文"), "{text}");
+        {
+            let bodies = captured.lock().await;
+            let sent: Vec<serde_json::Value> = bodies
+                .iter()
+                .map(|body| serde_json::from_str(body).unwrap())
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    json!({"content": "直した本文"}),
+                    json!({"status": "approve", "content": "直した本文"})
+                ]
+            );
+        }
+
+        // 前の版の名前。前の版に無かった引数（`comments`）は使わない
+        let result = call_tool_with(
+            &handler,
+            "update_comment",
+            json!({
+                "comment_id": 1,
+                "content": "x",
+                "comments": [{"comment_id": 9, "status": "trash"}]
+            }),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert!(text.starts_with("Changed 1 comment:"), "{text}");
+        assert!(
+            text.ends_with(
+                "Note: the tool update_comment will be removed in the next version of mcp-rs. Use update_comments instead, with comments: [{comment_id, status, content}]"
+            ),
+            "{text}"
+        );
+        let last: serde_json::Value =
+            serde_json::from_str(captured.lock().await.last().unwrap()).unwrap();
+        assert_eq!(last, json!({"content": "x"}));
+
+        for (name, args, message) in [
+            (
+                "update_comments",
+                json!({"comments": [{"comment_id": 1, "content": " "}]}),
+                "comments[0]: content must be a non-empty string",
+            ),
+            (
+                "update_comments",
+                json!({"comments": [{"comment_id": 1, "content": 5}]}),
+                "comments[0]: content must be a non-empty string",
+            ),
+            (
+                "update_comment",
+                json!({"comments": [{"comment_id": 9, "status": "trash"}]}),
+                "Missing comment_id",
+            ),
+        ] {
+            let result = call_tool_with(&handler, name, args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref text)) if text == message),
+                "{name} {args}: {result:?}"
+            );
+        }
+    }
+
+    /// `update_settings`は、トップページの設定の読めない値を、送る前に断り、
+    /// 保存された値が違えば、できたとは言わない（以前の`set_front_page`と同じ）。
+    /// 前の版の名前は、前の版の引数だけを受ける
+    #[tokio::test]
+    async fn test_update_settings_checks_the_front_page() {
+        use serde_json::json;
+        let (base_url, captured) = spawn_body_capturing_server(
+            json!({"show_on_front": "posts", "page_on_front": 0}).to_string(),
+        )
+        .await;
+        let handler = handler_for_local_server(base_url);
+        for (name, args, message) in [
+            (
+                "update_settings",
+                json!({"show_on_front": "blog"}),
+                "show_on_front must be 'page' or 'posts'",
+            ),
+            (
+                "update_settings",
+                json!({"show_on_front": true}),
+                "show_on_front must be 'page' or 'posts'",
+            ),
+            // 前の版の名前では、今の引数は使わない
+            (
+                "set_front_page",
+                json!({"show_on_front": "page", "page_on_front": 9}),
+                "Missing page_id: give the static page to show, or show 'posts' to show the latest posts",
+            ),
+            (
+                "set_front_page",
+                json!({"page_id": 9, "posts_page_id": 4}),
+                "posts_page_id is used only with show 'posts'",
+            ),
+        ] {
+            let result = call_tool_with(&handler, name, args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref text)) if text == message),
+                "{name} {args}: {result:?}"
+            );
+        }
+        for args in [
+            json!({"page_on_front": "nine"}),
+            json!({"page_for_posts": -1}),
+        ] {
+            let result = call_tool_with(&handler, "update_settings", args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(_))),
+                "{args}: {result:?}"
+            );
+        }
+        assert!(captured.lock().await.is_empty());
+
+        // WordPressが、求めたとおりに保存しなかった
+        for (name, args) in [
+            (
+                "update_settings",
+                json!({"show_on_front": "page", "page_on_front": 9}),
+            ),
+            ("set_front_page", json!({"page_id": 9})),
+        ] {
+            let result = call_tool_with(&handler, name, args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::ExternalApi(ref text)) if text.contains("did not save the front page as asked")),
+                "{name} {args}: {result:?}"
+            );
+        }
+        // トップページの設定を渡していなければ、確かめない
+        let result = call_tool_with(&handler, "update_settings", json!({"title": "t"}))
+            .await
+            .unwrap();
+        assert_eq!(result["isError"], false);
     }
 
     /// 知らない`type`は、監査ログに書かない

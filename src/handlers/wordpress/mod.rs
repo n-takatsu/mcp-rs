@@ -209,7 +209,11 @@ const REMOVED_TOOLS: &[(&str, &str, &str)] = &[
     ),
     ("get_pages", "get_posts", "post_type 'page'"),
     ("get_all_content", "get_posts", "post_type 'all'"),
-    ("set_front_page_to_posts", "set_front_page", "show 'posts'"),
+    (
+        "set_front_page_to_posts",
+        "update_settings",
+        "show_on_front 'posts' and page_for_posts in place of posts_page_id",
+    ),
 ];
 
 /// なくしたツールの名前なら、代わりのツールの使い方（#914）
@@ -1215,8 +1219,8 @@ mod tests {
             "upload_media",
             "update_media",
             "delete_media",
-            "set_featured_image",
-            "set_front_page",
+            "update_comments",
+            "update_settings",
         ] {
             assert!(is_mutating_tool(name), "{} should be mutating", name);
         }
@@ -1411,7 +1415,7 @@ mod tests {
         for name in [
             "update_post",
             "delete_item",
-            "set_front_page",
+            "update_comments",
             "update_settings",
         ] {
             let a = annotations(name);

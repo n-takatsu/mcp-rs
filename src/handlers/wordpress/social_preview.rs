@@ -132,12 +132,12 @@ fn preview_warnings(preview: &SocialPreview, has_featured_image: bool) -> Vec<St
     let (min_width, min_height) = RECOMMENDED_IMAGE_SIZE;
     if preview.image.is_some() && !has_featured_image {
         warnings.push(
-            "The post has no featured image: the image above may be a default one (such as the SEO plugin's), the same for every post without one. To show an image for this post, set a featured image (set_featured_image, or featured_media_id in update_post).".to_string(),
+            "The post has no featured image: the image above may be a default one (such as the SEO plugin's), the same for every post without one. To show an image for this post, set a featured image (featured_media_id in update_post).".to_string(),
         );
     }
     match &preview.image {
         None => warnings.push(
-            "There is no image: set a featured image (set_featured_image, or featured_media_id in update_post). Without one, social media show no image, a small one, or one they pick from the page.".to_string(),
+            "There is no image: set a featured image (featured_media_id in update_post). Without one, social media show no image, a small one, or one they pick from the page.".to_string(),
         ),
         Some(PreviewImage { size: None, .. }) => warnings.push(format!(
             "The size of the image is unknown: check that it is at least {min_width}x{min_height}."
