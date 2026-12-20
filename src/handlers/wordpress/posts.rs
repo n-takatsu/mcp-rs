@@ -507,7 +507,7 @@ impl WordPressHandler {
         }
         if !self.allowed_post_types.iter().any(|t| t == post_type) {
             return Err(McpError::InvalidParams(format!(
-                "post_type '{post_type}' is not allowed: mcp-rs uses only post, page{}. To use it, add it to post_types in [handlers.wordpress] (see get_post_types)",
+                "post_type '{post_type}' is not allowed: mcp-rs uses only post, page{}. To use it, add it to post_types in [handlers.wordpress] (see get_site_info with type 'post_types')",
                 self.allowed_post_types
                     .iter()
                     .map(|t| format!(", {t}"))
@@ -2278,6 +2278,8 @@ mod tests {
         // Markdownの書き出し。#814）。56個目は、ページの表示の速さを測る
         // `measure_page_speed`（#838）。57個目は、外部リンクを確かめる
         // `check_external_links`（#895）
-        assert_eq!(tools.len(), 57);
+        // 読み取りと削除のツールをまとめて、40個にした（#926。21個をなくし、
+        // `check_site`・`get_site_info`・`check_post`・`delete_item`を足した）
+        assert_eq!(tools.len(), 40);
     }
 }

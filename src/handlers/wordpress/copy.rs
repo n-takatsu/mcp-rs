@@ -174,7 +174,7 @@ impl Created {
         }
         if !self.media.is_empty() {
             text.push_str(&format!(
-                ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_media, {}",
+                ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_item (type 'media' and id; a caller allowed only the previous tool can use delete_media with media_id in this version), {}",
                 join_ids(&self.media),
                 check_for_copy(to_name, options)
             ));
@@ -231,7 +231,7 @@ impl WordPressHandler {
         result: &Result<serde_json::Value, McpError>,
         started: std::time::Instant,
     ) {
-        self.audit_tool_call(tool_name, target_id, result, started)
+        self.audit_tool_call(tool_name, target_id, None, result, started)
             .await;
     }
 

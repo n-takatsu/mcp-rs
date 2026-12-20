@@ -576,7 +576,7 @@ impl WordPressHandler {
         }
         if internal > 0 {
             text.push_str(&format!(
-                "\n\nLinks to this site ({internal}) are not checked here: use check_post_structure"
+                "\n\nLinks to this site ({internal}) are not checked here: use check_post with check 'structure'"
             ));
         }
         // 続きの案内。`post_type`も書く（書かないと`post`に戻る）

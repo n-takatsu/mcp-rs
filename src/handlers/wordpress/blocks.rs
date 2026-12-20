@@ -332,7 +332,7 @@ pub(super) fn parse_block_path(value: &serde_json::Value) -> Result<Vec<usize>, 
                 .map(|n| n - 1)
                 .ok_or_else(|| {
                     McpError::InvalidParams(format!(
-                        "block must be a block number such as 3 or \"3.2\" (from get_post_blocks), not '{text}'"
+                        "block must be a block number such as 3 or \"3.2\" (from get_post with format 'blocks'), not '{text}'"
                     ))
                 })
         })
@@ -655,7 +655,7 @@ impl WordPressHandler {
         let version = content_version(post.modified.as_deref(), &source);
         if version != expected_version.trim() {
             return Err(McpError::InvalidParams(format!(
-                "{post_type} {post_id} was changed after it was read (version is now {version}, not {}): read it again with get_post_blocks, then update the block",
+                "{post_type} {post_id} was changed after it was read (version is now {version}, not {}): read it again with get_post (format 'blocks'), then update the block",
                 expected_version.trim()
             )));
         }
@@ -708,7 +708,7 @@ impl WordPressHandler {
         // そう伝える
         let note = match saved_source {
             Some(saved_source) if saved_source != updated => {
-                " WordPress changed the content when saving it (for example, it removed HTML that this account may not use), so the saved content differs from what was sent; check it with get_post_blocks."
+                " WordPress changed the content when saving it (for example, it removed HTML that this account may not use), so the saved content differs from what was sent; check it with get_post (format 'blocks')."
             }
             _ => "",
         };
@@ -721,7 +721,7 @@ impl WordPressHandler {
             _ => "Its".to_string(),
         };
         Ok(format!(
-            "{} block {} of {} {} ({}). Status: {}. {} version is {}: pass it to the next update_post_block. Block numbers after this block may have changed, so read them again with get_post_blocks.{}",
+            "{} block {} of {} {} ({}). Status: {}. {} version is {}: pass it to the next update_post_block. Block numbers after this block may have changed, so read them again with get_post (format 'blocks').{}",
             action.done(),
             path_label(path),
             post_type,
@@ -960,8 +960,8 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "get_post_blocks",
-            serde_json::json!({"post_id": 7}),
+            "get_post",
+            serde_json::json!({"format": "blocks", "post_id": 7}),
         )
         .await
         .unwrap();
@@ -979,8 +979,8 @@ mod tests {
         );
         let result = call_tool_with(
             &handler,
-            "get_post_blocks",
-            serde_json::json!({"post_id": 7, "block": "3.2"}),
+            "get_post",
+            serde_json::json!({"format": "blocks", "post_id": 7, "block": "3.2"}),
         )
         .await
         .unwrap();
@@ -990,8 +990,8 @@ mod tests {
         );
         let result = call_tool_with(
             &handler,
-            "get_post_blocks",
-            serde_json::json!({"post_id": 7, "block": 9}),
+            "get_post",
+            serde_json::json!({"format": "blocks", "post_id": 7, "block": 9}),
         )
         .await;
         assert!(
@@ -1013,8 +1013,8 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "get_post_blocks",
-            serde_json::json!({"post_id": 7}),
+            "get_post",
+            serde_json::json!({"format": "blocks", "post_id": 7}),
         )
         .await;
         assert!(
@@ -1032,8 +1032,8 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "get_post_blocks",
-            serde_json::json!({"post_id": 7}),
+            "get_post",
+            serde_json::json!({"format": "blocks", "post_id": 7}),
         )
         .await;
         assert!(
@@ -1080,7 +1080,10 @@ mod tests {
             text.starts_with(&format!("Replaced block 2 of post 7 (core/heading). Status: publish. It now has 5 top-level blocks, and its version is {}", version_of(CONTENT, "2026-11-20T10:00:00"))),
             "{text}"
         );
-        assert!(text.ends_with("check it with get_post_blocks."), "{text}");
+        assert!(
+            text.ends_with("check it with get_post (format 'blocks')."),
+            "{text}"
+        );
     }
 
     /// ブロックの数は、送った本文ではなく、保存された本文から数える（#910）
@@ -1265,10 +1268,14 @@ mod tests {
     async fn test_block_tools_check_arguments_and_marks() {
         let handler = handler_for_local_server("http://127.0.0.1:9".to_string());
         for (name, args, message) in [
-            ("get_post_blocks", serde_json::json!({}), "Missing post_id"),
             (
-                "get_post_blocks",
-                serde_json::json!({"post_id": 7, "block": "x"}),
+                "get_post",
+                serde_json::json!({"format": "blocks"}),
+                "Missing post_id",
+            ),
+            (
+                "get_post",
+                serde_json::json!({"format": "blocks", "post_id": 7, "block": "x"}),
                 "block must be a block number",
             ),
             (

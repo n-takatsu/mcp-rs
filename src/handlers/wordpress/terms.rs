@@ -73,7 +73,7 @@ pub(super) fn terms_arg(
     for (taxonomy, ids) in object {
         if !is_slug(taxonomy) || RESERVED_POST_FIELDS.contains(&taxonomy.as_str()) {
             return Err(invalid(format!(
-                "terms: '{}' is not a taxonomy (use the rest_base from get_taxonomies)",
+                "terms: '{}' is not a taxonomy (use the rest_base from get_site_info with type 'taxonomies')",
                 truncate_chars_with_ellipsis(taxonomy, MAX_ECHOED_INPUT_CHARS)
             )));
         }
@@ -494,7 +494,7 @@ impl WordPressHandler {
             .map(|(_, base, hierarchical)| (*base, *hierarchical))
             .ok_or_else(|| {
                 McpError::InvalidParams(format!(
-                    "taxonomy '{taxonomy}' was not found under /wp/v2 of the site's REST API (see get_taxonomies)"
+                    "taxonomy '{taxonomy}' was not found under /wp/v2 of the site's REST API (see get_site_info with type 'taxonomies')"
                 ))
             })?;
         // 項目を作る・変える・消す先の経路は、そのタクソノミーだけのものに
@@ -1210,9 +1210,13 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_post_types", serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = call_tool_with(
+            &handler,
+            "get_site_info",
+            serde_json::json!({"type": "post_types"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&result);
         assert!(
             text.contains("post (Posts): usable; taxonomies: category, post_tag"),
@@ -1765,8 +1769,8 @@ mod tests {
                 "Updated term ID 9 in menus to 'main'",
             ),
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "product_cat", "term_id": 7, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "product_cat", "id": 7, "force": true}),
                 "DELETE /wp-json/wp/v2/product_cat/7?force=true",
                 "Deleted term ID 7 from product_cat (force: true)",
             ),
@@ -1842,9 +1846,9 @@ mod tests {
                 "Missing term_id",
             ),
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "category", "term_id": 0}),
-                "term_id",
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "category", "id": 0}),
+                "id must be a positive integer",
             ),
             (
                 "create_term",
@@ -1853,19 +1857,19 @@ mod tests {
             ),
             // 経路がそのタクソノミーだけのものでなければ、書き換えない
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "shared_a", "term_id": 1, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "shared_a", "id": 1, "force": true}),
                 "/wp/v2/shared, which is not its own",
             ),
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "people", "term_id": 1, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "people", "id": 1, "force": true}),
                 "/wp/v2/users, which is not its own",
             ),
             // 投稿タイプと同じ経路では、項目のつもりで投稿を消してしまう
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "genre", "term_id": 1, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "genre", "id": 1, "force": true}),
                 "/wp/v2/books, which is not its own",
             ),
         ] {

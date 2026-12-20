@@ -830,6 +830,21 @@ fn check_tool_limits(config: &McpConfig, report: &mut Report) {
             .into_iter()
             .map(|(item, currents)| format!("'{item}' (now {})", currents.join(", ")))
             .collect();
+        // 一覧に出さなくなった名前（#926）。この版では、その名前で動く
+        let deprecated: Vec<String> = crate::handlers::wordpress::deprecated_tools_in(tools)
+            .into_iter()
+            .map(|(item, current)| format!("'{item}' (now {current})"))
+            .collect();
+        if !deprecated.is_empty() {
+            report.push(
+                Status::Warn,
+                "HTTP tool limits",
+                format!(
+                    "{place} names WordPress tools that are no longer listed and will be removed in the next version of mcp-rs: {}. They still work under these names in this version, but clients do not see them in the list. Replace them with the new names. A new tool can do more than the old one (for example, delete_item deletes posts, comments, media, terms and menu items), so check that this is what you want to allow",
+                    deprecated.join(", ")
+                ),
+            );
+        }
         if !removed.is_empty() {
             report.push(
                 Status::Warn,

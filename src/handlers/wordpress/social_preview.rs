@@ -421,8 +421,8 @@ mod tests {
 
         let result = call_tool_with(
             &handler,
-            "check_social_preview",
-            serde_json::json!({"post_id": 7}),
+            "check_post",
+            serde_json::json!({"check": "social_preview", "post_id": 7}),
         )
         .await
         .unwrap();
@@ -444,8 +444,8 @@ mod tests {
 
         let result = call_tool_with(
             &handler,
-            "check_social_preview",
-            serde_json::json!({"post_id": 8}),
+            "check_post",
+            serde_json::json!({"check": "social_preview", "post_id": 8}),
         )
         .await
         .unwrap();
@@ -457,7 +457,12 @@ mod tests {
         assert!(text.contains("Warnings: none"), "{text}");
         assert!(text.contains("Link: https://example.com/rust/"), "{text}");
 
-        let result = call_tool_with(&handler, "check_social_preview", serde_json::json!({})).await;
+        let result = call_tool_with(
+            &handler,
+            "check_post",
+            serde_json::json!({"check": "social_preview"}),
+        )
+        .await;
         assert!(
             matches!(result, Err(McpError::InvalidParams(_))),
             "{result:?}"

@@ -327,9 +327,9 @@ tools = ["fs__*", "get_posts"]
 
 Each item in `tools` is one of:
 
-- A tool name, such as `get_posts`. Names of WordPress tools that were removed in v0.34.0 no longer allow anything: `mcp-rs check` lists those that are left (see [Tools renamed in v0.33.0](../wordpress/#tools-renamed-in-v0330))
+- A tool name, such as `get_posts`. Names of WordPress tools that were removed in v0.34.0 no longer allow anything: `mcp-rs check` lists those that are left (see [Tools renamed in v0.33.0](../wordpress/#tools-renamed-in-v0330)). Names of tools that were merged in v0.34.0 still allow what the old tool did, during v0.34.0 (see [Tools merged in v0.34.0](../wordpress/#tools-merged-in-v0340))
 - A pattern with `*`, which matches any text. For example, `fs__*` matches every tool of the plugin `fs`, and `delete_*` matches every tool whose name starts with `delete_`
-- `@read_only`: tools marked as read-only (`readOnlyHint: true` in their annotations). The WordPress tools that only read (`get_*` and `wordpress_health_check`) are read-only. Tools without annotations are not read-only. Plugin tools are not included (v0.27.0 and later): a plugin marks its own tools, and mcp-rs cannot tell whether a tool marked read-only writes. To include a plugin's read-only tools, check its tools and set `trust_annotations = true` in its `[[plugins]]` section, or allow its tools by name (such as `fs__read_*`). Up to v0.26.0, `@read_only` included every plugin tool the plugin marked as read-only
+- `@read_only`: tools marked as read-only (`readOnlyHint: true` in their annotations). The WordPress tools that only read (`get_*`, `check_*` and `search_site`) are read-only. Tools without annotations are not read-only. Plugin tools are not included (v0.27.0 and later): a plugin marks its own tools, and mcp-rs cannot tell whether a tool marked read-only writes. To include a plugin's read-only tools, check its tools and set `trust_annotations = true` in its `[[plugins]]` section, or allow its tools by name (such as `fs__read_*`). Up to v0.26.0, `@read_only` included every plugin tool the plugin marked as read-only
 
 A request is allowed a tool when any item matches it. `tools = []` allows no tools. Unknown presets (such as `@admin`) and empty items stop mcp-rs from starting. STDIO mode is not limited (it is a local pipe used by one person).
 
@@ -341,7 +341,7 @@ The same limits apply to resources (`resources/list` and `resources/read`, v0.24
 | `wordpress://comments` | `get_comments` |
 | `wordpress://categories`, `wordpress://tags` | `get_terms` (up to v0.32.0, `get_categories` and `get_tags`) |
 | `wordpress://post/{id}`, `wordpress://page/{id}` | `get_post` |
-| `wordpress://media/{id}` | `get_media_item` |
+| `wordpress://media/{id}` | `get_media` (up to v0.33.0, `get_media_item`) |
 | `db://schema` | `get_schema` |
 
 Other resources are not shown in `resources/list`, and reading them fails with the error "Resource '...' is not allowed for this API key or access token". So `tools = []` allows no resources either, and `tools = ["@read_only"]` allows all of them. Up to version 0.23.0, keys and tokens with limits could list and read every resource.
