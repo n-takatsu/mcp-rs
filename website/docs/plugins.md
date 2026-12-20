@@ -357,6 +357,42 @@ call_timeout_seconds = 60
 - With more than one site in `wordpress_sites`, every tool takes `site`
 - The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
 
+### The ACF plugin
+
+From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [Advanced Custom Fields](https://www.advancedcustomfields.com/) (ACF): [`plugins/acf`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/acf). Like the Redirection plugin, it uses [`wordpress_sites`](#using-a-wordpress-site-registered-in-mcp-rs), so it uses a site registered in mcp-rs without being given its password. Use it to read and fill in the custom fields of an article, such as a subtitle, a rating or a hero image, which `create_post` and `update_post` cannot set (ACF's fields are not WordPress meta registered in the REST API). With the config below, mcp-rs offers its tools as `acf__<tool>`.
+
+| Tool (offered as `acf__<tool>`) | What it does | Request to the site |
+|---|---|---|
+| `get_fields` | Reads the fields of an item: `id`, and `type`, the REST base of what the ID is of (`posts`, the default; `pages`, `categories`, `tags`, or a custom post type or taxonomy such as `book`). `fields` narrows it to some field names. `format` is `light` (the default: the values as saved, such as an image's attachment ID, in the form `update_fields` takes) or `standard` (as the theme gets them, such as an image with its URL and sizes) | `GET /wp-json/wp/v2/<type>/<id>?context=edit&_fields=id,acf` |
+| `update_fields` | Changes some fields of an item: `fields` is an object of field names and their new values, up to 50 fields and 100,000 bytes of JSON. The other fields are left as they are. The result has the values before and after, so a change can be put back | `GET` the fields, then `POST /wp-json/wp/v2/<type>/<id>` with `{"acf": {...}}` |
+
+- **Set up ACF first**: ACF 5.11 or later is needed. ACF shows a field group in the REST API only when **Show in REST API** is turned on in the field group's settings (it is off by default), and only on the items its location rules include. In ACF 6.8.12 and later, the REST API can also be turned off for the whole site (**ACF** → **Settings**). Fields that are not shown cannot be read or changed. When an item has no fields, or a name is not one of them, the tools say so and list the item's fields
+- **Values**: `update_fields` takes the values in the form `get_fields` returns with `format: light`. For example: text and numbers as they are; an image or file as its attachment ID (upload it first with `upload_media`); a gallery or relationship as an array of IDs; true/false as a boolean; a date as `Ymd` (such as `20261220`); a link as an object with `title`, `url` and `target`; a group as an object of its sub fields; a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it (each row of flexible content needs `acf_fc_layout`). `null` empties a field. ACF checks some values (for example an e-mail field) and the site answers 400; the error says which value and why
+- **Only known names**: ACF ignores names that are not its fields, so `update_fields` first reads the item's fields and refuses names that are not among them, sending nothing
+- **The change is live**: on a published post, a changed field shows on the site at once. WordPress also counts it as an update of the post (its modified date changes)
+- **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to edit the item (for example, an Editor for others' posts). The tools read with `context=edit`, so reading needs that too. Users' fields are not read or changed (users are personal data, and mcp-rs does not let plugins change users). ACF's options pages are not in the REST API, so the plugin cannot use them
+- `get_fields` is marked read-only, so mcp-rs lets it send only `GET`. `update_fields` is not, so MCP clients that ask before running such tools ask you first
+- When changing fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_fields` before trying again
+
+Build it from a clone of the repository:
+
+```bash
+cargo build --release --manifest-path plugins/acf/Cargo.toml
+# the program: plugins/acf/target/release/mcp-rs-acf (.exe on Windows)
+```
+
+Then name the site (`blog` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
+
+```toml
+[[plugins]]
+name = "acf"
+command = "C:/tools/mcp-rs-acf.exe"   # where you put the program
+wordpress_sites = ["blog"]
+```
+
+- With more than one site in `wordpress_sites`, every tool takes `site`
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
 ## Managing plugins from the command line
 
 From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins, and adds them:

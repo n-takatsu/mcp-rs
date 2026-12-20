@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WordPressのプラグインACF（Advanced Custom Fields）のカスタムフィールドを
+  読み書きするプラグインを足した（#789の2つ目。`plugins/acf`、本体とは別の
+  パッケージ）。Redirectionと同じく`wordpress_sites`の仕組みで、本体に登録した
+  サイトをパスワードを持たずに使う
+  - `get_fields`（読み取り専用）で投稿・固定ページ・カスタム投稿タイプ・
+    タームのフィールドを読み、`update_fields`で名前を指定して一部を変える。
+    結果に変える前と後の値を返す
+  - ACFが知らない名前を黙って捨てるため、今あるフィールドにない名前は
+    送らずに断る。利用者のフィールドは扱わない
 - WordPressのプラグインRedirectionのリダイレクトを扱うプラグインを足した
   （#789の1つ目。`plugins/redirection`、本体とは別のパッケージ）。
   `wordpress_sites`の仕組みで、本体に登録したサイトをパスワードを持たずに使う
