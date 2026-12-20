@@ -153,7 +153,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
         json!({
             "name": "update_fields",
             "title": "Change the custom fields",
-            "description": "Change ACF (Advanced Custom Fields) fields of a post, page, custom post type item or term. Give the fields by name with their new values; the other fields are left as they are. Values take the form get_fields returns with format light: text and numbers as they are, an image or file as its attachment ID, a gallery or relationship as an array of IDs, true/false as a boolean, a date as Ymd (such as 20261220), a group as an object of its sub fields, a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it. null empties a field. Only fields that get_fields shows can be changed. On a published post the change shows on the site at once. The result has the values before and after, so a change can be put back.",
+            "description": "Change ACF (Advanced Custom Fields) fields of a post, page, custom post type item or term. Give the fields by name with their new values; the other fields are left as they are. Values take the form get_fields returns with format light: text and numbers as they are, an image or file as its attachment ID, a gallery or relationship as an array of IDs, true/false as a boolean, a date as Ymd (such as 20261220), a group as an object of its sub fields, a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it. null empties a field (for an image or file field, ACF 6.0.4 or later). Only fields that get_fields shows can be changed. On a published post the change shows on the site at once. The result has the values before and after, so a change can be put back.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -485,11 +485,25 @@ impl Tool<'_> {
         let mut result = json!({ "type": kind, "id": id, "before": before });
         match self.fields_of(&answer) {
             Ok(saved) => {
+                // 答えに無い名前を null（空にした）と取り違えない
                 let after: Map<String, Value> = fields
                     .keys()
-                    .map(|n| (n.clone(), saved.get(n).cloned().unwrap_or(Value::Null)))
+                    .filter_map(|n| saved.get(n).map(|v| (n.clone(), v.clone())))
                     .collect();
+                let unconfirmed: Vec<&String> =
+                    fields.keys().filter(|n| !saved.contains_key(*n)).collect();
                 result["after"] = Value::Object(after);
+                if !unconfirmed.is_empty() {
+                    result["unconfirmed"] = json!(unconfirmed);
+                    result["note"] = json!(format!(
+                        "WordPress answered that the item was saved, but its answer does not have {}: their values after the change are not known (the field group may no longer be shown in the REST API). Check with get_fields",
+                        unconfirmed
+                            .iter()
+                            .map(|n| format!("'{}'", truncate(n, 64)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
             }
             Err(_) => {
                 result["after"] = Value::Null;
@@ -779,6 +793,25 @@ mod tests {
         .unwrap();
         assert_eq!(result["after"], Value::Null);
         assert!(result["note"].as_str().unwrap().contains("get_fields"));
+
+        // 保存の答えに変えた名前が無い：null とせず、確かめられないと言う
+        let mut relay = FakeRelay::new(vec![
+            post(json!({ "subtitle": "Old", "hero": 12 })),
+            post(json!({ "hero": null })),
+        ]);
+        let result = run(
+            "update_fields",
+            json!({ "id": 5, "fields": { "subtitle": "New", "hero": null } }),
+            &mut relay,
+        )
+        .unwrap();
+        assert_eq!(result["after"], json!({ "hero": null }));
+        assert_eq!(result["unconfirmed"], json!(["subtitle"]));
+        let note = result["note"].as_str().unwrap();
+        assert!(
+            note.contains("'subtitle'") && note.contains("get_fields"),
+            "{note}"
+        );
     }
 
     #[test]

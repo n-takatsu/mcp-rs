@@ -367,12 +367,13 @@ From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [
 | `update_fields` | Changes some fields of an item: `fields` is an object of field names and their new values, up to 50 fields and 100,000 bytes of JSON. The other fields are left as they are. The result has the values before and after, so a change can be put back | `GET` the fields, then `POST /wp-json/wp/v2/<type>/<id>` with `{"acf": {...}}` |
 
 - **Set up ACF first**: ACF 5.11 or later is needed. ACF shows a field group in the REST API only when **Show in REST API** is turned on in the field group's settings (it is off by default), and only on the items its location rules include. In ACF 6.8.12 and later, the REST API can also be turned off for the whole site (**ACF** → **Settings**). Fields that are not shown cannot be read or changed. When an item has no fields, or a name is not one of them, the tools say so and list the item's fields
-- **Values**: `update_fields` takes the values in the form `get_fields` returns with `format: light`. For example: text and numbers as they are; an image or file as its attachment ID (upload it first with `upload_media`); a gallery or relationship as an array of IDs; true/false as a boolean; a date as `Ymd` (such as `20261220`); a link as an object with `title`, `url` and `target`; a group as an object of its sub fields; a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it (each row of flexible content needs `acf_fc_layout`). `null` empties a field. ACF checks some values (for example an e-mail field) and the site answers 400; the error says which value and why
+- **Values**: `update_fields` takes the values in the form `get_fields` returns with `format: light`. For example: text and numbers as they are; an image or file as its attachment ID (upload it first with `upload_media`); a gallery or relationship as an array of IDs; true/false as a boolean; a date as `Ymd` (such as `20261220`); a link as an object with `title`, `url` and `target`; a group as an object of its sub fields; a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it (each row of flexible content needs `acf_fc_layout`). `null` empties a field (for an image or file field, ACF 6.0.4 or later: older versions may not accept it). ACF checks some values (for example an e-mail field) and the site answers 400; the error says which value and why
 - **Only known names**: ACF ignores names that are not its fields, so `update_fields` first reads the item's fields and refuses names that are not among them, sending nothing
 - **The change is live**: on a published post, a changed field shows on the site at once. WordPress also counts it as an update of the post (its modified date changes)
 - **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to edit the item (for example, an Editor for others' posts). The tools read with `context=edit`, so reading needs that too. Users' fields are not read or changed (users are personal data, and mcp-rs does not let plugins change users). ACF's options pages are not in the REST API, so the plugin cannot use them
 - `get_fields` is marked read-only, so mcp-rs lets it send only `GET`. `update_fields` is not, so MCP clients that ask before running such tools ask you first
-- When changing fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_fields` before trying again
+- When changing fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_fields` before trying again. If the site's answer to the change lacks a field that was changed (for example, Show in REST API was turned off in between), the result does not guess its value: the field is listed in `unconfirmed`, and the note asks you to check with `get_fields`
+- `update_fields` sends two requests in one call (it reads the fields, then changes them). Keep the site's `timeout_seconds` (in `[handlers.wordpress.sites.<name>]`, 30 seconds by default) short and the plugin's `call_timeout_seconds` long enough, for example `timeout_seconds = 10` and `call_timeout_seconds = 60` (as below). The time also counts waiting for an earlier call to the same plugin to finish: call the tools one at a time. If a call still reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`) and does not say whether the fields were changed; the change may still be made, and mcp-rs stops the plugin, so its tools (`get_fields` too) fail until mcp-rs restarts. Check the item in WordPress's editor (or restart mcp-rs and call `get_fields`) before trying again
 
 Build it from a clone of the repository:
 
@@ -384,10 +385,15 @@ cargo build --release --manifest-path plugins/acf/Cargo.toml
 Then name the site (`blog` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
 
 ```toml
+[handlers.wordpress.sites.blog]
+# url and the credentials, as they are
+timeout_seconds = 10
+
 [[plugins]]
 name = "acf"
 command = "C:/tools/mcp-rs-acf.exe"   # where you put the program
 wordpress_sites = ["blog"]
+call_timeout_seconds = 60
 ```
 
 - With more than one site in `wordpress_sites`, every tool takes `site`
