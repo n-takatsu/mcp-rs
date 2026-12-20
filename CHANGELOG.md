@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WordPressのプラグインRedirectionのリダイレクトを扱うプラグインを足した
+  （#789の1つ目。`plugins/redirection`、本体とは別のパッケージ）。
+  `wordpress_sites`の仕組みで、本体に登録したサイトをパスワードを持たずに使う
+  - `get_redirects`・`get_redirect_groups`（読み取り専用）で一覧を読み、
+    `create_redirect`で足し（既定は301。記事のスラッグを変えたときに、古い
+    URLから張る）、`update_redirect`で行き先・コード・題を変えたり、止めたり
+    する。削除はしない（Redirectionの管理画面で消す）
+  - 足す前に、同じ元のリダイレクト・自分へのリダイレクト・行き先から元へ
+    戻すリダイレクト（行き来して開けなくなる）を断る
+- AIがテーマ・CSSの変更を、手元の使い捨てのWordPressで試して確かめられる
+  ようにした（#839）。mcp-rsはコンテナを起動しない（人が`wp-env`等で立て、
+  サイトとして登録する）
+  - 手元の機械（`localhost`・`127.x.x.x`・`[::1]`）のサイトだけ、`http://`で
+    つなげる。そこから機械の外へは転送されない。`mcp-rs init`・
+    `mcp-rs wordpress-keyring set`も受け付ける
+  - サイトの設定に`debug_log`（`debug.log`の場所）を書くと、`get_debug_log`で
+    その末尾を読める（読み取り専用。既定は無し）。パスワード・トークン・
+    Authorization・Cookie・メールアドレスらしい部分を伏せてから返す。
+    本番のサーバーから読む経路は別のIssue（#924）にする
 - Mastodonで記事の公開を告知するプラグインを足した（#840。`plugins/mastodon`、
   本体とは別のパッケージ）。microCMSのプラグインと同じ`api_sites`の仕組みを
   使い、アクセストークンを持たずに、本体を通してMastodonのAPIを使う

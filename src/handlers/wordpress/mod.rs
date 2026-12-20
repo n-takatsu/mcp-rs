@@ -32,6 +32,7 @@ mod client;
 mod comments;
 mod consolidated;
 mod copy;
+mod debug_log;
 mod discovery;
 mod dispatch;
 mod embeds;
@@ -392,6 +393,8 @@ pub struct WordPressHandler {
     allowed_abilities: Arc<Vec<String>>,
     /// 汎用のRESTツールで使ってよい名前空間とメソッド（#788）
     rest_namespaces: Arc<Vec<AllowedRestNamespace>>,
+    /// `get_debug_log`で読む`debug.log`の場所（#839）。無ければ、ツールを出さない
+    debug_log: Option<PathBuf>,
     /// メニューを変える操作を、1つずつにする（#786。PR #890のレビュー）。
     /// 一覧を読んでから順を書き換えるまでに、ほかの要求が同じメニューを
     /// 変えると、古い一覧で計算した順で上書きする
@@ -499,10 +502,12 @@ impl WordPressHandler {
                 ));
             }
         }
-        // URL検証 - HTTPS強制
-        if !config.url.starts_with("https://") {
+        // URL検証 - HTTPS強制。手元の機械の使い捨てのサイト（`wp-env`等）だけは
+        // `http://`を許す（#839。送るものが機械の外に出ない）
+        let local = crate::security::keyring_store::is_local_http_url(&config.url);
+        if !config.url.starts_with("https://") && !local {
             return Err(format!(
-                "Insecure URL detected: {}. Only HTTPS connections are allowed for security reasons.",
+                "Insecure URL detected: {}. Only HTTPS connections are allowed for security reasons (http:// only for a site on this machine: localhost, 127.0.0.1 or [::1]).",
                 config.url
             ));
         }
@@ -510,14 +515,38 @@ impl WordPressHandler {
         // タイムアウト設定付きのHTTPクライアントを作成
         let timeout_secs = config.timeout_seconds.unwrap_or(30);
         let builder = || {
-            Client::builder()
+            let builder = Client::builder()
                 .timeout(Duration::from_secs(timeout_secs)) // 設定可能なタイムアウト
                 .connect_timeout(Duration::from_secs(10)) // 接続タイムアウト: 10秒
                 .user_agent("mcp-rs/1.0") // User-Agentを設定
-                .https_only(true) // HTTPS強制
-                .min_tls_version(reqwest::tls::Version::TLS_1_2) // TLS 1.2以上を要求
+                .https_only(!local) // HTTPS強制（手元の機械のサイトを除く）
+                .min_tls_version(reqwest::tls::Version::TLS_1_2); // TLS 1.2以上を要求
+                                                                  // 手元の機械のサイトには、プロキシ（環境変数の`HTTP_PROXY`等）を
+                                                                  // 通さない。通すと、資格情報が`http://`のまま機械の外へ出る
+                                                                  // （PR #925のレビュー）
+            if local {
+                builder.no_proxy()
+            } else {
+                builder
+            }
+        };
+        // 手元の機械のサイトからは、機械の外へ転送されない（資格情報を
+        // `http://`で外へ送らない。#839）
+        let redirect = if local {
+            reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 10
+                    && crate::security::keyring_store::is_loopback_url(attempt.url())
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            })
+        } else {
+            reqwest::redirect::Policy::default()
         };
         let client = builder()
+            .redirect(redirect)
             .build()
             .map_err(|e| format!("HTTP client build failed: {}", e))?;
         let rest_client = builder()
@@ -559,6 +588,7 @@ impl WordPressHandler {
         }
         let rest_namespaces =
             check_rest_namespaces(config.rest_namespaces.as_deref().unwrap_or_default())?;
+        let debug_log = debug_log::check_debug_log_path(config.debug_log.as_deref())?;
 
         Ok(Self {
             client,
@@ -574,6 +604,7 @@ impl WordPressHandler {
             allowed_post_types: Arc::new(allowed_post_types),
             allowed_abilities: Arc::new(allowed_abilities),
             rest_namespaces: Arc::new(rest_namespaces),
+            debug_log,
             menu_lock: Default::default(),
             type_endpoints: Default::default(),
             page_speed: Default::default(),
@@ -653,7 +684,11 @@ impl McpHandler for WordPressHandler {
     }
 
     async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
-        let tools = tool_definitions();
+        let mut tools = tool_definitions();
+        // `debug_log`を設定したサイトだけ（#839）
+        if self.debug_log.is_some() {
+            tools.push(debug_log::debug_log_tool_definition());
+        }
         Ok(tools
             .into_iter()
             .map(|tool| {
@@ -917,6 +952,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -952,6 +988,7 @@ mod tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                debug_log: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -984,6 +1021,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -1007,6 +1045,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -1037,6 +1076,7 @@ mod tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                debug_log: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -1837,6 +1877,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };

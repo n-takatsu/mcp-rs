@@ -153,7 +153,7 @@ url = "https://shop.example.com"
 keyring = "shop"
 ```
 
-- **Tools**: the tools stay the same. Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default. One tool is added: `copy_post_between_sites` (v0.33.0 and later; see [Copying a post to another site](#copy-between-sites))
+- **Tools**: the tools stay the same. Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default. One tool is added: `copy_post_between_sites` (v0.33.0 and later; see [Copying a post to another site](#copy-between-sites)). `get_debug_log` is listed when a site has `debug_log` (v0.34.0 and later; see [Trying changes on a disposable site](#sandbox))
 - **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []`, `abilities = []` or `rest_namespaces = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
 - **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
 - **Credentials**: each site has its own, preferably a dedicated user with an Application Password on that site. Store them with `mcp-rs wordpress-keyring set <name>` for each site
@@ -187,6 +187,43 @@ With one site, `url` and the credentials can still be written directly in `[hand
 - **Permissions**: the tool changes the target site, so it is not in `@read_only`. In HTTP mode, allow `copy_post_between_sites` by name in an API key's or access token's `tools`. As with the other tools, the limit applies to every site
 - **Rate limit and audit log**: the call counts against the rate limit of both sites, and is recorded in the audit log with each site's URL (the source post's ID, and the new post's ID)
 - **When something fails partway**: the error lists the categories, tags and media created on the target site for this copy, and, separately, the categories and tags that may have been created (the target site answered without their IDs: check them with `get_terms`). The post may have been created even when the answer did not arrive. Before copying again or deleting the media with `delete_item` with `type` `media`, look for it on the target site with `get_posts`, giving its `site` and the same `post_type` and `status` as the copy (`draft` by default: without `status`, `get_posts` lists only published posts). If you find it, read it with `get_post` to see which media its content and featured image use, and delete only the media it does not use. The copy keeps running to the end, and is recorded in the audit log, even when the MCP client stops waiting (for example, when an HTTP request times out)
+
+### Trying changes on a disposable site {#sandbox}
+
+Before an AI changes a theme or CSS on the real site, it can try the change on a disposable WordPress on your machine and read the PHP errors it causes (v0.34.0 and later). mcp-rs does not start the disposable site itself: you start it, for example with [wp-env](https://developer.wordpress.org/block-editor/reference-guides/packages/packages-env/) (it needs Docker and Node.js), and add it to mcp-rs as another site.
+
+1. In a folder, write `.wp-env.json`. `themes` puts your theme's folder in the site, `mappings` puts the site's `wp-content/logs` in a folder on your machine, and `config` turns on the log there. `WP_ENVIRONMENT_TYPE = "local"` lets WordPress make Application Passwords without HTTPS:
+
+   ```json
+   {
+     "themes": ["./my-theme"],
+     "mappings": { "wp-content/logs": "./logs" },
+     "config": {
+       "WP_DEBUG": true,
+       "WP_DEBUG_LOG": "/var/www/html/wp-content/logs/debug.log",
+       "WP_DEBUG_DISPLAY": false,
+       "WP_ENVIRONMENT_TYPE": "local"
+     }
+   }
+   ```
+
+2. Run `npx @wordpress/env start` in that folder. The site is at `http://localhost:8888`
+3. Make an Application Password: `npx @wordpress/env run cli wp user application-password create admin mcp-rs --porcelain`, and store it with `mcp-rs wordpress-keyring set sandbox` (the site URL `http://localhost:8888`, the user `admin`, and the password printed)
+4. Add the site to the config file, with the full path of the log. If your config has the one-site form (`url` and the credentials directly in `[handlers.wordpress]`), first move your site to its own table under `sites` and set `default_site` (see [Using more than one site](#sites)), or run `mcp-rs init` and add the site there:
+
+   ```toml
+   [handlers.wordpress.sites.sandbox]
+   url = "http://localhost:8888"
+   keyring = "sandbox"
+   debug_log = "C:/wp-sandbox/logs/debug.log"
+   ```
+
+5. Ask the AI to copy posts from the real site with `copy_post_between_sites` (`to_site: "sandbox"`), to try the change with `site: "sandbox"`, and to read the errors with `get_debug_log`. Run `npx @wordpress/env destroy` to delete the site when you are done
+
+- **`http://` only on this machine**: mcp-rs connects to WordPress over HTTPS, except to `localhost`, `127.x.x.x` and `[::1]`, where nothing sent leaves the machine. Such a site is not redirected anywhere else, and is reached without a proxy (`HTTP_PROXY` and the like are not used). `mcp-rs init` and `mcp-rs wordpress-keyring set` accept these URLs too. Plugins' `wordpress_sites` still need `https://`. `measure_page_speed` cannot measure such a site, because PageSpeed Insights cannot reach your machine
+- **`get_debug_log`**: listed only when a site has `debug_log`. With more than one site, `site` must name such a site when the default site has none. It reads only the file at `debug_log`, on the machine mcp-rs runs on: the full path of the file, which may not exist yet (WordPress writes it at the first error). With `sites`, write `debug_log` in the site's table. It returns the last `lines` lines (100 by default, up to 500) from the last 256 KB of the file, only those that contain `contains` (ignoring case) when given, and cuts lines over 1,000 characters. It does not show where the file is
+- **Hidden values**: before returning the lines, `get_debug_log` replaces values that look like passwords, tokens, secret keys, Authorization and Cookie values, user names and passwords in URLs, Application Passwords and JWTs with `[REDACTED]`, and email addresses with `[EMAIL]`, and says in how many lines. It cannot find every secret or other personal data (such as names in a copied post), so read the log of a real site only when that is acceptable. Reading the log of a server elsewhere is not available yet ([#924](https://github.com/n-takatsu/mcp-rs/issues/924))
+- **Permissions**: `get_debug_log` changes nothing, so it is in `@read_only`, and is recorded in the audit log like the other tools
 
 ## Prompts {#prompts}
 
@@ -541,11 +578,13 @@ Or change the slug of an existing post or page. Only the slug is changed:
 }
 ```
 
+Changing the slug of a published post or page changes its URL, so links and search results to the old URL may stop working. WordPress itself sends visitors from a post's old slug to the new one in many cases, but not in all (for example, for pages). When the site uses the WordPress plugin Redirection, the AI can add a 301 from the old URL with [the Redirection plugin of mcp-rs](../plugins/#the-redirection-plugin) (v0.34.0 and later)
+
 Notes:
 
 - WordPress may change the slug you pass. It removes characters that cannot be used in a URL, and appends `-2` and so on if another post already uses the slug. The tool result shows the actual slug, for example `Slug: my-first-post-2`
 - For a draft, WordPress keeps the slug as given and makes it unique when the post is published
-- Changing the slug of a published post changes its URL. Whether the old URL redirects depends on WordPress and your plugins; mcp-rs does not set up redirects
+- Changing the slug of a published post changes its URL. Whether the old URL redirects depends on WordPress and your plugins; `update_post` itself does not set up a redirect. With the Redirection plugin of mcp-rs configured, add one separately with its `create_redirect` (offered as `redirection__create_redirect`)
 - An empty `slug`, or one with no letters or digits once HTML tags and entities are removed and percent-encoding is decoded (such as `!!!`, `&amp;` or `%c2%a0`, which WordPress would make empty), is rejected. Omit `slug` to leave it unchanged
 
 ## Content Retrieval
