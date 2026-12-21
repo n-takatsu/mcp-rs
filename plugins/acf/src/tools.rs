@@ -153,7 +153,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
         json!({
             "name": "update_fields",
             "title": "Change the custom fields",
-            "description": "Change ACF (Advanced Custom Fields) fields of a post, page, custom post type item or term. Give the fields by name with their new values; the other fields are left as they are. Values take the form get_fields returns with format light: text and numbers as they are, an image or file as its attachment ID, a gallery or relationship as an array of IDs, true/false as a boolean, a date as Ymd (such as 20261220), a group as an object of its sub fields, a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it. null empties a field (for an image or file field, ACF 6.0.4 or later). Only fields that get_fields shows can be changed. On a published post the change shows on the site at once. The result has the values before and after, so a change can be put back.",
+            "description": "Change ACF (Advanced Custom Fields) fields of a post, page, custom post type item or term. Give the fields by name with their new values; the other fields are left as they are. Values take the form get_fields returns with format light: text and numbers as they are, an image or file as its attachment ID, a gallery or relationship as an array of IDs, true/false as a boolean, a date as Ymd (such as 20261220), a group as an object of its sub fields, a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it. null empties a field (for an image or file field, ACF 6.0.4 or later). Only fields that get_fields shows can be changed. On a published post the change shows on the site at once. The result has the values before and after, so a change can be put back (before is read just before the change: if someone else changes the same fields in between, it is not what was overwritten).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -506,9 +506,10 @@ impl Tool<'_> {
                 }
             }
             Err(_) => {
-                result["after"] = Value::Null;
+                result["after"] = json!({});
+                result["unconfirmed"] = json!(fields.keys().collect::<Vec<_>>());
                 result["note"] = json!(
-                    "WordPress answered that the item was saved, but its answer has no fields to check: check with get_fields"
+                    "WordPress answered that the item was saved, but its answer has no fields to check: their values after the change are not known. Check with get_fields"
                 );
             }
         }
@@ -791,7 +792,8 @@ mod tests {
             &mut relay,
         )
         .unwrap();
-        assert_eq!(result["after"], Value::Null);
+        assert_eq!(result["after"], json!({}));
+        assert_eq!(result["unconfirmed"], json!(["subtitle"]));
         assert!(result["note"].as_str().unwrap().contains("get_fields"));
 
         // 保存の答えに変えた名前が無い：null とせず、確かめられないと言う
