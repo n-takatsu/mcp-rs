@@ -95,7 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_post_markdown`・`get_post_blocks`・`check_social_preview`・
   `check_post_structure`・`get_revision`・`compare_revisions`・
   `get_media_item`・`get_unused_media`・`get_menu_items`・`delete_post`・
-  `delete_comment`・`delete_media`・`delete_term`・`delete_menu_item`（#926）。
+  `delete_comment`・`delete_media`・`delete_term`・`delete_menu_item`・
+  `set_featured_image`・`update_comment`・`set_front_page`（#926）。
   下の「Changed」のとおり、ほかのツールにまとめた。ツールの一覧には出さないが、
   この版のあいだは前の版の引数で受け付け、代わりのツールとして動かし、結果に
   次の版でなくなることと使い方を書き添える。#795・#876のときと同じ扱い:
@@ -167,6 +168,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     （消したものの種類）を付ける
   - ツールの説明・エラーの文・プロンプト（`review_post_seo`・`announce_post`）に
     出てくるツール名を、新しい名前にした
+- **WordPressの書き込みのツールを3つまとめ、ツールを41個から38個にした**
+  （#926。WordPressのツールは40個から37個。互換性の無い変更。古い名前は、
+  この版のあいだ受け付ける。上の「Deprecated」）。書き込みのツールは、
+  書き込みのツールにだけまとめた。メニューの項目を作る`create_menu_item`と
+  変える`update_menu_item`は、引数の意味が違う（リンク先は作るときだけ決める）
+  ので、まとめていない
+  - `update_post`: `featured_media_id`で、アイキャッチ画像を付ける・替える
+    （これまでの`set_featured_image`）。WordPressが画像を付けなかったら
+    （無いメディアのID等）、結果でそう伝える。ほかに変えたものが無ければ
+    エラーにする。これまでの`update_post`は、何も言わなかった。数でない
+    `featured_media_id`は、送らずに断る（これまでは、黙って捨てていた）
+  - `update_comments`: 各項目に`content`（本文）を足した（これまでの
+    `update_comment`）。`status`は、`content`があれば省ける。1件だけでも使う。
+    本文そのものは、結果に書かない
+  - `update_settings`: トップページの設定（これまでの`set_front_page`）は、
+    `show_on_front`・`page_on_front`・`page_for_posts`で変える。`show_on_front`が
+    `page`・`posts`のほかの値、IDが数でない値は、送らずに断る（これまでは、
+    黙って捨てるか、そのまま送っていた）。保存された設定が求めたものと違えば、
+    エラーにする。結果に、トップページ・投稿の一覧のページのIDを足した
+  - 前の版の名前で呼んだときの結果の文は、代わりのツールの文になる
+    （`update_comment`は「Changed 1 comment: …」、`set_front_page`は
+    「Settings updated successfully: …」）
 - 互換性: プロンプト`announce_post`が使うツールを、`check_social_preview`から
   `check_post`にした。HTTPモードで、APIキー・アクセストークンの`tools`に
   `check_social_preview`だけを書いていると、このプロンプトは一覧に出ない。

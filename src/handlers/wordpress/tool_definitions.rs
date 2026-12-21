@@ -661,7 +661,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_comments".to_string(),
             title: Some("List comments".to_string()),
-            description: "List WordPress comments, optionally for one post: ID, post, parent, status, author name, date and content. Only approved comments by default; use status 'hold' to find comments awaiting moderation. Commenters' email and IP addresses are never returned. Use update_comment to approve, hold or mark as spam, create_comment to reply, and delete_item with type 'comment' to delete.".to_string(),
+            description: "List WordPress comments, optionally for one post: ID, post, parent, status, author name, date and content. Only approved comments by default; use status 'hold' to find comments awaiting moderation. Commenters' email and IP addresses are never returned. Use update_comments to approve, hold or mark as spam, create_comment to reply, and delete_item with type 'comment' to delete.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -766,7 +766,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "delete_item".to_string(),
             title: Some("Delete a post, comment, media file, term or menu item".to_string()),
-            description: "Delete one item, chosen by type and id: a post, page or custom post type item ('post'), a comment ('comment'), a file of the media library ('media'), a category, tag or term of a custom taxonomy ('term'), or an item of a navigation menu ('menu_item'). Confirm with the user first. A post or a comment is moved to the trash by default, where it can be restored in the WordPress admin; with force: true it is deleted permanently (a post with its revisions) and cannot be restored. Media and terms have no trash (media: by default), so force must be true, and they are then deleted permanently. A media file is deleted together with its resized copies, and posts that show it (in their content or as a featured image) will show a broken image. A term is removed from every post that has it; posts that were only in a deleted category are moved to the default category, which itself cannot be deleted. A menu item is removed permanently without force (menu items have no trash); its sub-items move up to its place, and the linked post or page is not changed. To only take a post off the site, use update_post with status 'draft' or 'private' instead; to only hide a comment, use update_comment with status 'hold' or 'spam'. Returns the ID and whether the item was trashed or deleted.".to_string(),
+            description: "Delete one item, chosen by type and id: a post, page or custom post type item ('post'), a comment ('comment'), a file of the media library ('media'), a category, tag or term of a custom taxonomy ('term'), or an item of a navigation menu ('menu_item'). Confirm with the user first. A post or a comment is moved to the trash by default, where it can be restored in the WordPress admin; with force: true it is deleted permanently (a post with its revisions) and cannot be restored. Media and terms have no trash (media: by default), so force must be true, and they are then deleted permanently. A media file is deleted together with its resized copies, and posts that show it (in their content or as a featured image) will show a broken image. A term is removed from every post that has it; posts that were only in a deleted category are moved to the default category, which itself cannot be deleted. A menu item is removed permanently without force (menu items have no trash); its sub-items move up to its place, and the linked post or page is not changed. To only take a post off the site, use update_post with status 'draft' or 'private' instead; to only hide a comment, use update_comments with status 'hold' or 'spam'. Returns the ID and whether the item was trashed or deleted.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -991,7 +991,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "create_comment".to_string(),
             title: Some("Create a comment or reply".to_string()),
-            description: "Create a comment, usually a reply to another comment (parent), as the configured WordPress user. WordPress comments have no drafts, so by default the comment is held for moderation and is not shown on the site until approved (update_comment with status 'approve', or in the WordPress admin). Pass status 'approve' to publish it at once. The status is always sent, so the configured user needs the moderate_comments capability (Editor or Administrator role); without it WordPress refuses the comment. WordPress saves a new comment as approved and then sets the requested status within the same request, so plugins that run when a comment is saved may briefly see a held comment as approved. Returns the new comment's ID, post, parent and status.".to_string(),
+            description: "Create a comment, usually a reply to another comment (parent), as the configured WordPress user. WordPress comments have no drafts, so by default the comment is held for moderation and is not shown on the site until approved (update_comments with status 'approve', or in the WordPress admin). Pass status 'approve' to publish it at once. The status is always sent, so the configured user needs the moderate_comments capability (Editor or Administrator role); without it WordPress refuses the comment. WordPress saves a new comment as approved and then sets the requested status within the same request, so plugins that run when a comment is saved may briefly see a held comment as approved. Returns the new comment's ID, post, parent and status.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1019,41 +1019,16 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             ..Default::default()
         },
         Tool {
-            name: "update_comment".to_string(),
-            title: Some("Moderate or edit a comment".to_string()),
-            description: "Change a comment's status (approve, hold for moderation, mark as spam, move to trash) or its text. Approving a comment publishes it on the site; marking it as spam or moving it to the trash takes it off the site. Use delete_item with type 'comment' to delete it permanently. Returns the comment's ID, post, parent and new status.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "comment_id": {
-                        "type": "number",
-                        "description": "Comment ID"
-                    },
-                    "status": {
-                        "type": "string",
-                        "enum": COMMENT_SET_STATUSES,
-                        "description": "'approve' (published), 'hold' (back to awaiting moderation), 'spam', or 'trash'"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "New comment text"
-                    }
-                },
-                "required": ["comment_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
             name: "update_comments".to_string(),
-            title: Some("Moderate many comments".to_string()),
-            description: format!("Change the status of up to {MAX_BULK_COMMENTS} comments at once, for example to sort the comments awaiting moderation (get_comments with status 'hold') into approved, spam and trash. Approving publishes a comment; spam and trash take it off the site. The list is checked before anything is sent; then the comments are changed one by one, and a failure does not stop the rest. Returns each comment's new status; if any failed, the result is an error that lists which were changed, which were not, and which may or may not have changed (check those with get_comments before trying again)."),
+            title: Some("Moderate or edit comments".to_string()),
+            description: format!("Change the status (approve, hold for moderation, mark as spam, move to trash) or the text of one comment or of up to {MAX_BULK_COMMENTS} comments at once, for example to sort the comments awaiting moderation (get_comments with status 'hold') into approved, spam and trash. Approving publishes a comment; spam and trash take it off the site. Use delete_item with type 'comment' to delete a comment permanently. The list is checked before anything is sent; then the comments are changed one by one, and a failure does not stop the rest. Returns each comment's new status; if any failed, the result is an error that lists which were changed, which were not, and which may or may not have changed (check those with get_comments before trying again)."),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "comments": {
                         "type": "array",
                         "maxItems": MAX_BULK_COMMENTS,
-                        "description": "The comments to change, each once",
+                        "description": "The comments to change, each once, with status, content or both",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1065,9 +1040,13 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                                     "type": "string",
                                     "enum": COMMENT_SET_STATUSES,
                                     "description": "'approve' (published), 'hold' (awaiting moderation), 'spam', or 'trash'"
+                                },
+                                "content": {
+                                    "type": "string",
+                                    "description": "New comment text (optional)"
                                 }
                             },
-                            "required": ["comment_id", "status"]
+                            "required": ["comment_id"]
                         }
                     }
                 },
@@ -1079,7 +1058,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
             name: "upload_media".to_string(),
             title: Some("Upload a media file".to_string()),
             description: format!(
-                "Upload an image, PDF, video or audio file to the WordPress media library. Pass either file_path (a file on the machine where mcp-rs runs, when allowed by upload_allowed_dirs; preferred) or file_data (base64, with filename and mime_type; only for small files, as it is slow). The filename extension and the file's content must match mime_type. Size is capped at {} MiB; with file_data, the transport's message size limit (including base64 overhead) usually applies first. A JPEG, PNG or WebP image can be made smaller before it is sent: max_width and max_height shrink it (never enlarge), convert_to 'webp' converts it to WebP, and quality sets the quality (default 80). A photo from a phone or camera is often several MB and over 4000px: shrinking it to about 1200-2000px makes the site faster. A rewritten image keeps its colors and is turned upright, but its EXIF data (such as the location) is removed. Returns the new media ID and URL, and the size before and after when the image was rewritten; use the ID with set_featured_image or featured_media_id.",
+                "Upload an image, PDF, video or audio file to the WordPress media library. Pass either file_path (a file on the machine where mcp-rs runs, when allowed by upload_allowed_dirs; preferred) or file_data (base64, with filename and mime_type; only for small files, as it is slow). The filename extension and the file's content must match mime_type. Size is capped at {} MiB; with file_data, the transport's message size limit (including base64 overhead) usually applies first. A JPEG, PNG or WebP image can be made smaller before it is sent: max_width and max_height shrink it (never enlarge), convert_to 'webp' converts it to WebP, and quality sets the quality (default 80). A photo from a phone or camera is often several MB and over 4000px: shrinking it to about 1200-2000px makes the site faster. A rewritten image keeps its colors and is turned upright, but its EXIF data (such as the location) is removed. Returns the new media ID and URL, and the size before and after when the image was rewritten; use the ID as featured_media_id of create_post or update_post.",
                 MAX_UPLOAD_SIZE_BYTES / (1024 * 1024)
             ),
             input_schema: serde_json::json!({
@@ -1133,7 +1112,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_media".to_string(),
             title: Some("List or read media files".to_string()),
-            description: format!("Read the WordPress media library. Changes nothing and deletes nothing. With no arguments, lists the files (at most 10,000): ID, title, MIME type, URL, alt text and date, with the total number of files. With media_id, reads one file: its title, alt text and URL. With missing_alt, lists only the images without alt text, to fix them with update_media. With unused, lists the media files that no post seems to use: not in the content or as the featured image of any post or page (or allowed custom post type) in any status, and not the site logo or icon. That reads the whole media library and every post, so it can take a while on a large site, and needs credentials that may edit others' posts (Editor or Administrator). The result is a list of candidates, the oldest first (at most {MAX_UNUSED_MEDIA_LISTED}): widgets, theme header and background images, menus, custom fields and plugin data are not checked, so check each one before deleting it with delete_item (which deletes media permanently). Use update_media to change a file's title, alt text or caption, and the ID as featured_media_id or with set_featured_image."),
+            description: format!("Read the WordPress media library. Changes nothing and deletes nothing. With no arguments, lists the files (at most 10,000): ID, title, MIME type, URL, alt text and date, with the total number of files. With media_id, reads one file: its title, alt text and URL. With missing_alt, lists only the images without alt text, to fix them with update_media. With unused, lists the media files that no post seems to use: not in the content or as the featured image of any post or page (or allowed custom post type) in any status, and not the site logo or icon. That reads the whole media library and every post, so it can take a while on a large site, and needs credentials that may edit others' posts (Editor or Administrator). The result is a list of candidates, the oldest first (at most {MAX_UNUSED_MEDIA_LISTED}): widgets, theme header and background images, menus, custom fields and plugin data are not checked, so check each one before deleting it with delete_item (which deletes media permanently). Use update_media to change a file's title, alt text or caption, and the ID as featured_media_id of create_post or update_post."),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1189,26 +1168,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     }
                 },
                 "required": ["media_id"]
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "set_featured_image".to_string(),
-            title: Some("Set a post's featured image".to_string()),
-            description: "Set or replace the featured image (thumbnail) of an existing post, using a media ID from upload_media or get_media, for example right after uploading it. Only the featured image is changed; to change it together with other fields, use update_post with featured_media_id. Returns the post ID.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "post_id": {
-                        "type": "number",
-                        "description": "Post ID to update"
-                    },
-                    "media_id": {
-                        "type": "number",
-                        "description": "Media ID for featured image"
-                    }
-                },
-                "required": ["post_id", "media_id"]
             }),
             ..Default::default()
         },
@@ -1272,7 +1231,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "featured_media_id": {
                         "type": "number",
-                        "description": "Featured image media ID (optional)"
+                        "description": "Media ID (from upload_media or get_media) to set or replace the featured image (thumbnail), for example right after uploading it (optional). If WordPress does not set it, the result says so"
                     },
                     "slug": {
                         "type": "string",
@@ -1286,7 +1245,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "get_settings".to_string(),
             title: Some("Read site settings".to_string()),
-            description: "Read the main WordPress site settings: site title, tagline, what the front page shows, posts per page and language (time zone and the default category are not shown). Needs administrator credentials. Use update_settings to change them, or set_front_page for the front page.".to_string(),
+            description: "Read the main WordPress site settings: site title, tagline, what the front page shows, posts per page and language (time zone and the default category are not shown). Needs administrator credentials. Use update_settings to change them.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -1297,7 +1256,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "update_settings".to_string(),
             title: Some("Change site settings".to_string()),
-            description: "Change WordPress site settings: site title, tagline, time zone, language, posts per page, default category, and the front page. Only the fields given are changed, and the changes apply to the live site at once. Needs administrator credentials. Read the current values with get_settings first. Returns the site title, tagline and what the front page shows.".to_string(),
+            description: "Change WordPress site settings: site title, tagline, time zone, language, posts per page, default category, and what the front page shows. Only the fields given are changed, and the changes apply to the live site at once. Needs administrator credentials. Read the current values with get_settings first. To show a static page as the front page, pass show_on_front 'page' with page_on_front (a page ID from get_posts with post_type 'page'); to show the latest posts, pass show_on_front 'posts'. Returns the site title, tagline and what the front page shows.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1315,16 +1274,16 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "show_on_front": {
                         "type": "string",
-                        "description": "What to show on front page",
+                        "description": "What the front page shows: 'page' (a static page; give page_on_front) or 'posts' (the latest posts)",
                         "enum": ["posts", "page"]
                     },
                     "page_on_front": {
                         "type": "number",
-                        "description": "Static front page ID (when show_on_front is 'page')"
+                        "description": "ID of the page to show as the front page. Pass show_on_front 'page' with it: while the site shows the latest posts, the ID alone changes nothing on the site"
                     },
                     "page_for_posts": {
                         "type": "number",
-                        "description": "Posts page ID (when show_on_front is 'page')"
+                        "description": "ID of a page on which to list the posts, when the front page itself is not that list. 0 removes the posts page"
                     },
                     "posts_per_page": {
                         "type": "number",
@@ -1337,31 +1296,6 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     "language": {
                         "type": "string",
                         "description": "Site language code (e.g., 'ja', 'en_US')"
-                    }
-                },
-                "required": []
-            }),
-            ..Default::default()
-        },
-        Tool {
-            name: "set_front_page".to_string(),
-            title: Some("Choose what the front page shows".to_string()),
-            description: "Choose what the site's front page shows: a static page (page_id, from get_posts with post_type 'page'), or the latest posts (show 'posts', optionally with the page that lists the posts). This changes the live site at once. Needs administrator credentials. Returns what the front page now shows.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "show": {
-                        "type": "string",
-                        "enum": ["page", "posts"],
-                        "description": "'page' (a static page, the default when page_id is given) or 'posts' (the latest posts)"
-                    },
-                    "page_id": {
-                        "type": "number",
-                        "description": "ID of the page to show as the front page (with show 'page')"
-                    },
-                    "posts_page_id": {
-                        "type": "number",
-                        "description": "ID of a page on which to list the posts, when the front page itself is not that list (optional, with show 'posts'). 0 removes the posts page"
                     }
                 },
                 "required": []

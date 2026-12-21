@@ -258,7 +258,7 @@ The content the AI client writes comes partly from what it reads: a web page, a 
 
 ### Tools merged in v0.34.0 {#tools-merged-in-v0340}
 
-v0.34.0 merged the tools that read the same kind of thing, and the five tools that delete, so that the AI client has fewer tools to choose from: 58 tools became 41 (40 for WordPress, and `mcp_rs_status`). Tools are merged only with tools of the same kind: a tool that only reads is still read-only (`readOnlyHint`), and the only merged tool that deletes is `delete_item`. So `@read_only` in `tools` (see [Limiting tools](../security/)) and the client's confirmation before a change work as before.
+v0.34.0 merged the tools that read the same kind of thing, the five tools that delete, and three tools that change something another tool also changes, so that the AI client has fewer tools to choose from: 58 tools became 38 (37 for WordPress, and `mcp_rs_status`). Tools are merged only with tools of the same kind: a tool that only reads is still read-only (`readOnlyHint`), the only merged tool that deletes is `delete_item`, and a tool that changes is merged only into a tool that changes. So `@read_only` in `tools` (see [Limiting tools](../security/)) and the client's confirmation before a change work as before.
 
 | Up to v0.33.0 | From v0.34.0 |
 |---------------|--------------|
@@ -279,10 +279,13 @@ v0.34.0 merged the tools that read the same kind of thing, and the five tools th
 | `delete_media` | `delete_item` with `type` `media`, and `id` in place of `media_id` |
 | `delete_term` | `delete_item` with `type` `term`, and `id` in place of `term_id` |
 | `delete_menu_item` | `delete_item` with `type` `menu_item`, and `id` in place of `item_id` |
+| `set_featured_image` | `update_post` with `featured_media_id` in place of `media_id` |
+| `update_comment` | `update_comments` with `comments`: a list of one `{comment_id, status, content}` |
+| `set_front_page` | `update_settings` with `show_on_front` in place of `show`, `page_on_front` in place of `page_id`, and `page_for_posts` in place of `posts_page_id` |
 
 The names of v0.33.0 are not in the list of tools any more, but mcp-rs accepts them during v0.34.0 with the arguments they had, runs the new tool, and adds a note to the result that the name will be removed in the next version. Replace them in prompts and scripts.
 
-- **`tools` of an API key or access token** (HTTP mode): a name of v0.33.0 written there still allows that name, and only what that tool could do (`delete_post` deletes posts, not media). The client does not see the tool in the list, so replace the name; `mcp-rs check` lists the ones that are left. A new name allows everything the new tool does: `delete_item` deletes posts, comments, media, terms and menu items; `get_site_info` lists plugins, themes, users, post types and taxonomies; `get_media` also reads one file and lists unused files; `get_revisions` also reads and compares revisions; `get_menus` also lists a menu's items; `get_post` also returns Markdown and the list of blocks. To let a key delete only posts, give the WordPress user a role that may do only that
+- **`tools` of an API key or access token** (HTTP mode): a name of v0.33.0 written there still allows that name, and only what that tool could do (`delete_post` deletes posts, not media). The client does not see the tool in the list, so replace the name; `mcp-rs check` lists the ones that are left. A new name allows everything the new tool does: `delete_item` deletes posts, comments, media, terms and menu items; `get_site_info` lists plugins, themes, users, post types and taxonomies; `get_media` also reads one file and lists unused files; `get_revisions` also reads and compares revisions; `get_menus` also lists a menu's items; `get_post` also returns Markdown and the list of blocks; `update_settings` also changes the front page, as it did before; `update_comments` also changes a comment's text. To let a key delete only posts, give the WordPress user a role that may do only that
 - **Resources**: `wordpress://media/{id}` now belongs to `get_media` (it was `get_media_item`). A key that names only `get_media_item` can no longer read it: add `get_media`
 - **Audit log**: a call is recorded under the name it was called with. For `delete_item`, the entry also has `target_type` (`post`, `comment`, `media`, `term` or `menu_item`) next to `target_id`
 
@@ -303,7 +306,7 @@ v0.33.0 merged tools that do the same thing, so that the AI client does not have
 | `delete_category`, `delete_tag` | `delete_term` with `taxonomy`, and `term_id` in place of `category_id` or `tag_id` (from v0.34.0, `delete_item` with `type` `term`, `taxonomy`, and `id`) |
 | `get_pages` | `get_posts` with `post_type` `page` |
 | `get_all_content` | `get_posts` with `post_type` `all` |
-| `set_front_page_to_posts` | `set_front_page` with `show` `posts` |
+| `set_front_page_to_posts` | `set_front_page` with `show` `posts` (from v0.34.0, `update_settings` with `show_on_front` `posts`) |
 
 From v0.34.0, the old names no longer work: mcp-rs sends nothing to WordPress and returns an error that names the new tool. v0.33.0 still accepted them, without listing them. Change prompts and scripts that name them.
 
@@ -409,7 +412,7 @@ Update an existing WordPress post.
 - `date` (string, optional): Publication date, ISO8601 in the site's time zone (for example `2030-01-01T10:00:00`). See [Scheduling an existing post](#scheduling-an-existing-post) (v0.29.0 and later)
 - `categories` (array of IDs, optional): New category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
 - `tags` (array of IDs, optional): New tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `featured_media_id` (number, optional): New featured image ID
+- `featured_media_id` (number, optional): New featured image ID, from `upload_media` or `get_media`. See [Setting a featured image](#set-featured-image)
 - `meta` (object, optional): New meta fields
 - `slug` (string, optional): New URL slug. WordPress does not change the slug when the title changes. See [Slugs](#slugs)
 
@@ -1103,15 +1106,11 @@ Update WordPress media metadata (title, alt text, caption, description).
 
 To delete a media file, use [`delete_item`](#delete-item) with `type` `media` (up to v0.33.0, `delete_media`).
 
-### `set_featured_image`
+### Setting a featured image {#set-featured-image}
 
-Set the featured image of an existing post, for example right after `upload_media`. Only the featured image is changed; to change it together with other fields, use `update_post` with `featured_media_id`.
+To set or replace the featured image of an existing post or page, for example right after `upload_media`, use [`update_post`](#update_post) with `featured_media_id` (up to v0.33.0, `set_featured_image`). Only the fields given are changed.
 
-**Parameters:**
-- `post_id` (number): ID of the post to update
-- `media_id` (number): ID of the media to set as featured image
-
-If WordPress does not set the media (for example, the ID does not exist), the result is an error that says so, with the post's current `featured_media` (v0.30.0 and later; before, it reported success).
+If WordPress does not set the media (for example, the ID does not exist, or the post type has no featured image), the result says so, with the item's current `featured_media`. When nothing else was changed, the result is an error; when other fields were given, they are saved and the result is not an error.
 
 ## Category & Tag Management
 
@@ -1154,7 +1153,7 @@ Update an existing WordPress post with comprehensive options.
 - `date` (string, optional): Publication date, ISO8601 in the site's time zone. See [Scheduling an existing post](#scheduling-an-existing-post)
 - `categories` (array of IDs, optional): Array of category IDs. Refused for a post type without categories on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
 - `tags` (array of IDs, optional): Array of tag IDs. Refused for a post type without tags on the site, such as a page. See [Category and tag IDs](#category-and-tag-ids)
-- `featured_media_id` (number, optional): Featured image media ID
+- `featured_media_id` (number, optional): Featured image media ID, from `upload_media` or `get_media`. See [Setting a featured image](#set-featured-image)
 - `slug` (string, optional): New URL slug. WordPress does not change the slug when the title changes. See [Slugs](#slugs)
 
 **Example Usage:**
@@ -1222,7 +1221,7 @@ Retrieve WordPress comments: ID, post, parent (the comment it replies to, `0` if
 
 Create a comment as the configured WordPress user, usually a reply to another comment (v0.30.0 and later).
 
-WordPress comments have no drafts. So that you can check a reply the AI wrote before it appears on the site, the comment is held for moderation by default. Approve it with `update_comment` (`status: "approve"`) or in the WordPress admin (**Comments**). Pass `status: "approve"` to publish it at once.
+WordPress comments have no drafts. So that you can check a reply the AI wrote before it appears on the site, the comment is held for moderation by default. Approve it with `update_comments` (`status: "approve"`) or in the WordPress admin (**Comments**). Pass `status: "approve"` to publish it at once.
 
 WordPress saves a new comment as approved and then sets the requested status within the same request. A held comment is not shown on the site, but plugins that run when a comment is saved (notifications, for example) may see it as approved for that moment. mcp-rs cannot avoid this through the REST API.
 
@@ -1246,23 +1245,12 @@ mcp-rs always sends the status, and WordPress lets only users with the `moderate
 }
 ```
 
-## `update_comment`
-
-Change a comment's status or text (v0.30.0 and later). Approving a comment publishes it on the site.
-
-**Parameters:**
-- `comment_id` (number, required): Comment ID
-- `status` (string, optional): `approve` (published), `hold` (back to awaiting moderation), `spam`, or `trash`
-- `content` (string, optional): New comment text
-
-Pass `status`, `content`, or both.
-
 ## `update_comments`
 
-Change the status of up to 100 comments at once (v0.33.0 and later), for example to sort the comments awaiting moderation (`get_comments` with `status: "hold"`) into approved, spam and trash.
+Change the status or the text of one comment, or of up to 100 comments at once (v0.33.0 and later; from v0.34.0 it also changes the text, which `update_comment` did before). Approving a comment publishes it on the site. Use it, for example, to sort the comments awaiting moderation (`get_comments` with `status: "hold"`) into approved, spam and trash.
 
 **Parameters:**
-- `comments` (array, required): The comments to change, each once. Each item has `comment_id` (number) and `status` (`approve`, `hold`, `spam` or `trash`)
+- `comments` (array, required): The comments to change, each once. Each item has `comment_id` (number), and `status` (`approve`, `hold`, `spam` or `trash`), `content` (the new text), or both
 
 ```json
 {
@@ -1271,14 +1259,14 @@ Change the status of up to 100 comments at once (v0.33.0 and later), for example
     "comments": [
       { "comment_id": 41, "status": "approve" },
       { "comment_id": 42, "status": "spam" },
-      { "comment_id": 43, "status": "trash" }
+      { "comment_id": 43, "content": "Thank you. The setting is under Settings > Reading." }
     ]
   }
 }
 ```
 
 - The whole list is checked before anything is sent: if one item is not valid, no comment is changed
-- The comments are then changed one by one, and a failure does not stop the rest. The result lists each comment's new status (from v0.34.0, a comment that WordPress answered with another status counts as failed); if any failed, the result is an error that says which were changed and which were not, so check them with `get_comments` before trying again. A comment whose result is unknown (for example, WordPress took the change but its response was lost) is listed as one that may or may not have changed, not as unchanged
+- The comments are then changed one by one, and a failure does not stop the rest. The result lists each comment's new status (from v0.34.0, a comment that WordPress answered with another status counts as failed), and says when the text was changed; the text itself is not repeated. If any failed, the result is an error that says which were changed and which were not, so check them with `get_comments` before trying again. A comment whose result is unknown (for example, WordPress took the change but its response was lost) is listed as one that may or may not have changed, not as unchanged
 - Over HTTP, the tool stops before the time limit of the request (`response_timeout_seconds`, 120 seconds by default) and lists the comments it did not try, so that you can call it again with them (v0.34.0 and later; see [Time limit of a request](../security/#response-timeout))
 
 ## Deleting a comment
@@ -1403,9 +1391,9 @@ Update WordPress site settings. Only the specified fields are changed.
 - `title` (string): Site title
 - `description` (string): Site tagline
 - `timezone` (string): Site timezone (e.g., `Asia/Tokyo`)
-- `show_on_front` (string): `posts` or `page`
-- `page_on_front` (number): Static front page ID (when `show_on_front` is `page`)
-- `page_for_posts` (number): Posts page ID (when `show_on_front` is `page`)
+- `show_on_front` (string): What the front page shows: `page` (a static page) or `posts` (the latest posts). Any other value is refused
+- `page_on_front` (number): ID of the page to show as the front page. Pass it with `show_on_front` `page`: while the site shows the latest posts, the ID alone changes nothing on the site
+- `page_for_posts` (number): ID of a page on which to list the posts, when the front page itself is not that list. `0` removes the posts page
 - `posts_per_page` (number): Number of posts per page
 - `default_category` (number): Default category for new posts
 - `language` (string): Site language code (e.g., `ja`, `en_US`)
@@ -1422,14 +1410,18 @@ Update WordPress site settings. Only the specified fields are changed.
 }
 ```
 
-## `set_front_page`
+### Choosing what the front page shows {#front-page}
 
-Choose what the front page shows: a static page, or the latest posts (up to v0.32.0, `set_front_page_to_posts`).
+Up to v0.33.0, `set_front_page` did this; from v0.34.0, use `update_settings`:
 
-**Parameters:**
-- `show` (string, optional): `page` (a static page) or `posts` (the latest posts). Defaults to `page`
-- `page_id` (number): ID of the page to show on the front page. Required with `show` `page`, refused with `posts`
-- `posts_page_id` (number, optional): With `show` `posts`, ID of a page to use for the blog posts. `0` removes the posts page. Refused with `page`
+```json
+{
+  "tool": "update_settings",
+  "arguments": { "show_on_front": "page", "page_on_front": 12 }
+}
+```
+
+To show the latest posts, pass `show_on_front` `posts`. The change shows on the live site at once. If the settings that WordPress saved are not the ones asked for (a plugin or the theme may control the front page), the result is an error that gives the saved values.
 
 ## Workflow Examples
 
@@ -1461,7 +1453,7 @@ AI automatically:
 
 AI automatically:
 1. Uploads image using upload_media
-2. Uses set_featured_image to update post
+2. Uses update_post with the media ID as featured_media_id
 3. Confirms successful update
 
 ```

@@ -15,7 +15,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 
 `mcp-rs` is an MCP server written in Rust. MCP clients such as Claude Desktop and Claude Code connect to it over STDIO, and other clients over HTTP. It offers:
 
-- 40 WordPress tools, and one more for copying posts between sites when you use more than one site (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
+- 37 WordPress tools, and one more for copying posts between sites when you use more than one site (posts, pages, custom post types, media, categories, tags and other taxonomies, comments, site settings) through the WordPress REST API
 - Read-only tools for one PostgreSQL, MySQL, MariaDB, SQLite, Redis, or MongoDB database (writes only when allowed)
 - The tools of external MCP servers, started as plugins (child process, Docker container, or Kubernetes Job)
 - For HTTP mode: API key or OAuth 2.1 authentication, per-caller tool limits, TLS/mTLS, rate limiting, and an audit log
@@ -30,7 +30,7 @@ Ask Claude to draft, schedule, and publish WordPress posts, upload media, or mod
 - **Configuration**: One TOML file, with `${VAR}` for values from environment variables
 - **Status Tool**: `mcp_rs_status` shows the version, config file, log files, and what failed to start
 
-## **WordPress Integration (40 Tools)**
+## **WordPress Integration (37 Tools)**
 
 - **Posts & Pages Management**: Create, read (full editable source), update, and delete posts and pages, with SEO metadata and scheduling; list revisions and restore one
 - **Blocks and Markdown**: Read a post as editor blocks and change one block without sending the whole body; write posts in Markdown, converted to editor blocks
