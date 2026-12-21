@@ -1897,9 +1897,12 @@ impl WordPressHandler {
                     }));
                 }
                 let note = if comment.status.as_deref() == Some("hold") {
-                    "\nThe comment is held for moderation and not shown on the site. Approve it with update_comments (status: approve) or in the WordPress admin."
+                    format!(
+                        "\nThe comment is held for moderation and not shown on the site. Approve it with update_comments (comments: [{{comment_id: {}, status: approve}}]) or in the WordPress admin.",
+                        display_opt_id(comment.id)
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 Ok(serde_json::json!({
                     "content": [{

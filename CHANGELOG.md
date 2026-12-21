@@ -127,7 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   いた（#795・#876）。呼ぶと、WordPressに何も送らず、代わりのツールと使い方を
   書いたエラーを返す。プロンプト・スクリプト・APIキーの`tools`に残っていれば、
   新しい名前に替える。対応の表は`website/docs/wordpress.md`の
-  「Tools merged in v0.34.0」にある
+  「Tools renamed in v0.33.0」にある
 - ライブラリとして使う場合: トレイト`McpHandler`の`renamed_tool`を、
   `removed_tool`（なくしたツールの、代わりの使い方を返す）に替えた。ツールの
   読み替えはしない（#914）

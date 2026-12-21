@@ -310,6 +310,13 @@ impl WordPressHandler {
                     } else {
                         ""
                     };
+                    // 状態が求めたとおりにならなくても、本文は保存されている。
+                    // 一部だけ保存されたことが、結果から分かるようにする
+                    let text_saved = if change.content.is_some() {
+                        "; the text was changed"
+                    } else {
+                        ""
+                    };
                     match (change.status.as_deref(), comment.status.as_deref()) {
                         (None, now) => lines.push(format!(
                             "- ID {id} on post {}: text changed (status: {})",
@@ -325,14 +332,14 @@ impl WordPressHandler {
                         (Some(status), Some(now)) => {
                             failed += 1;
                             lines.push(format!(
-                                "- ID {id} on post {}: not changed to {status}: WordPress answered that it is {now}",
+                                "- ID {id} on post {}: not changed to {status}: WordPress answered that it is {now}{text_saved}",
                                 comment.post
                             ));
                         }
                         (Some(status), None) => {
                             unknown += 1;
                             lines.push(format!(
-                                "- ID {id} on post {}: may or may not have changed to {status}: WordPress did not say its status",
+                                "- ID {id} on post {}: may or may not have changed to {status}: WordPress did not say its status{text_saved}",
                                 comment.post
                             ));
                         }
@@ -601,7 +608,7 @@ X-WP-TotalPages: 1",
             serde_json::json!({"comments": [
                 {"comment_id": 1, "status": "hold"},
                 {"comment_id": 2, "status": "hold"},
-                {"comment_id": 3, "status": "hold"}
+                {"comment_id": 3, "status": "hold", "content": "New text"}
             ]}),
         )
         .await
@@ -612,16 +619,21 @@ X-WP-TotalPages: 1",
             text.starts_with("Changed 1 of 3 comments; 1 failed; 1 unknown"),
             "{text}"
         );
+        // 本文を求めていないものには、本文のことを書かない
         assert!(
             text.contains(
-                "- ID 2 on post 7: not changed to hold: WordPress answered that it is approved"
+                "- ID 2 on post 7: not changed to hold: WordPress answered that it is approved\n"
+            ) || text.ends_with("WordPress answered that it is approved"),
+            "{text}"
+        );
+        // 状態が分からなくても、本文が保存されたことは伝える（本文は書かない）
+        assert!(
+            text.contains(
+                "- ID 3 on post 7: may or may not have changed to hold: WordPress did not say its status; the text was changed"
             ),
             "{text}"
         );
-        assert!(
-            text.contains("- ID 3 on post 7: may or may not have changed to hold"),
-            "{text}"
-        );
+        assert!(!text.contains("New text"), "{text}");
     }
 
     /// WordPressが変えたか分からないもの（応答を読めない等）は、「変えて
@@ -755,6 +767,11 @@ X-WP-TotalPages: 1",
             "{text}"
         );
         assert!(text.contains("held for moderation"), "{text}");
+        // 案内は、update_commentsが受け付ける形で書く（PR #931のレビュー）
+        assert!(
+            text.contains("update_comments (comments: [{comment_id: 5, status: approve}])"),
+            "{text}"
+        );
     }
 
     /// `status: approve`で、すぐに公開する。`post_id`があれば、返信先を読まない
