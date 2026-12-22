@@ -399,6 +399,53 @@ call_timeout_seconds = 60
 - With more than one site in `wordpress_sites`, every tool takes `site`
 - The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
 
+### The WooCommerce plugin
+
+From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [WooCommerce](https://woocommerce.com/): [`plugins/woocommerce`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/woocommerce). Like the Redirection plugin, it uses [`wordpress_sites`](#using-a-wordpress-site-registered-in-mcp-rs), so it uses a site registered in mcp-rs without being given its password, and WooCommerce's REST API keys (consumer key and secret) are not needed. Use it to read and change the shop's products: their prices, sales and stock. It does not read or change orders or customers (they are personal data). With the config below, mcp-rs offers its tools as `woocommerce__<tool>`.
+
+| Tool (offered as `woocommerce__<tool>`) | What it does | Request to the site |
+|---|---|---|
+| `get_products` | Lists products with their ID, name, SKU, type, status, prices, stock and categories. Narrow it with `search`, `sku`, `category` (an ID), `status`, `stock_status`, `type` or `on_sale`; sort with `orderby` and `order`. `per_page` is 1 to 100 (20 by default); the result has `total` and `total_pages` | `GET /wp-json/wc/v3/products` |
+| `get_product` | Reads one product: also its sale dates, descriptions, attributes, images and, for a variable product, the IDs of its variations | `GET /wp-json/wc/v3/products/<id>?context=edit` |
+| `get_variations` | Lists the variations of a variable product (such as sizes or colours), with their attributes, prices and stock | `GET /wp-json/wc/v3/products/<product_id>/variations?context=edit` |
+| `get_product_categories` | Lists the product categories (ID, name, slug, parent, number of products), for `category` and `categories` | `GET /wp-json/wc/v3/products/categories` |
+| `create_product` | Adds a simple product. It is a **draft** unless `status` is given, so it does not show in the shop until you publish it | `POST /wp-json/wc/v3/products` |
+| `update_product` | Changes some fields of a product; the others are left as they are. The result has the values before and after, so a change can be put back | `GET` the product, then `PUT /wp-json/wc/v3/products/<id>` |
+| `update_variation` | Changes some fields of a variation, in the same way | `GET` the variation, then `PUT /wp-json/wc/v3/products/<product_id>/variations/<id>` |
+
+- **What can be changed**: `name`, `sku`, `status`, `regular_price`, `sale_price`, `date_on_sale_from`, `date_on_sale_to`, `manage_stock`, `stock_quantity`, `stock_status`, `backorders`, `short_description`, `description` and `categories` (a variation: the same without `name`, the descriptions and `categories`, and its `status` is `publish` or `private`, which turns it off). `categories` is a list of category IDs and replaces the product's categories. Images, attributes, shipping and tax settings are not changed by the plugin
+- **Values**: prices are text or numbers in the shop's currency without its symbol, such as `"1980"` or `"19.99"`; `sale_price: ""` ends a sale. Sale dates are in the site's time zone: `2026-12-24` is the start of that day for `date_on_sale_from` and the end of that day for `date_on_sale_to`, and a time can be given as `2026-12-24T09:00:00`; `""` or `null` removes the date. `stock_quantity` sets the number in stock (it is not added to the current number)
+- **Checked before sending**: the tools read the product first and refuse, sending nothing, a sale price that is not lower than the regular price (or that has no regular price), a sale that ends before it starts, `stock_quantity` or `backorders` while WooCommerce does not count the stock (give `manage_stock: true` too), `stock_status` while it does (WooCommerce sets it from `stock_quantity`), and prices of a variable or grouped product, which WooCommerce does not keep (change the variations with `update_variation`)
+- **The change is live**: a change to a published product shows in the shop at once, and `status: "publish"` publishes a product. Orders change the stock too: `before` is read just before the change, so if an order (or someone else) changes the same fields in between, it is not what was overwritten. When the answer to a change lacks a changed field, the result does not guess its value: the field is listed in `unconfirmed`
+- **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to manage products, for example an Administrator or a Shop manager. Reading products with `context=edit` needs that too
+- `get_products`, `get_product`, `get_variations` and `get_product_categories` are marked read-only, so mcp-rs lets them send only `GET`. The others are not, so MCP clients that ask before running such tools ask you first
+- When a change fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_product` or `get_variations` before trying again, and for `create_product`, check with `get_products` (search for its name), so that the product is not added twice
+- The change tools send two requests in one call (`update_product` and `update_variation` read the item, then change it). Keep the site's `timeout_seconds` short and the plugin's `call_timeout_seconds` long enough, as for [the ACF plugin](#the-acf-plugin) (`timeout_seconds = 10` and `call_timeout_seconds = 60` below); what to check when a call still reaches `call_timeout_seconds` is the same
+
+Build it from a clone of the repository:
+
+```bash
+cargo build --release --manifest-path plugins/woocommerce/Cargo.toml
+# the program: plugins/woocommerce/target/release/mcp-rs-woocommerce (.exe on Windows)
+```
+
+Then name the site (`shop` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
+
+```toml
+[handlers.wordpress.sites.shop]
+# url and the credentials, as they are
+timeout_seconds = 10
+
+[[plugins]]
+name = "woocommerce"
+command = "C:/tools/mcp-rs-woocommerce.exe"   # where you put the program
+wordpress_sites = ["shop"]
+call_timeout_seconds = 60
+```
+
+- With more than one site in `wordpress_sites`, every tool takes `site`
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
 ## Managing plugins from the command line
 
 From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins, and adds them:
