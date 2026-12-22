@@ -6,6 +6,8 @@
 //! customers are personal data, and the plugin does not read or change them.
 //! Each request goes to mcp-rs through [`Relay`].
 
+use std::cmp::Ordering;
+
 use serde_json::{json, Map, Value};
 
 /// The environment variable in which mcp-rs passes the names of the sites
@@ -934,8 +936,15 @@ fn check_together(
     let manage_stock = value("manage_stock")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // A variation whose stock is counted on its product answers "parent"
+    let stock_of_parent = value("manage_stock").and_then(Value::as_str) == Some("parent");
 
     for name in ["stock_quantity", "backorders"] {
+        if changes.contains_key(name) && stock_of_parent {
+            return failed(format!(
+                "{name} is not used for this variation: its stock is counted on its product (manage_stock is \"parent\"). Change the product with update_product, or give manage_stock true to count this variation's stock on its own (that switches it away from the product's stock)"
+            ));
+        }
         if changes.contains_key(name) && !manage_stock {
             return failed(format!(
                 "{name} is used only when WooCommerce counts the stock: give manage_stock true too"
@@ -953,14 +962,14 @@ fn check_together(
     if (changes.contains_key("regular_price") || changes.contains_key("sale_price"))
         && !sale.is_empty()
     {
-        match (regular.parse::<f64>(), sale.parse::<f64>()) {
-            (Ok(regular), Ok(sale)) if sale < regular => {}
-            (Ok(_), Ok(_)) => {
+        match compare_prices(&sale, &regular) {
+            Some(Ordering::Less) => {}
+            Some(_) => {
                 return failed(format!(
                     "the sale price ({sale}) must be lower than the regular price ({regular})"
                 ))
             }
-            _ if regular.is_empty() => {
+            None if regular.is_empty() => {
                 return failed("a sale price needs a regular price: give regular_price too")
             }
             _ => {}
@@ -986,7 +995,9 @@ fn check_together(
 fn price(name: &str, value: &Value) -> Result<String, ToolError> {
     let text = match value {
         Value::String(text) => text.trim().to_string(),
-        Value::Number(number) => number.to_string(),
+        // serde_json writes small and large numbers with an exponent
+        // ("1e-6"): write them out in digits first
+        Value::Number(number) => without_exponent(&number.to_string()),
         _ => {
             return failed(format!(
                 "{name} must be text or a number, such as \"19.99\""
@@ -1009,6 +1020,89 @@ fn price(name: &str, value: &Value) -> Result<String, ToolError> {
         ));
     }
     Ok(text)
+}
+
+/// A number as serde_json writes it ("1.5e-6", "1e21"), written out in
+/// digits ("0.0000015", "1000000000000000000000"); a number without an
+/// exponent as it is
+fn without_exponent(number: &str) -> String {
+    let Some((mantissa, exponent)) = number.split_once(['e', 'E']) else {
+        return number.to_string();
+    };
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let Ok(exponent) = exponent.trim_start_matches('+').parse::<i64>() else {
+        return number.to_string();
+    };
+    // Far outside what a price can be: leave it to be refused
+    if exponent.abs() > 64 {
+        return number.to_string();
+    }
+    let digits = format!("{whole}{fraction}");
+    let point = whole.len() as i64 + exponent;
+    let (whole, fraction) = if point <= 0 {
+        (
+            "0".to_string(),
+            format!("{}{digits}", "0".repeat(point.unsigned_abs() as usize)),
+        )
+    } else if point as usize >= digits.len() {
+        (
+            format!("{digits}{}", "0".repeat(point as usize - digits.len())),
+            String::new(),
+        )
+    } else {
+        let (w, f) = digits.split_at(point as usize);
+        (w.to_string(), f.to_string())
+    };
+    let whole = match whole.trim_start_matches('0') {
+        "" => "0",
+        trimmed => trimmed,
+    };
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{fraction}")
+    }
+}
+
+/// Compare two prices exactly, as decimals (`None` if either is not a price
+/// in digits, such as "")
+fn compare_prices(a: &str, b: &str) -> Option<Ordering> {
+    let parts = |price: &str| -> Option<(String, String)> {
+        let (whole, fraction) = price.split_once('.').unwrap_or((price, ""));
+        let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+        if whole.is_empty() || !digits(whole) || !digits(fraction) {
+            return None;
+        }
+        let whole = whole.trim_start_matches('0').to_string();
+        Some((whole, fraction.trim_end_matches('0').to_string()))
+    };
+    let (a_whole, a_fraction) = parts(a)?;
+    let (b_whole, b_fraction) = parts(b)?;
+    let width = a_fraction.len().max(b_fraction.len());
+    Some(
+        a_whole
+            .len()
+            .cmp(&b_whole.len())
+            .then_with(|| a_whole.cmp(&b_whole))
+            .then_with(|| format!("{a_fraction:0<width$}").cmp(&format!("{b_fraction:0<width$}"))),
+    )
+}
+
+/// The number of days in a month of a year (`month` is 1 to 12)
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// A sale date in the form WooCommerce takes (`YYYY-MM-DDTHH:MM:SS`, in the
@@ -1041,10 +1135,11 @@ fn sale_date(name: &str, value: &Value, end: bool) -> Result<String, ToolError> 
         .then(|| parts.iter().map(|p| p.parse().unwrap_or(0)).collect())
     };
     let ymd = numbers(date, '-', 3).ok_or_else(invalid)?;
-    let valid_date = date.len() == 10
+    let widths: Vec<usize> = date.split('-').map(str::len).collect();
+    let valid_date = widths == [4, 2, 2]
         && (1970..=2200).contains(&ymd[0])
         && (1..=12).contains(&ymd[1])
-        && (1..=31).contains(&ymd[2]);
+        && (1..=days_in_month(ymd[0], ymd[1])).contains(&ymd[2]);
     if !valid_date {
         return Err(invalid());
     }
@@ -1478,6 +1573,19 @@ mod tests {
             &mut relay,
         ));
         assert!(message.contains("unknown argument 'name'"), "{message}");
+
+        // The stock of the variation is counted on its product
+        let mut relay = FakeRelay::new(vec![ok(
+            json!({ "id": 6, "regular_price": "1000", "sale_price": "", "manage_stock": "parent", "stock_quantity": null }),
+        )]);
+        let message = failure(run(
+            "update_variation",
+            json!({ "product_id": 5, "id": 6, "stock_quantity": 8 }),
+            &mut relay,
+        ));
+        assert!(message.contains("\"parent\""), "{message}");
+        assert!(message.contains("update_product"), "{message}");
+        assert_eq!(relay.requests.len(), 1);
     }
 
     #[test]
@@ -1485,6 +1593,26 @@ mod tests {
         assert_eq!(price("p", &json!(19.99)).unwrap(), "19.99");
         assert_eq!(price("p", &json!(" 20 ")).unwrap(), "20");
         assert_eq!(price("p", &json!("")).unwrap(), "");
+        // serde_json writes these with an exponent
+        assert_eq!(price("p", &json!(0.000001)).unwrap(), "0.000001");
+        assert!(price("p", &json!(0.0000015)).is_err());
+        assert_eq!(price("p", &json!(1e11)).unwrap(), "100000000000.0");
+        assert!(price("p", &json!(1e21)).is_err());
+        assert!(price("p", &json!(-1e-6)).is_err());
+        assert_eq!(without_exponent("1.5e-6"), "0.0000015");
+        assert_eq!(without_exponent("1.25e2"), "125");
+        assert_eq!(without_exponent("1.25e1"), "12.5");
+        assert_eq!(without_exponent("19.99"), "19.99");
+
+        // Exactly, as decimals
+        assert_eq!(
+            compare_prices("999999999999.000001", "999999999999.000002"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_prices("19.9", "19.90"), Some(Ordering::Equal));
+        assert_eq!(compare_prices("020", "3.5"), Some(Ordering::Greater));
+        assert_eq!(compare_prices("0.5", "0"), Some(Ordering::Greater));
+        assert_eq!(compare_prices("", "1"), None);
         for bad in [
             json!("1e5"),
             json!("1.2.3"),
@@ -1503,12 +1631,20 @@ mod tests {
             sale_date("d", &json!("2026-12-24"), true).unwrap(),
             "2026-12-24T23:59:59"
         );
+        assert_eq!(
+            sale_date("d", &json!("2028-02-29"), false).unwrap(),
+            "2028-02-29T00:00:00"
+        );
         for bad in [
             "2026-13-01",
             "2026-12-24T25:00:00",
             "2026-12-24T09:00:00+09:00",
             "24/12/2026",
             "2026-1-1",
+            "2026-2-001",
+            "2026-02-31",
+            "2026-02-29",
+            "2026-04-31",
         ] {
             assert!(sale_date("d", &json!(bad), false).is_err(), "{bad}");
         }
