@@ -969,6 +969,11 @@ fn check_together(
                     "the sale price ({sale}) must be lower than the regular price ({regular})"
                 ))
             }
+            None if regular.is_empty() && changes.contains_key("regular_price") => {
+                return failed(
+                    "with regular_price empty, the sale price has no regular price: give sale_price \"\" too, or give regular_price a price",
+                )
+            }
             None if regular.is_empty() => {
                 return failed("a sale price needs a regular price: give regular_price too")
             }
@@ -1418,6 +1423,10 @@ mod tests {
             (
                 json!({ "name": "Mug", "sale_price": "500" }),
                 "needs a regular price",
+            ),
+            (
+                json!({ "name": "Mug", "regular_price": "", "sale_price": "500" }),
+                "give sale_price \"\" too",
             ),
             (
                 json!({ "name": "Mug", "regular_price": "500", "sale_price": "500" }),
