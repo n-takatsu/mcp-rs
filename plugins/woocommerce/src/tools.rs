@@ -1499,6 +1499,11 @@ mod tests {
                 "must be lower",
             ),
             (
+                simple(json!({ "sale_price": "1500" })),
+                json!({ "id": 5, "regular_price": "" }),
+                "give sale_price \"\" too",
+            ),
+            (
                 simple(json!({})),
                 json!({ "id": 5, "stock_quantity": 4 }),
                 "give manage_stock true",
