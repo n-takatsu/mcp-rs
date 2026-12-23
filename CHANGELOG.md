@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WordPressのプラグインWooCommerceの商品・価格・在庫を読み書きするプラグインを
+  足した（#789の3つ目。`plugins/woocommerce`、本体とは別のパッケージ）。
+  `wordpress_sites`の仕組みで、本体に登録したサイトをパスワードを持たずに使う
+  （WooCommerceのREST APIの鍵は要らない）
+  - `get_products`・`get_product`・`get_variations`・`get_product_categories`
+    （読み取り専用）で商品・バリエーション・商品カテゴリーを読み、
+    `create_product`で単純な商品を下書きで足し、`update_product`・
+    `update_variation`で価格・セール・在庫・状態・説明等の一部を変える。
+    結果に変える前と後の値を返す
+  - 送る前に今の商品を読み、通常価格以上のセール価格、終わりが始まりより前の
+    セール、在庫を数えていない商品の在庫数、可変商品の価格等を断る
+  - 注文と顧客は個人情報なので扱わない
 - WordPressのプラグインACF（Advanced Custom Fields）のカスタムフィールドを
   読み書きするプラグインを足した（#789の2つ目。`plugins/acf`、本体とは別の
   パッケージ）。Redirectionと同じく`wordpress_sites`の仕組みで、本体に登録した
