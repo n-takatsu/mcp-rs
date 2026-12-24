@@ -62,6 +62,7 @@ The level is not something a config file can claim: mcp-rs will decide it from w
 - `mcp-rs plugin add` (and the page) says so and what it means before adding it, and adds it only if you answer `y` (the default is not to add it)
 - `mcp-rs plugin keyring set` asks whether to give the plugin environment variables before asking for any, and stores nothing unless you answer `y`
 - When it runs as a child process (not in a container or on Kubernetes), `mcp-rs check` warns, and so does the log each time mcp-rs starts it
+- From v0.34.0, it can only read the sites in its `wordpress_sites` and `api_sites`: mcp-rs sends only its `GET` requests to them, unless you write `allow_site_writes = true` in its `[[plugins]]`. With that setting, `mcp-rs check` and the log each time mcp-rs starts it warn that the plugin can create, change and delete what the site's account can (see [Using a WordPress site registered in mcp-rs](#using-a-wordpress-site-registered-in-mcp-rs))
 
 The log line and `mcp_rs_status` also show the name, version and website the plugin gives for itself (`serverInfo` in its `initialize` answer), such as `it calls itself 'GitHub MCP Server' 1.2.0 (https://github.com/github/github-mcp-server)`. The plugin chooses these, so they help you recognize it but prove nothing: the trust level never comes from them. Control characters are removed, values you gave the plugin (its `env` values, keyring values and `args`, as on its standard error) are shown as `***`, long values are cut, and only `http` and `https` addresses are shown.
 
@@ -136,6 +137,7 @@ From v0.32.0, a plugin can use the WordPress sites that mcp-rs itself uses ([han
 [[plugins]]
 name = "shop"
 wordpress_sites = ["shop"]   # the <name> of [handlers.wordpress.sites.<name>] (even with one site there); when url is written directly in [handlers.wordpress], the name is "default"
+# allow_site_writes = true   # let this unverified plugin create, change and delete (v0.34.0 and later; default: only GET)
 
 [plugins.container]
 image = "ghcr.io/example/woocommerce-mcp@sha256:..."
@@ -161,6 +163,7 @@ What mcp-rs enforces:
 - **Only the REST API of that site**, over HTTPS. mcp-rs does not follow redirects, so the credentials are never sent to another address
 - **Only during the tool call it belongs to**: a request sent at any other time (for example while the plugin starts), or whose `requestId` is another call (for example one that was cancelled or answered already), is refused. The request belongs to the call: when the call is cancelled or reaches `call_timeout_seconds`, mcp-rs stops waiting for the site, but a request already sent to the site runs to the end and is recorded in the audit log. If the call ends before the plugin gets the answer, mcp-rs stops the plugin, because it would keep waiting for that answer. When the plugin stops (mcp-rs ends, or the plugin is removed or changed), mcp-rs waits up to 10 seconds for requests still being sent, so that they are recorded. A request that takes longer (a site's `timeout_seconds` is 30 seconds by default) may not be recorded; the log then says so
 - **Audit log and rate limit**: each request that passes the checks above is recorded in the audit log (plugin, site, method, the status, and who called the tool). A request refused by the checks (for example, a path outside `/wp-json/`) is not sent and not recorded; the plugin gets an error. Of the path, the first three parts after `/wp-json/` (the namespace and the first part of the route, such as `wc/v3/products`) are recorded as they are, and of the parts after them, only the ones that are digits only (such as IDs, for example `123456` in `/wp-json/wc/v3/products/123456`); other parts become `*`. So do not use a plugin that passes a secret value in the first three parts, or a secret number in any part, of the path. When the site answered but its body could not be read (for example, larger than 8 MB), the status is recorded too, and limited by the site's `rate_limit` (counted for each plugin, apart from the WordPress tools of mcp-rs)
+- **Only `GET` from an unverified plugin, unless you allow more** (v0.34.0 and later): every plugin is [unverified](#trust-levels) for now, so a plugin that creates, changes or deletes needs `allow_site_writes = true` in its `[[plugins]]`. Without it, mcp-rs refuses its other requests without sending them, and the plugin gets an error that names the setting. Write it only for a plugin you trust: with it, the next point applies in full
 - **Otherwise, what the plugin can do with the site is limited only by the WordPress user**: it can do anything the WordPress user can do through the REST API, including changing and deleting content. Name a site only for a plugin you trust, and use a WordPress user with only the roles the plugin needs. With an API key or token limited to `@read_only` in HTTP mode, a plugin's tools are left out unless you set `trust_annotations = true`; a tool that the plugin marks read-only (`readOnlyHint`) can send only `GET` requests to the site (whether or not `trust_annotations` is set), so a plugin cannot use such a tool to change the site; still check the plugin before setting it, because a `GET` can also read anything the WordPress user can read
 - Changes to `[handlers.wordpress]` take effect when mcp-rs restarts, also for plugins
 
@@ -214,6 +217,7 @@ What mcp-rs enforces is the same as for WordPress sites:
 
 - **Only the sites you name**, from `[api_sites]` of the config file, over HTTPS, and only under `path_prefix` of `url`. mcp-rs does not follow redirects. The stored key is tied to the scheme, host and port of the URL given to `api-site-keyring set`: when `url` in the config file has another one, mcp-rs does not send the key, and the plugin does not start. `mcp-rs check` reports a missing or mismatched key, also with `--offline`
 - **Only during the tool call it belongs to**, and only `GET` from a tool that the plugin marks read-only
+- **Only `GET` from an unverified plugin**, unless its `[[plugins]]` has `allow_site_writes = true`
 - **Audit log and rate limit**: each request is recorded in the audit log (plugin, site, method, the status, and who called the tool) and limited by the site's `rate_limit`, counted for each plugin. Of the path, the part after `path_prefix` is recorded with its first three parts as they are (such as `api/v1/blogs` when `path_prefix` is `/`), and of the parts after them, only the ones that are digits only; other parts become `*`
 - **Otherwise, what the plugin can do is limited only by the key**: it can do anything the key allows, including changing and deleting content. Use a key with only the permissions the plugin needs (microCMS lets you choose the methods and the APIs for each key)
 - Changes to `[api_sites]` and to the stored key take effect when mcp-rs restarts
@@ -254,6 +258,7 @@ timeout_seconds = 20     # shorter than the plugin's call_timeout_seconds (30 by
 name = "microcms"
 command = "C:/tools/mcp-rs-microcms.exe"   # where you put the program
 api_sites = ["blog"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
 # Optional; the defaults match microCMS's blog template:
 # env = { MICROCMS_ENDPOINT = "blogs", MICROCMS_TITLE_FIELD = "title", MICROCMS_CONTENT_FIELD = "content" }
 ```
@@ -307,6 +312,7 @@ timeout_seconds = 10
 name = "mastodon"
 command = "C:/tools/mcp-rs-mastodon.exe"   # where you put the program
 api_sites = ["social"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
 call_timeout_seconds = 60
 ```
 
@@ -351,6 +357,7 @@ timeout_seconds = 10
 name = "redirection"
 command = "C:/tools/mcp-rs-redirection.exe"   # where you put the program
 wordpress_sites = ["blog"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
 call_timeout_seconds = 60
 ```
 
@@ -393,6 +400,7 @@ timeout_seconds = 10
 name = "acf"
 command = "C:/tools/mcp-rs-acf.exe"   # where you put the program
 wordpress_sites = ["blog"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
 call_timeout_seconds = 60
 ```
 
@@ -440,6 +448,7 @@ timeout_seconds = 10
 name = "woocommerce"
 command = "C:/tools/mcp-rs-woocommerce.exe"   # where you put the program
 wordpress_sites = ["shop"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
 call_timeout_seconds = 60
 ```
 

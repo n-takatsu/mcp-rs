@@ -290,6 +290,9 @@ pub async fn start_plugins_until(
         if let Some(warning) = unisolated_warning(config) {
             warn!("Plugin '{}': {}", config.name, warning);
         }
+        if let Some(warning) = site_writes_warning(config) {
+            warn!("Plugin '{}': {}", config.name, warning);
+        }
         let start = PluginHandler::start_with_sites(config, audit_logger.clone(), sites);
         // 既に合図を受けていれば、起動しない
         let result = tokio::select! {
@@ -331,6 +334,25 @@ pub fn unisolated_warning(config: &PluginConfig) -> Option<String> {
     (trust.is_unverified() && config.container.is_none() && config.kubernetes.is_none()).then(|| {
         format!(
             "the plugin is {} and runs as a process, without isolation: it can do anything the user running mcp-rs can (read and change files, use the network). Prefer running it in a container ([plugins.container])",
+            trust.label()
+        )
+    })
+}
+
+/// プラグインに、`wordpress_sites`・`api_sites`のサイトへ`GET`以外を送らせるか
+/// （#844）。公式・コミュニティのプラグインと、設定に`allow_site_writes = true`を
+/// 書いた未検証のプラグインだけ
+pub fn allows_site_writes(config: &PluginConfig) -> bool {
+    !PluginTrust::of_config(config).is_unverified() || config.allow_site_writes == Some(true)
+}
+
+/// 未検証のプラグインに、サイトの変更を許したときの注意（#844）。それ以外は`None`
+pub fn site_writes_warning(config: &PluginConfig) -> Option<String> {
+    let trust = PluginTrust::of_config(config);
+    let has_sites = !config.wordpress_sites.is_empty() || !config.api_sites.is_empty();
+    (trust.is_unverified() && has_sites && config.allow_site_writes == Some(true)).then(|| {
+        format!(
+            "the plugin is {} and allow_site_writes = true lets it create, change and delete what the account of its sites (wordpress_sites, api_sites) can, with mcp-rs's credentials",
             trust.label()
         )
     })
@@ -689,6 +711,7 @@ impl PluginHandler {
             egress_proxy,
             relays,
             read_only_call: false,
+            site_writes: allows_site_writes(config),
             stderr_tail,
         };
 
@@ -1540,6 +1563,7 @@ pub(crate) mod tests {
             trust_annotations: None,
             wordpress_sites: Vec::new(),
             api_sites: Vec::new(),
+            allow_site_writes: None,
         }
     }
 
@@ -2097,6 +2121,78 @@ password = \"secret\"
         );
         assert_eq!(checked["error"]["code"], json!(-32602), "{checked}");
         handler.shutdown().await;
+    }
+
+    /// 未検証のプラグインは、`allow_site_writes = true`が無ければ、サイトへ
+    /// `GET`だけを送る（#844）
+    #[tokio::test]
+    async fn test_unverified_plugin_writes_need_allow_site_writes() {
+        let mut site: crate::config::WordPressConfig = toml::from_str(
+            "url = \"https://example.com\"\nusername = \"user\"\npassword = \"secret\"\n",
+        )
+        .unwrap();
+        site.enabled = Some(true);
+        let sites = PluginSites::from_list(vec![("blog".to_string(), site)]);
+        let reply = |result: Result<Value, McpError>| -> Value {
+            serde_json::from_str(text(&result.unwrap())).unwrap()
+        };
+        for allow in [None, Some(false), Some(true)] {
+            let mut config = test_plugin_config("wpwrite");
+            config.wordpress_sites = vec!["blog".to_string()];
+            config.allow_site_writes = allow;
+            let handler = PluginHandler::start_with_sites(
+                &config,
+                Arc::new(AuditLogger::with_defaults()),
+                &sites,
+            )
+            .await
+            .unwrap();
+            // `/wp-json/`の外への`POST`: 許されていれば、確かめに進んで断る
+            let result = reply(
+                call(
+                    &handler,
+                    "wpwrite__noisy",
+                    json!({ "wordpress": { "method": "POST", "path": "/wp-admin/", "body": {} } }),
+                )
+                .await,
+            );
+            let message = result["error"]["message"].as_str().unwrap_or_default();
+            if allow == Some(true) {
+                assert_eq!(result["error"]["code"], json!(-32602), "{result}");
+                assert!(!message.contains("unverified"), "{result}");
+            } else {
+                assert_eq!(result["error"]["code"], json!(-32600), "{result}");
+                assert!(message.contains("allow_site_writes = true"), "{result}");
+            }
+            // `GET`は、どれでも確かめに進む
+            let checked = reply(
+                call(
+                    &handler,
+                    "wpwrite__noisy",
+                    json!({ "wordpress": { "method": "GET", "path": "/wp-admin/" } }),
+                )
+                .await,
+            );
+            assert_eq!(checked["error"]["code"], json!(-32602), "{checked}");
+            handler.shutdown().await;
+        }
+    }
+
+    /// 未検証のプラグインにサイトの変更を許したときだけ注意する（#844）
+    #[test]
+    fn test_site_writes_warning() {
+        let mut config = test_plugin_config("p");
+        config.allow_site_writes = Some(true);
+        // サイトが無ければ、許しても何も変えられない
+        assert_eq!(site_writes_warning(&config), None);
+        config.api_sites = vec!["mastodon".to_string()];
+        let warning = site_writes_warning(&config).unwrap();
+        assert!(warning.contains("unverified"), "{warning}");
+        assert!(warning.contains("allow_site_writes = true"), "{warning}");
+        assert!(allows_site_writes(&config));
+        config.allow_site_writes = None;
+        assert_eq!(site_writes_warning(&config), None);
+        assert!(!allows_site_writes(&config));
     }
 
     /// `wordpress_sites`の無いプラグインは、今までどおり、要求を断る（#787）
