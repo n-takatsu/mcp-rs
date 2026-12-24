@@ -162,8 +162,8 @@ pub(super) struct Connection {
     /// 印を付けたツールか。そうなら、サイトへは`GET`だけを送る
     /// （PR #856のレビュー）
     pub(super) read_only_call: bool,
-    /// サイトへ`GET`以外を送ってよいか。未検証のプラグインは、設定に
-    /// `allow_site_writes = true`が無ければ`GET`だけ（#844）
+    /// サイトへ`GET`以外を送ってよいか。信頼の一覧で許していないプラグインは、
+    /// 設定に`allow_site_writes = true`が無ければ`GET`だけ（#844）
     pub(super) site_writes: bool,
     /// 標準エラーの最後の行。止まった理由に添える（#897）
     pub(super) stderr_tail: StderrTail,
@@ -554,7 +554,7 @@ impl Connection {
                                         != Some("GET") =>
                             {
                                 warn!(
-                                    "Plugin '{}' sent a request to {} other than GET, but it is unverified and allow_site_writes is not set (refused)",
+                                    "Plugin '{}' sent a request to {} other than GET, but neither the plugin trust list nor allow_site_writes lets it make changes (refused)",
                                     self.plugin,
                                     relay.target_name()
                                 );
@@ -563,7 +563,7 @@ impl Connection {
                                     "id": request_id,
                                     "error": {
                                         "code": -32600,
-                                        "message": format!("this plugin is unverified, so only GET can be sent to {}. To let it make changes, the user writes allow_site_writes = true in its [[plugins]] of the mcp-rs config file", relay.target_name())
+                                        "message": format!("mcp-rs has not checked that this plugin may make changes, so only GET can be sent to {}. To let it make changes, the user writes allow_site_writes = true in its [[plugins]] of the mcp-rs config file", relay.target_name())
                                     }
                                 })
                             }

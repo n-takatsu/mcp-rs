@@ -57,12 +57,19 @@ From v0.34.0, mcp-rs shows each plugin's trust level: in `mcp-rs plugin list`, o
 | `community` | Reviewed |
 | `unverified` | Neither: mcp-rs has not checked who made the plugin or what it does |
 
-The level is not something a config file can claim: mcp-rs will decide it from what it can check itself (a signature on the image, and a list of reviewed plugins signed by mcp-rs). mcp-rs cannot check these yet, so **every plugin is `unverified` for now**, whatever its `[[plugins]]` says. For an unverified plugin:
+The level is not something a config file can claim: mcp-rs decides it from a trust list signed with the mcp-rs key, `plugin-trust.json` and its signature `plugin-trust.json.sig` in `~/.config/mcp-rs` (v0.34.0 and later). The list holds the sha256 digests of the official and reviewed plugins, and a plugin gets a level from the list only when what it runs has one of them:
+
+- In a container or on Kubernetes: an image pinned by digest (`...@sha256:<64 hex digits>`). An image with only a tag is `unverified`, because what the tag points to can change. So is one whose `docker_command` or `kubectl_command` is a path rather than a name looked up in `PATH`, because that program could run something other than the image
+- As a child process: a `command` that is the path of the program file (a relative path is from the folder of the config file). A name looked up in `PATH`, such as `npx`, is `unverified`, because what it runs is not fixed. So is a plugin whose `env` sets a variable that makes the program load other code (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` or the `DYLD_*` ones)
+
+mcp-rs reads the list once when it starts (after replacing it, start mcp-rs again). If the list is missing, every plugin is `unverified`. If it cannot be used (its signature does not match, it was changed after signing, or this version of mcp-rs cannot read it), every plugin is `unverified` too, and `mcp-rs check` and the log say why. The mcp-rs key and the list itself are not published yet, so **every plugin is `unverified` for now**, whatever its `[[plugins]]` says. For an unverified plugin:
 
 - `mcp-rs plugin add` (and the page) says so and what it means before adding it, and adds it only if you answer `y` (the default is not to add it)
 - `mcp-rs plugin keyring set` asks whether to give the plugin environment variables before asking for any, and stores nothing unless you answer `y`
 - When it runs as a child process (not in a container or on Kubernetes), `mcp-rs check` warns, and so does the log each time mcp-rs starts it
 - From v0.34.0, it can only read the sites in its `wordpress_sites` and `api_sites`: mcp-rs sends only its `GET` requests to them, unless you write `allow_site_writes = true` in its `[[plugins]]`. With that setting, `mcp-rs check` and the log each time mcp-rs starts it warn that the plugin can create, change and delete what the site's account can (see [Using a WordPress site registered in mcp-rs](#using-a-wordpress-site-registered-in-mcp-rs))
+
+An `official` plugin may send requests other than `GET` without `allow_site_writes`. A `community` plugin may do so only if the list says its review allowed it; otherwise it is treated like an unverified plugin here, and needs `allow_site_writes = true` (with the same warnings).
 
 The log line and `mcp_rs_status` also show the name, version and website the plugin gives for itself (`serverInfo` in its `initialize` answer), such as `it calls itself 'GitHub MCP Server' 1.2.0 (https://github.com/github/github-mcp-server)`. The plugin chooses these, so they help you recognize it but prove nothing: the trust level never comes from them. Control characters are removed, values you gave the plugin (its `env` values, keyring values and `args`, as on its standard error) are shown as `***`, long values are cut, and only `http` and `https` addresses are shown.
 

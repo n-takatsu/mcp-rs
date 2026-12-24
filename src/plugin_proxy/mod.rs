@@ -340,17 +340,20 @@ pub fn unisolated_warning(config: &PluginConfig) -> Option<String> {
 }
 
 /// プラグインに、`wordpress_sites`・`api_sites`のサイトへ`GET`以外を送らせるか
-/// （#844）。公式・コミュニティのプラグインと、設定に`allow_site_writes = true`を
-/// 書いた未検証のプラグインだけ
+/// （#844）。信頼の一覧で許したもの（公式と、審査で許したコミュニティ）と、
+/// 設定に`allow_site_writes = true`を書いたものだけ
 pub fn allows_site_writes(config: &PluginConfig) -> bool {
-    !PluginTrust::of_config(config).is_unverified() || config.allow_site_writes == Some(true)
+    crate::plugin_trust::listed_site_writes(config) || config.allow_site_writes == Some(true)
 }
 
-/// 未検証のプラグインに、サイトの変更を許したときの注意（#844）。それ以外は`None`
+/// 信頼の一覧で許していないプラグインに、`allow_site_writes = true`でサイトの
+/// 変更を許したときの注意（#844）。それ以外は`None`
 pub fn site_writes_warning(config: &PluginConfig) -> Option<String> {
     let trust = PluginTrust::of_config(config);
     let has_sites = !config.wordpress_sites.is_empty() || !config.api_sites.is_empty();
-    (trust.is_unverified() && has_sites && config.allow_site_writes == Some(true)).then(|| {
+    let opted_in =
+        !crate::plugin_trust::listed_site_writes(config) && config.allow_site_writes == Some(true);
+    (has_sites && opted_in).then(|| {
         format!(
             "the plugin is {} and allow_site_writes = true lets it create, change and delete what the account of its sites (wordpress_sites, api_sites) can, with mcp-rs's credentials",
             trust.label()

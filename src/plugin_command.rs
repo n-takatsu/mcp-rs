@@ -445,7 +445,23 @@ fn string_of<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a str> {
     table.get(key).and_then(Item::as_str)
 }
 
-fn summarize(table: &dyn TableLike) -> PluginSummary {
+/// `[[plugins]]`の1つの信頼度（#844）。起動のときと同じく読み、相対パスを
+/// 設定ファイルのフォルダ`base`からのパスにして決める。読めないものは未検証
+fn trust_of(table: &dyn TableLike, base: Option<&Path>) -> PluginTrust {
+    let mut owned = toml_edit::Table::new();
+    for (key, item) in table.iter() {
+        owned.insert(key, item.clone());
+    }
+    match toml::from_str::<crate::config::PluginConfig>(&owned.to_string()) {
+        Ok(mut config) => {
+            config.resolve_paths(base);
+            PluginTrust::of_config(&config)
+        }
+        Err(_) => PluginTrust::Unverified,
+    }
+}
+
+fn summarize(table: &dyn TableLike, base: Option<&Path>) -> PluginSummary {
     let named = string_of(table, "name").is_some();
     let name = string_of(table, "name").unwrap_or("(no name)").to_string();
     let enabled = table.get("enabled").and_then(Item::as_bool).unwrap_or(true);
@@ -455,10 +471,7 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
         let network = string_of(runtime, "network").unwrap_or("none");
         format!("{image} (network: {network})")
     };
-    let image = nested("container")
-        .or_else(|| nested("kubernetes"))
-        .and_then(|runtime| string_of(runtime, "image"));
-    let trust = PluginTrust::of(image).label();
+    let trust = trust_of(table, base).label();
     let (runs_in, what) = if let Some(container) = nested("container") {
         ("container", with_network(container))
     } else if let Some(kubernetes) = nested("kubernetes") {
@@ -488,19 +501,21 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
     }
 }
 
-/// 設定ファイルの中身の、`[[plugins]]`ごとの要約（`list`と`ui`で使う）
-pub(crate) fn plugin_summaries(content: &str) -> Result<Vec<PluginSummary>, String> {
+/// 設定ファイルの中身の、`[[plugins]]`ごとの要約（`list`と`ui`で使う）。
+/// `path`は設定ファイルのパス（相対パスの`command`を、そのフォルダからにする）
+pub(crate) fn plugin_summaries(content: &str, path: &Path) -> Result<Vec<PluginSummary>, String> {
     let document = parse_document(content)?;
+    let base = path.parent();
     Ok(plugin_entries(&document)?
         .into_iter()
         .flatten()
-        .map(summarize)
+        .map(|table| summarize(table, base))
         .collect())
 }
 
 /// `list`の表示
 fn list_text(path: &Path, content: &str) -> Result<String, String> {
-    let plugins = plugin_summaries(content)?;
+    let plugins = plugin_summaries(content, path)?;
     if plugins.is_empty() {
         return Ok(format!(
             "There are no plugins in {}. To add one, see `mcp-rs {SUBCOMMAND} search` and the docs (Plugins).\n",

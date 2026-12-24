@@ -1142,7 +1142,7 @@ pub(crate) fn add(
     }
     // 信頼度と、起きうること（#844）。未検証のプラグインは、はっきり
     // 「はい」と答えたときだけ足す
-    let trust = PluginTrust::of(image.as_deref());
+    let trust = PluginTrust::of_config(&config);
     io.say(&format!("Trust level: {}.", trust.label()));
     if trust.is_unverified() {
         io.say(&format!("{UNVERIFIED_NOTICE}."));

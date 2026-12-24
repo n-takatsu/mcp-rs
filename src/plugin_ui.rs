@@ -692,7 +692,7 @@ fn revision(content: &str) -> String {
 /// 一覧
 fn list(state: &UiState) -> Response {
     let result = read_config(&state.path)
-        .and_then(|content| Ok((revision(&content), plugin_summaries(&content)?)));
+        .and_then(|content| Ok((revision(&content), plugin_summaries(&content, &state.path)?)));
     match result {
         Ok((revision, plugins)) => json(
             StatusCode::OK,
@@ -1036,6 +1036,7 @@ image = "example/search"
             "[[plugins]]
 command = \"x\"
 ",
+            std::path::Path::new("config.toml"),
         )
         .unwrap();
         let value = serde_json::to_value(&plugins).unwrap();
