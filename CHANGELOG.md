@@ -177,7 +177,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   なので、サイトを変えるプラグイン（`plugins/`の下のRedirection・ACF・
   WooCommerce・Mastodon・microCMSも）を使っているなら、この設定を足す。書いた
   ときは、`mcp-rs check`と起動のたびのログが、そのプラグインがサイトのアカウントに
-  できることをすべてできると警告する。公式・コミュニティのプラグインには要らない
+  できることをすべてできると警告する。公式のプラグインと、審査で書き込みを
+  許したコミュニティのプラグインには要らない（信頼の一覧の`site_writes`が
+  `false`のコミュニティのプラグインには要る）
 - **WordPressの読み取りのツールと削除のツールをまとめ、ツールを58個から
   41個にした**（#926。WordPressのツールは57個から40個。一覧に出る名前が
   変わるので、互換性の無い変更。古い名前は、この版のあいだ受け付ける。上の

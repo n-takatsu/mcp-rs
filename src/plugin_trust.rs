@@ -11,8 +11,9 @@
 //!
 //! - コンテナ・Kubernetes: イメージをダイジェストで固定したもの
 //!   （`...@sha256:<64桁>`）。タグだけのイメージは、中身が変わりうるので未検証。
-//!   `docker_command`・`kubectl_command`にパスを書いたもの（`PATH`から探す
-//!   名前でないもの）も、イメージと違うものを動かせるので未検証
+//!   `docker_command`・`kubectl_command`に、`docker`・`podman`・`kubectl`
+//!   以外（パスや、ほかのプログラムの名前）を書いたものも、イメージと違う
+//!   ものを動かせるので未検証
 //! - 子プロセス: `command`が実行ファイルのパスのもの（設定ファイルのフォルダ
 //!   からの相対パスは、読むときに絶対パスにしている）。`PATH`から探す名前
 //!   （`npx`等）は、何が動くか決まらないので未検証。`LD_PRELOAD`等の、別の
@@ -330,13 +331,19 @@ pub(crate) fn listed_in(list: &TrustList, config: &PluginConfig) -> Option<Liste
 fn runs_digest(config: &PluginConfig) -> Option<String> {
     match (&config.container, &config.kubernetes) {
         (Some(container), _) => {
-            if container.docker_command.as_deref().is_some_and(is_path) {
+            if !is_known_program(
+                container.docker_command.as_deref(),
+                &KNOWN_CONTAINER_PROGRAMS,
+            ) {
                 return None;
             }
             image_digest(&container.image)
         }
         (None, Some(kubernetes)) => {
-            if kubernetes.kubectl_command.as_deref().is_some_and(is_path) {
+            if !is_known_program(
+                kubernetes.kubectl_command.as_deref(),
+                &KNOWN_KUBERNETES_PROGRAMS,
+            ) {
                 return None;
             }
             image_digest(&kubernetes.image)
@@ -355,10 +362,18 @@ fn runs_digest(config: &PluginConfig) -> Option<String> {
     }
 }
 
-/// `PATH`から探す名前でなく、パスか
-fn is_path(program: &str) -> bool {
-    let program = program.trim();
-    program.contains('/') || program.contains('\\')
+/// 信頼の一覧で照合してよい`docker_command`（`PATH`から探す、コンテナを
+/// 動かすプログラムの名前）。ほかの名前（`bash`等）は、引数の`run ...`を
+/// 別の意味に取り、イメージと違うものを動かせる（PR #939のレビュー）
+const KNOWN_CONTAINER_PROGRAMS: [&str; 4] = ["docker", "podman", "docker.exe", "podman.exe"];
+
+/// 信頼の一覧で照合してよい`kubectl_command`
+const KNOWN_KUBERNETES_PROGRAMS: [&str; 2] = ["kubectl", "kubectl.exe"];
+
+/// 書かなかったか、`known`のどれかか（パスで書いたものは、別のプログラムに
+/// できるので含めない）
+fn is_known_program(program: Option<&str>, known: &[&str]) -> bool {
+    program.is_none_or(|program| known.contains(&program.trim()))
 }
 
 /// ダイジェストで固定したイメージの、ダイジェスト（16進64桁）
@@ -566,6 +581,9 @@ image = {image:?}
         let mut custom = container(&pinned);
         custom.container.as_mut().unwrap().docker_command = Some("/tmp/docker".into());
         assert!(listed_in(&list, &custom).is_none());
+        let mut shell = container(&pinned);
+        shell.container.as_mut().unwrap().docker_command = Some("bash".into());
+        assert!(listed_in(&list, &shell).is_none());
         let mut podman = container(&pinned);
         podman.container.as_mut().unwrap().docker_command = Some("podman".into());
         assert!(listed_in(&list, &podman).is_some());
@@ -593,6 +611,8 @@ image = {image:?}
             PluginTrust::Community
         );
         assert!(listed_in(&list, &kubernetes(&pinned_b, Some("./kubectl"))).is_none());
+        assert!(listed_in(&list, &kubernetes(&pinned_b, Some("sh"))).is_none());
+        assert!(listed_in(&list, &kubernetes(&pinned_b, Some("kubectl"))).is_some());
     }
 
     #[test]

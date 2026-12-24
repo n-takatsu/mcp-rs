@@ -448,17 +448,25 @@ fn string_of<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a str> {
 /// `[[plugins]]`の1つの信頼度（#844）。起動のときと同じく読み、相対パスを
 /// 設定ファイルのフォルダ`base`からのパスにして決める。読めないものは未検証
 fn trust_of(table: &dyn TableLike, base: Option<&Path>) -> PluginTrust {
+    match plugin_config_of(table) {
+        Some(mut config) => {
+            config.resolve_paths(base);
+            PluginTrust::of_config(&config)
+        }
+        None => PluginTrust::Unverified,
+    }
+}
+
+/// `[[plugins]]`の1つを、起動のときと同じ`PluginConfig`として読む。
+/// `[plugins.container]`等の子のテーブルも含める（`Table`の`to_string`は
+/// 子のテーブルを書かないので、文書にしてから書く。PR #939のレビュー）
+fn plugin_config_of(table: &dyn TableLike) -> Option<crate::config::PluginConfig> {
     let mut owned = toml_edit::Table::new();
     for (key, item) in table.iter() {
         owned.insert(key, item.clone());
     }
-    match toml::from_str::<crate::config::PluginConfig>(&owned.to_string()) {
-        Ok(mut config) => {
-            config.resolve_paths(base);
-            PluginTrust::of_config(&config)
-        }
-        Err(_) => PluginTrust::Unverified,
-    }
+    let document = DocumentMut::from(owned);
+    toml::from_str(&document.to_string()).ok()
 }
 
 fn summarize(table: &dyn TableLike, base: Option<&Path>) -> PluginSummary {
@@ -1026,6 +1034,42 @@ mod tests {
     struct PluginsOnly {
         #[serde(default)]
         plugins: Vec<crate::config::PluginConfig>,
+    }
+
+    /// 信頼度を決める`PluginConfig`に、子のテーブル（`[plugins.container]`・
+    /// `[plugins.env]`）も、インラインのテーブルと同じく入る（PR #939のレビュー）
+    #[test]
+    fn test_plugin_config_keeps_nested_tables() {
+        let tables = "[[plugins]]
+name = \"a\"
+command = \"/bin/a\"
+[plugins.env]
+LD_PRELOAD = \"/tmp/x.so\"
+
+[[plugins]]
+name = \"b\"
+[plugins.container]
+image = \"ghcr.io/a/b:1\"
+docker_command = \"podman\"
+";
+        let inline = "plugins = [
+  { name = \"a\", command = \"/bin/a\", env = { LD_PRELOAD = \"/tmp/x.so\" } },
+  { name = \"b\", container = { image = \"ghcr.io/a/b:1\", docker_command = \"podman\" } },
+]
+";
+        for content in [tables, inline] {
+            let document = parse_document(content).unwrap();
+            let configs: Vec<_> = plugin_entries(&document)
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .map(|table| plugin_config_of(table).unwrap())
+                .collect();
+            assert_eq!(configs[0].env["LD_PRELOAD"], "/tmp/x.so", "{content}");
+            let container = configs[1].container.as_ref().expect(content);
+            assert_eq!(container.image, "ghcr.io/a/b:1");
+            assert_eq!(container.docker_command.as_deref(), Some("podman"));
+        }
     }
 
     fn strings(args: &[&str]) -> Vec<String> {
