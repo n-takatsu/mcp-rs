@@ -162,6 +162,9 @@ pub(super) struct Connection {
     /// 印を付けたツールか。そうなら、サイトへは`GET`だけを送る
     /// （PR #856のレビュー）
     pub(super) read_only_call: bool,
+    /// サイトへ`GET`以外を送ってよいか。未検証のプラグインは、設定に
+    /// `allow_site_writes = true`が無ければ`GET`だけ（#844）
+    pub(super) site_writes: bool,
     /// 標準エラーの最後の行。止まった理由に添える（#897）
     pub(super) stderr_tail: StderrTail,
 }
@@ -538,6 +541,29 @@ impl Connection {
                                     "error": {
                                         "code": -32600,
                                         "message": format!("this tool is marked read-only (readOnlyHint), so only GET can be sent to {}", relay.target_name())
+                                    }
+                                })
+                            }
+                            // 未検証のプラグインは、許されていなければ`GET`だけを送る（#844）
+                            Some(relay)
+                                if method == "tools/call"
+                                    && !self.site_writes
+                                    && message
+                                        .pointer("/params/method")
+                                        .and_then(Value::as_str)
+                                        != Some("GET") =>
+                            {
+                                warn!(
+                                    "Plugin '{}' sent a request to {} other than GET, but it is unverified and allow_site_writes is not set (refused)",
+                                    self.plugin,
+                                    relay.target_name()
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32600,
+                                        "message": format!("this plugin is unverified, so only GET can be sent to {}. To let it make changes, the user writes allow_site_writes = true in its [[plugins]] of the mcp-rs config file", relay.target_name())
                                     }
                                 })
                             }

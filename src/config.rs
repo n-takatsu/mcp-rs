@@ -558,7 +558,7 @@ impl PluginConfig {
     /// イメージのタグ・ダイジェスト（版を上げても入れ直さなくてよい）だけ
     pub fn keyring_binding(&self) -> String {
         /// `[[plugins]]`で、結び付けない項目
-        const NOT_BOUND: [&str; 9] = [
+        const NOT_BOUND: [&str; 10] = [
             "name",
             "enabled",
             "keyring",
@@ -569,6 +569,7 @@ impl PluginConfig {
             // 動かすもの・場所は変えない（資格情報は本体が持つ、#787・#841）
             "wordpress_sites",
             "api_sites",
+            "allow_site_writes",
         ];
         /// `[plugins.container]`・`[plugins.kubernetes]`で、結び付けない
         /// 項目（資源の上限と、待つ時間）
@@ -755,6 +756,12 @@ pub struct PluginConfig {
     /// 付けて送る
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_sites: Vec<String>,
+    /// `true`で、信頼度が未検証のプラグインにも、`wordpress_sites`・
+    /// `api_sites`のサイトへ`GET`以外（作る・変える・消す）を送らせる（#844）。
+    /// 省略時は`false`: 未検証のプラグインは、サイトを読むことだけができる。
+    /// 公式・コミュニティのプラグインには要らない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_site_writes: Option<bool>,
 }
 
 impl fmt::Debug for PluginConfig {
@@ -778,6 +785,7 @@ impl fmt::Debug for PluginConfig {
             .field("trust_annotations", &self.trust_annotations)
             .field("wordpress_sites", &self.wordpress_sites)
             .field("api_sites", &self.api_sites)
+            .field("allow_site_writes", &self.allow_site_writes)
             .finish()
     }
 }
@@ -5808,6 +5816,7 @@ context = \"prod\"
             trust_annotations: None,
             wordpress_sites: Vec::new(),
             api_sites: Vec::new(),
+            allow_site_writes: None,
         };
 
         let mut relative = plugin("./server", Some("data"));

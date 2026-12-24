@@ -155,6 +155,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **信頼度が未検証のプラグインは、`wordpress_sites`・`api_sites`のサイトへ`GET`
+  だけを送る**（#844。互換性の無い変更）。作る・変える・消す要求（`POST`・`PUT`・
+  `PATCH`・`DELETE`）を送らせるには、その`[[plugins]]`に
+  `allow_site_writes = true`を書く。書かなければ、mcp-rsはその要求を送らずに断り、
+  プラグインには設定の名前を書いたエラーを返す。今はすべてのプラグインが未検証
+  なので、サイトを変えるプラグイン（`plugins/`の下のRedirection・ACF・
+  WooCommerce・Mastodon・microCMSも）を使っているなら、この設定を足す。書いた
+  ときは、`mcp-rs check`と起動のたびのログが、そのプラグインがサイトのアカウントに
+  できることをすべてできると警告する。公式・コミュニティのプラグインには要らない
 - **WordPressの読み取りのツールと削除のツールをまとめ、ツールを58個から
   41個にした**（#926。WordPressのツールは57個から40個。一覧に出る名前が
   変わるので、互換性の無い変更。古い名前は、この版のあいだ受け付ける。上の

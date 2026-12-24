@@ -768,6 +768,9 @@ async fn check_plugins(
         if let Some(warning) = crate::plugin_proxy::unisolated_warning(plugin) {
             report.push(Status::Warn, &item, warning);
         }
+        if let Some(warning) = crate::plugin_proxy::site_writes_warning(plugin) {
+            report.push(Status::Warn, &item, warning);
+        }
         if offline {
             report.push(
                 Status::Skip,
