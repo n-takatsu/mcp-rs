@@ -701,6 +701,31 @@ async fn connect_database(_settings: &crate::config::DatabaseSettings) -> Result
     Ok(())
 }
 
+/// プラグインの信頼の一覧（#844）。使えないときは、すべてのプラグインを
+/// 未検証として扱うことを知らせる。一覧が無いのはふつうのこと（信頼の一覧は
+/// 入れたときだけ使う）なので、何も出さない
+fn report_trust_list(state: &crate::plugin_trust::TrustListState, report: &mut Report) {
+    use crate::plugin_trust::TrustListState;
+    let item = "plugin trust list";
+    match state {
+        TrustListState::Missing => {}
+        TrustListState::Invalid(reason) => report.push(
+            Status::Warn,
+            item,
+            format!("not used, so every plugin is treated as unverified: {reason}"),
+        ),
+        TrustListState::Loaded(list) => report.push(
+            Status::Ok,
+            item,
+            format!(
+                "signed list issued at {} ({} plugins)",
+                list.issued_at(),
+                list.plugin_count()
+            ),
+        ),
+    }
+}
+
 /// `[[plugins]]`: 1つずつ、起動に使うコマンドが見つかるかと、起動して
 /// MCPの`initialize`・`tools/list`に答えるか（#589）。確かめたら止める
 async fn check_plugins(
@@ -709,6 +734,9 @@ async fn check_plugins(
     offline: bool,
     report: &mut Report,
 ) {
+    if !plugins.is_empty() {
+        report_trust_list(crate::plugin_trust::trust_list_state(), report);
+    }
     let mut seen = std::collections::HashSet::new();
     for plugin in plugins {
         let item = format!("plugin '{}'", plugin.name);
@@ -1011,6 +1039,25 @@ mod tests {
             site_info: None,
             log_destination: String::new(),
         }
+    }
+
+    /// 信頼の一覧（#844）。無いときは出さず、使えないときは警告する
+    #[test]
+    fn test_report_trust_list() {
+        use crate::plugin_trust::{TrustList, TrustListState};
+        let mut report = Report::default();
+        report_trust_list(&TrustListState::Missing, &mut report);
+        assert!(report.find("plugin trust list").is_none());
+        report_trust_list(
+            &TrustListState::Invalid("the signature does not match".into()),
+            &mut report,
+        );
+        let (status, detail) = report.find("plugin trust list").unwrap();
+        assert_eq!(status, Status::Warn);
+        assert!(detail.contains("unverified"), "{detail}");
+        let mut report = Report::default();
+        report_trust_list(&TrustListState::Loaded(TrustList::default()), &mut report);
+        assert_eq!(report.find("plugin trust list").unwrap().0, Status::Ok);
     }
 
     /// サインインが失敗したら、その項目のエラーにし、権限・メディアは
