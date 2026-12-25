@@ -22,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         post_types: None,
         abilities: None,
         rest_namespaces: None,
+        debug_log: None,
         default_site: None,
         sites: Default::default(),
     };
@@ -145,7 +146,7 @@ fn provide_recommendations(health: &mcp_rs::handlers::wordpress::WordPressHealth
         println!("\n💡 You can now use the following MCP tools:");
         println!("   • create_post - Create posts and pages (categories, tags, featured image)");
         println!("   • upload_media - Upload images and files");
-        println!("   • set_featured_image - Add featured images to existing posts");
+        println!("   • update_post - Edit posts and pages (featured image with featured_media_id)");
         println!("   • get_posts - Retrieve existing posts");
         println!("   • get_comments - View post comments");
         return;

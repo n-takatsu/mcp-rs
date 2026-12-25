@@ -600,9 +600,13 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "wordpress_health_check", serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = call_tool_with(
+            &handler,
+            "check_site",
+            serde_json::json!({"check": "connection"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&result);
         assert!(text.contains("Media Readable:"), "{text}");
         assert!(!text.contains("Media Upload Possible"), "{text}");

@@ -83,10 +83,12 @@ impl Replacement {
     pub(super) fn plan(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(self.find.as_bytes());
-        hasher.update([0]);
-        hasher.update(self.replace.as_bytes());
-        hasher.update([0, u8::from(self.case_sensitive)]);
+        // 長さを付けて、どこまでが`find`かを1通りに決める（#910）
+        for text in [&self.find, &self.replace] {
+            hasher.update((text.len() as u64).to_be_bytes());
+            hasher.update(text.as_bytes());
+        }
+        hasher.update([u8::from(self.case_sensitive)]);
         let hash = hasher.finalize();
         hash[..6].iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -175,9 +177,10 @@ impl Replacement {
     }
 }
 
-/// ブロックの名前と属性の名前を、入れ子も含めて順に並べる。WordPressは、
-/// 読めない属性（JSON）を無いものとして扱うので、属性の名前も比べる
-fn block_shapes(blocks: &[Block], shapes: &mut Vec<(String, Vec<String>)>) {
+/// ブロックの入れ子の深さ・名前・属性の名前を、入れ子も含めて順に並べる。
+/// WordPressは、読めない属性（JSON）を無いものとして扱うので、属性の名前も
+/// 比べる。深さも比べるのは、並びは同じでも親子が変わることがあるため（#910）
+fn block_shapes(blocks: &[Block], depth: usize, shapes: &mut Vec<(usize, String, Vec<String>)>) {
     for block in blocks {
         let mut keys: Vec<String> = block
             .attrs
@@ -185,8 +188,8 @@ fn block_shapes(blocks: &[Block], shapes: &mut Vec<(String, Vec<String>)>) {
             .map(|attrs| attrs.keys().cloned().collect())
             .unwrap_or_default();
         keys.sort();
-        shapes.push((block.name.clone(), keys));
-        block_shapes(&block.inner, shapes);
+        shapes.push((depth, block.name.clone(), keys));
+        block_shapes(&block.inner, depth + 1, shapes);
     }
 }
 
@@ -202,8 +205,8 @@ fn breaks_blocks(source: &str, replaced: &str) -> bool {
         return true;
     };
     let (mut shapes_before, mut shapes_after) = (Vec::new(), Vec::new());
-    block_shapes(&before, &mut shapes_before);
-    block_shapes(&after, &mut shapes_after);
+    block_shapes(&before, 0, &mut shapes_before);
+    block_shapes(&after, 0, &mut shapes_after);
     shapes_before != shapes_after
 }
 
@@ -351,7 +354,7 @@ impl WordPressHandler {
         };
         if !unsafe_posts.is_empty() {
             text.push_str(&format!(
-                "\nNot replaceable, because the change would break the editor blocks (for example, text inside a block's settings): {}. Change them one by one with get_post_blocks and update_post_block.",
+                "\nNot replaceable, because the change would break the editor blocks (for example, text inside a block's settings): {}. Change them one by one with get_post (format 'blocks') and update_post_block.",
                 ids(&unsafe_posts)
             ));
         }
@@ -404,7 +407,9 @@ impl WordPressHandler {
 
     /// 置き換える。確かめた後に変わった記事は飛ばす。記事ごとに保存する
     /// ので、途中で失敗しても、それまでの記事は置き換わっている。返す
-    /// `bool`は、保存に失敗した（保存したか分からない）記事があったか（#909）
+    /// `bool`は、保存に失敗した（保存したか分からない）記事があったか（#909）。
+    /// 要求の期限が近づいたら、残りの記事を始めずに止め、それも`true`にする
+    /// （#916）
     pub(super) async fn replace_in_posts_apply(
         &self,
         replacement: &Replacement,
@@ -417,14 +422,35 @@ impl WordPressHandler {
                 "plan does not match find, replace and case_sensitive: pass the same values as in the dry run, or run the dry run again".to_string(),
             ));
         }
-        let endpoint = self.post_type_endpoint(post_type).await?;
+        // 型の情報を読む間に期限が来たら、どの記事も始めない（PR #918の
+        // レビュー）
+        let (endpoint, mut not_tried) =
+            match crate::mcp::before_deadline(self.post_type_endpoint(post_type)).await {
+                Ok(endpoint) => (endpoint?, &[][..]),
+                Err(_) => (String::new(), targets),
+            };
         let mut changed: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         // 保存の応答が得られなかった記事。WordPressが保存したかは分からない
         let mut unknown: Vec<String> = Vec::new();
         let mut places = 0;
-        for (post_id, expected_version) in targets {
-            let (post, source) = match self.read_post_source(*post_id, post_type).await {
+        for (index, (post_id, expected_version)) in targets.iter().enumerate() {
+            // 期限の前に止めて、始めなかった記事（#916）
+            if !not_tried.is_empty() {
+                break;
+            }
+            if crate::mcp::deadline_is_near() {
+                not_tried = &targets[index..];
+                break;
+            }
+            let Ok(read) =
+                crate::mcp::before_deadline(self.read_post_source(*post_id, post_type)).await
+            else {
+                // 読む途中で止めた。まだ何も変えていない
+                not_tried = &targets[index..];
+                break;
+            };
+            let (post, source) = match read {
                 Ok(read) => read,
                 Err(e) => {
                     skipped.push(format!("ID {post_id}: could not be read ({e})"));
@@ -469,7 +495,15 @@ impl WordPressHandler {
             );
             // 再送しない。再送を待つ間にほかの人が保存した内容を、確かめた
             // 時点の内容で上書きしないように（update_post_blockと同じ）
-            match self.execute_request_once::<WordPressPost>(request).await {
+            let Ok(saved) =
+                crate::mcp::before_deadline(self.execute_request_once::<WordPressPost>(request))
+                    .await
+            else {
+                unknown.push(format!("ID {post_id}: {STOPPED_WAITING}"));
+                not_tried = &targets[index + 1..];
+                break;
+            };
+            match saved {
                 Ok(saved) => {
                     places += count;
                     let adjusted = saved
@@ -512,13 +546,46 @@ impl WordPressHandler {
                 unknown.join("\n")
             ));
         }
-        Ok((text, !unknown.is_empty()))
+        if !not_tried.is_empty() {
+            let rest: Vec<serde_json::Value> = not_tried
+                .iter()
+                .map(|(id, version)| serde_json::json!({"post_id": id, "version": version}))
+                .collect();
+            text.push_str(&format!(
+                "\n{STOPPED_BEFORE_LIMIT} Not tried: {} posts. To go on, call replace_in_posts again with the same arguments and these targets:\n{}",
+                not_tried.len(),
+                serde_json::Value::Array(rest)
+            ));
+        }
+        Ok((text, !unknown.is_empty() || !not_tried.is_empty()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 並びが同じでも、親子が変わる置き換えは断る（#910）
+    #[test]
+    fn test_breaks_blocks_when_nesting_changes() {
+        let source = "<!-- wp:group --><p>a</p><!-- /wp:group --><!-- wp:separator /--><i>x</i>";
+        let replaced = "<!-- wp:group --><p>a</p><!-- wp:separator /--><!-- /wp:group --><i>x</i>";
+        assert!(breaks_blocks(source, replaced));
+        assert!(!breaks_blocks(source, &source.replace("<p>a", "<p>b")));
+    }
+
+    /// `find`と`replace`の境目が違えば、`plan`も違う（#910）
+    #[test]
+    fn test_plan_separates_find_and_replace() {
+        let plan = |find: &str, replace: &str| {
+            let args: HashMap<String, serde_json::Value> =
+                serde_json::from_value(serde_json::json!({"find": find, "replace": replace}))
+                    .unwrap();
+            Replacement::parse(&args).unwrap().plan()
+        };
+        assert_ne!(plan("a", "b\0c"), plan("a\0b", "c"));
+        assert_eq!(plan("a", "b"), plan("a", "b"));
+    }
     use crate::config::RateLimitConfig;
 
     fn args(value: serde_json::Value) -> HashMap<String, serde_json::Value> {
@@ -783,6 +850,62 @@ mod tests {
             sent,
             serde_json::json!({"content": "<!-- wp:paragraph -->\n<p>See new.example and new.example.</p>\n<!-- /wp:paragraph -->"})
         );
+    }
+
+    /// 要求の期限が近ければ、残りの記事を始めずに止め、続けるための`targets`を
+    /// 返す（#916）
+    #[tokio::test]
+    async fn test_replace_in_posts_stops_before_the_deadline() {
+        let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let replacement = Replacement::parse(&args(
+            serde_json::json!({"find": "old.example", "replace": "new.example"}),
+        ))
+        .unwrap();
+        let targets = [(1, "v1".to_string()), (2, "v2".to_string())];
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::ZERO,
+            handler_for_local_server(base).replace_in_posts_apply(
+                &replacement,
+                "post",
+                &replacement.plan(),
+                &targets,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(is_error);
+        assert!(
+            text.starts_with("Replaced 'old.example' with 'new.example' in 0 of 2 posts"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "{STOPPED_BEFORE_LIMIT} Not tried: 2 posts. To go on, call replace_in_posts again with the same arguments and these targets:\n[{{\"post_id\":1,\"version\":\"v1\"}},{{\"post_id\":2,\"version\":\"v2\"}}]"
+            )),
+            "{text}"
+        );
+        assert!(!captured
+            .lock()
+            .await
+            .iter()
+            .any(|(request, _)| request.contains("/posts/")));
+
+        // 型の情報を読む間に期限が来た: どの記事も始めない（PR #918のレビュー）
+        let (base, count) = spawn_silent_server().await;
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::from_secs(1),
+            handler_with_timeout(base, Duration::from_secs(30)).replace_in_posts_apply(
+                &replacement,
+                "product",
+                &replacement.plan(),
+                &targets,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(is_error);
+        assert!(text.contains("Not tried: 2 posts."), "{text}");
+        assert_eq!(request_count(&count), 1);
     }
 
     /// 保存に失敗した記事があれば、`isError`にする（監査ログにも失敗として

@@ -11,16 +11,23 @@ impl WordPressHandler {
         &self,
         mut params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
-        // 一覧に出さなくなった、前の版のツールの名前（#795、#876）。今の
-        // ツールとして動かし、結果に、次の版でなくなることと、代わりの
-        // ツールの使い方を書き添える
+        // 一覧に出さなくなった、前の版のツールの名前（#926）。今のツールとして
+        // 動かし、結果に、次の版でなくなることと、代わりのツールの使い方を
+        // 書き添える
         let Some(renamed) = renamed_tool(&params.name) else {
-            return self.dispatch_listed_tool(params).await;
+            return self.dispatch_operation(operation_for(params)?).await;
         };
         let old = std::mem::replace(&mut params.name, renamed.current.to_string());
         let args = params.arguments.get_or_insert_with(HashMap::new);
-        if let Some(allowed) = renamed.arguments {
-            args.retain(|key, _| allowed.contains(&key.as_str()));
+        args.retain(|key, _| renamed.arguments.contains(&key.as_str()));
+        // 前の版で必須だった引数が無ければ、代わりのツールの別の動き
+        // （一覧等）にせず、前の版と同じく断る
+        if let Some(missing) = renamed
+            .required
+            .iter()
+            .find(|key| args.get(**key).is_none_or(|value| value.is_null()))
+        {
+            return Err(McpError::InvalidParams(format!("Missing {missing}")));
         }
         for (old_key, new_key) in renamed.renamed_arguments {
             if let Some(value) = args.remove(*old_key) {
@@ -28,20 +35,12 @@ impl WordPressHandler {
             }
         }
         for (key, value) in renamed.fixed_arguments {
-            args.insert(key.to_string(), serde_json::json!(value));
+            args.insert(key.to_string(), value.json());
         }
-        // 以前の`create_post_with_featured_image`は、画像が必須だった
-        if old == "create_post_with_featured_image"
-            && args
-                .get("featured_media_id")
-                .and_then(|v| v.as_u64())
-                .is_none()
-        {
-            return Err(McpError::InvalidParams(
-                "Missing featured_media_id".to_string(),
-            ));
+        if let Some(adapt) = renamed.adapt {
+            adapt(args)?;
         }
-        let mut result = self.dispatch_listed_tool(params).await?;
+        let mut result = self.dispatch_operation(operation_for(params)?).await?;
         let note = format!(
             "\n\nNote: the tool {old} will be removed in the next version of mcp-rs. {}",
             renamed.usage()
@@ -52,8 +51,9 @@ impl WordPressHandler {
         Ok(result)
     }
 
-    /// 一覧に出すツールを、名前に応じて実行する
-    async fn dispatch_listed_tool(
+    /// もとの処理を、名前に応じて実行する。まとめたツール（#926）は、
+    /// `operation_for`が、ここの名前と引数に直してから渡す
+    async fn dispatch_operation(
         &self,
         params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
@@ -479,6 +479,14 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
+            debug_log::DEBUG_LOG_TOOL_NAME => {
+                let args = params.arguments.unwrap_or_default();
+                let text = self.get_debug_log_text(&args).await?;
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
             "get_post_markdown" => {
                 let args = params.arguments.unwrap_or_default();
                 let post_id = positive_id_arg(&args, "post_id")?
@@ -628,6 +636,15 @@ impl WordPressHandler {
                     }
                     _ => self.delete_menu_item(id("item_id")?).await?,
                 };
+                Ok(serde_json::json!({
+                    "content": [{"type": "text", "text": text}],
+                    "isError": false
+                }))
+            }
+            "check_external_links" => {
+                let args = params.arguments.unwrap_or_default();
+                let target = external_links::ExternalLinksTarget::from_args(&args)?;
+                let text = self.check_external_links_text(&target, false).await?;
                 Ok(serde_json::json!({
                     "content": [{"type": "text", "text": text}],
                     "isError": false
@@ -795,12 +812,12 @@ impl WordPressHandler {
                 // （#750）。作り直させないよう、成功として投稿のIDを返し、
                 // 画像は付いていないことを伝える（以前の
                 // `create_post_with_featured_image`と同じ。#795）
-                // `set_featured_image`は投稿だけを変える。固定ページ・カスタム
-                // 投稿タイプには`update_post`を案内する（PR #872のレビュー）
+                // 付け直しには`update_post`を案内する。投稿のほかは、投稿タイプも
+                // 渡す（PR #872のレビュー）
                 let featured_note = match featured_media_id {
                     Some(id) if post.featured_media != Some(id) => {
                         let retry = if post_type == "post" {
-                            "set_featured_image with this ID".to_string()
+                            "update_post with this ID and featured_media_id".to_string()
                         } else {
                             format!(
                                 "update_post with this ID, post_type '{post_type}' and featured_media_id"
@@ -1018,7 +1035,7 @@ impl WordPressHandler {
                     let without_alt: Vec<WordPressMedia> =
                         media_list.into_iter().filter(media_has_no_alt).collect();
                     format!(
-                        "Found {} images without alt text, of {} images:\n{}\nSet the alt text with update_media (alt_text): describe what the image shows, and leave it empty only for decorative images. This does not change images already in posts: each image in a post keeps the alt text it was inserted with. check_post_structure lists the images without alt text in a post.",
+                        "Found {} images without alt text, of {} images:\n{}\nSet the alt text with update_media (alt_text): describe what the image shows, and leave it empty only for decorative images. This does not change images already in posts: each image in a post keeps the alt text it was inserted with. check_post with check 'structure' lists the images without alt text in a post.",
                         without_alt.len(),
                         images,
                         serde_json::to_string_pretty(&summarize_media(&without_alt))
@@ -1124,43 +1141,6 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
-            "set_featured_image" => {
-                let args = params.arguments.unwrap_or_default();
-                let post_id = args
-                    .get("post_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing post_id".to_string()))?;
-                let media_id = args
-                    .get("media_id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| McpError::InvalidParams("Missing media_id".to_string()))?;
-
-                let post = self.set_featured_image(post_id, media_id).await?;
-                // WordPressは、画像を設定できなくても投稿の更新の応答を返す
-                // ことがある（#759）。`create_post`と同じく、応答の
-                // `featured_media`で確かめる
-                if post.featured_media != Some(media_id) {
-                    return Ok(serde_json::json!({
-                        "content": [{
-                            "type": "text",
-                            "text": format!(
-                                "WordPress did not set media {} as the featured image of post {} (featured_media is {}); the media ID may not exist. Check the media ID with get_media",
-                                media_id,
-                                post_id,
-                                display_opt_id(post.featured_media)
-                            )
-                        }],
-                        "isError": true
-                    }));
-                }
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Set featured image {} for post {}. Updated post ID: {}", media_id, post_id, display_opt_id(post.id))
-                    }],
-                    "isError": false
-                }))
-            }
             "create_term" => {
                 let args = params.arguments.unwrap_or_default();
                 let taxonomy = taxonomy_arg(&args)?;
@@ -1253,7 +1233,16 @@ impl WordPressHandler {
 
                 let tags = term_ids_arg(&args, "tags")?;
 
-                let featured_media_id = args.get("featured_media_id").and_then(|v| v.as_u64());
+                // 読めない値を黙って捨てると、何も変えない更新を送ってしまう
+                // （以前の`set_featured_image`は断っていた。#926）
+                let featured_media_id = match args.get("featured_media_id") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| {
+                        McpError::InvalidParams(
+                            "featured_media_id must be a media ID (a number)".to_string(),
+                        )
+                    })?),
+                };
                 let slug = optional_slug_arg(&args)?;
                 // 抜粋（#774）。`create_post`と同じく、文字列だけ受ける
                 let excerpt = match args.get("excerpt") {
@@ -1334,6 +1323,41 @@ impl WordPressHandler {
                     || (categories_cleared && post.categories.is_some())
                     || (tags_cleared && post.tags.is_some())
                     || featured_media_id.is_some_and(|id| post.featured_media == Some(id));
+                // アイキャッチ画像が応答に反映されていなければ、知らせる（#759。
+                // 以前の`set_featured_image`と同じ。#926）。WordPressは、無い
+                // メディアのIDでも、投稿の更新の応答を返すことがある
+                let featured_dropped =
+                    featured_media_id.filter(|id| post.featured_media != Some(*id));
+                if let Some(media_id) = featured_dropped {
+                    let not_set = format!(
+                        "WordPress did not set media {media_id} as the featured image of {post_type} ID {post_id} (featured_media is {}); the media ID may not exist, or this post type has no featured image. Check the media ID with get_media",
+                        display_opt_id(post.featured_media)
+                    );
+                    if !other_given && (!excerpt_given || excerpt_dropped) {
+                        return Ok(serde_json::json!({
+                            "content": [{
+                                "type": "text",
+                                "text": format!(
+                                    "{not_set}. {}",
+                                    if excerpt_dropped {
+                                        "WordPress did not save the excerpt either: this post type does not support excerpts. No other change was given"
+                                    } else {
+                                        "No other change was given"
+                                    }
+                                )
+                            }],
+                            "isError": true
+                        }));
+                    }
+                }
+                let featured_note = featured_dropped
+                    .map(|media_id| {
+                        format!(
+                            ". WordPress did not set media {media_id} as the featured image (featured_media is {}): the media ID may not exist, or this post type has no featured image. The other changes are saved",
+                            display_opt_id(post.featured_media)
+                        )
+                    })
+                    .unwrap_or_default();
                 // 抜粋だけを渡したなら、保存したいものが保存されていないので
                 // エラーにする（#779）。WordPressは更新日時だけは変えるので、
                 // 「何も変わっていない」とは言わない（PR #781のレビュー）
@@ -1375,8 +1399,8 @@ impl WordPressHandler {
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("Updated {} ID {} - Title: '{}', Status: {}, Date: {}, Slug: {}{}{}{}",
-                            post_type, post_id, post.title.rendered, post.status, post_date_label(&post), post_slug_label(&post), taxonomy_note, excerpt_note,
+                        "text": format!("Updated {} ID {} - Title: '{}', Status: {}, Date: {}, Slug: {}{}{}{}{}",
+                            post_type, post_id, post.title.rendered, post.status, post_date_label(&post), post_slug_label(&post), taxonomy_note, excerpt_note, featured_note,
                             // 確かめるURL（#836）
                             post_view_label(&post).map(|label| format!("\n{label}")).unwrap_or_default())
                     }],
@@ -1652,7 +1676,7 @@ impl WordPressHandler {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| {
                         McpError::InvalidParams(
-                            "Missing version: pass the version value from get_post_blocks"
+                            "Missing version: pass the version value from get_post with format 'blocks'"
                                 .to_string(),
                         )
                     })?;
@@ -1848,7 +1872,7 @@ impl WordPressHandler {
                     .await?;
                 // WordPressは、権限やディスカッション設定で、頼んだ状態と違う
                 // 状態にすることがある。作り直すと重複するので、作成済みで
-                // あることとIDを返し、update_commentでの直し方を示す（#779）
+                // あることとIDを返し、update_commentsでの直し方を示す（#779）
                 let requested = if status == "approve" {
                     "approved"
                 } else {
@@ -1863,7 +1887,7 @@ impl WordPressHandler {
                         "content": [{
                             "type": "text",
                             "text": format!(
-                                "The comment was created, but WordPress set its status to '{actual}' instead of '{requested}'. Comment ID: {}. Do not create it again; change the status with update_comment (comment_id: {}, status: {status}) if allowed, or in the WordPress admin.\nCreated comment {}",
+                                "The comment was created, but WordPress set its status to '{actual}' instead of '{requested}'. Comment ID: {}. Do not create it again; change the status with update_comments (comments: [{{comment_id: {}, status: {status}}}]) if allowed, or in the WordPress admin.\nCreated comment {}",
                                 display_opt_id(comment.id),
                                 display_opt_id(comment.id),
                                 comment_summary(&comment)
@@ -1873,49 +1897,17 @@ impl WordPressHandler {
                     }));
                 }
                 let note = if comment.status.as_deref() == Some("hold") {
-                    "\nThe comment is held for moderation and not shown on the site. Approve it with update_comment (status: approve) or in the WordPress admin."
+                    format!(
+                        "\nThe comment is held for moderation and not shown on the site. Approve it with update_comments (comments: [{{comment_id: {}, status: approve}}]) or in the WordPress admin.",
+                        display_opt_id(comment.id)
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
                         "text": format!("Created comment {}{}", comment_summary(&comment), note)
-                    }],
-                    "isError": false
-                }))
-            }
-            "update_comment" => {
-                let args = params.arguments.unwrap_or_default();
-                let comment_id = positive_id_arg(&args, "comment_id")?
-                    .ok_or_else(|| McpError::InvalidParams("Missing comment_id".to_string()))?;
-                let status = comment_status_arg(&args, "status", COMMENT_SET_STATUSES)?;
-                let content = match args.get("content") {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(value) => Some(
-                        value
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| {
-                                McpError::InvalidParams(
-                                    "content must be a non-empty string".to_string(),
-                                )
-                            })?,
-                    ),
-                };
-                if status.is_none() && content.is_none() {
-                    return Err(McpError::InvalidParams(
-                        "Pass status or content to change".to_string(),
-                    ));
-                }
-
-                let comment = self
-                    .update_comment(comment_id, status.as_deref(), content)
-                    .await?;
-                Ok(serde_json::json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Updated comment {}", comment_summary(&comment))
                     }],
                     "isError": false
                 }))
@@ -1993,6 +1985,29 @@ impl WordPressHandler {
             }
             "update_settings" => {
                 let args = params.arguments.unwrap_or_default();
+                // トップページの設定（以前の`set_front_page`。#926）。サイトの
+                // 表示を変えるので、読めない値を黙って捨てずに断る
+                let show_on_front = match args.get("show_on_front") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(show)) if show == "page" || show == "posts" => {
+                        Some(show.clone())
+                    }
+                    Some(_) => {
+                        return Err(McpError::InvalidParams(
+                            "show_on_front must be 'page' or 'posts'".to_string(),
+                        ))
+                    }
+                };
+                // `0`は、WordPressでは「無い」（割り当てを外す）
+                let page_on_front = match args.get("page_on_front") {
+                    Some(value) if value.as_u64() == Some(0) => Some(0),
+                    _ => positive_id_arg(&args, "page_on_front")?,
+                };
+                // `page_for_posts: 0`は、投稿の一覧のページの割り当てを外す（#909）
+                let page_for_posts = match args.get("page_for_posts") {
+                    Some(value) if value.as_u64() == Some(0) => Some(0),
+                    _ => positive_id_arg(&args, "page_for_posts")?,
+                };
 
                 let params = SettingsUpdateParams {
                     title: args
@@ -2007,12 +2022,9 @@ impl WordPressHandler {
                         .get("timezone")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string()),
-                    show_on_front: args
-                        .get("show_on_front")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    page_on_front: args.get("page_on_front").and_then(|v| v.as_u64()),
-                    page_for_posts: args.get("page_for_posts").and_then(|v| v.as_u64()),
+                    show_on_front: show_on_front.clone(),
+                    page_on_front,
+                    page_for_posts,
                     posts_per_page: args.get("posts_per_page").and_then(|v| v.as_u64()),
                     default_category: args.get("default_category").and_then(|v| v.as_u64()),
                     language: args
@@ -2022,12 +2034,31 @@ impl WordPressHandler {
                 };
 
                 let settings = self.update_settings(params).await?;
+                // トップページの設定は、求めたとおりに保存されたか（#910）。
+                // `show_on_front`を渡していなければ、ページだけを確かめる
+                let show = show_on_front
+                    .clone()
+                    .or_else(|| settings.show_on_front.clone())
+                    .unwrap_or_default();
+                check_saved_front_page(&settings, &show, settings.page_on_front, page_on_front)?;
+                check_saved_front_page(&settings, &show, settings.page_for_posts, page_for_posts)?;
+                // トップページの固定ページ・投稿の一覧のページ（`0`は、無い）
+                let front_pages: String = [
+                    ("Front page ID", settings.page_on_front),
+                    ("Posts page ID", settings.page_for_posts),
+                ]
+                .into_iter()
+                .filter_map(|(label, id)| {
+                    id.filter(|id| *id > 0)
+                        .map(|id| format!("\n- {label}: {id}"))
+                })
+                .collect();
 
                 Ok(serde_json::json!({
                     "content": [{
                         "type": "text",
                         "text": format!(
-                            "Settings updated successfully:\n- Title: {}\n- Description: {}\n- Show on front: {}",
+                            "Settings updated successfully:\n- Title: {}\n- Description: {}\n- Show on front: {}{front_pages}",
                             settings.title.unwrap_or("N/A".to_string()),
                             settings.description.unwrap_or("N/A".to_string()),
                             settings.show_on_front.unwrap_or("posts".to_string())
@@ -2036,76 +2067,47 @@ impl WordPressHandler {
                     "isError": false
                 }))
             }
-            "set_front_page" => {
-                let args = params.arguments.unwrap_or_default();
-                let page_id = positive_id_arg(&args, "page_id")?;
-                // `posts_page_id: 0`は、投稿の一覧のページの割り当てを外す
-                // （v0.32.0の`set_front_page_to_posts`と同じ。`show: "posts"`
-                // のときだけ使える。#909）
-                let posts_page_id = match args.get("posts_page_id") {
-                    Some(value) if value.as_u64() == Some(0) => Some(0),
-                    _ => positive_id_arg(&args, "posts_page_id")?,
-                };
-                // 固定ページ（`page_id`）か、最新の投稿（`show: "posts"`）か
-                // （#876。以前の`set_front_page_to_posts`をまとめた）。サイトの
-                // 表示を変えるので、どちらかを必ず選ばせる
-                let show = match args.get("show") {
-                    None | Some(serde_json::Value::Null) => {
-                        if page_id.is_some() {
-                            "page"
-                        } else {
-                            return Err(McpError::InvalidParams(
-                                "Missing page_id: give the static page to show, or show 'posts' to show the latest posts".to_string(),
-                            ));
-                        }
-                    }
-                    Some(serde_json::Value::String(show)) if show == "page" || show == "posts" => {
-                        show.as_str()
-                    }
-                    Some(_) => {
-                        return Err(McpError::InvalidParams(
-                            "show must be 'page' or 'posts'".to_string(),
-                        ))
-                    }
-                };
-                let text = if show == "page" {
-                    let page_id = page_id
-                        .ok_or_else(|| McpError::InvalidParams("Missing page_id".to_string()))?;
-                    if posts_page_id.is_some() {
-                        return Err(McpError::InvalidParams(
-                            "posts_page_id is used only with show 'posts'".to_string(),
-                        ));
-                    }
-                    let settings = self.set_front_page(page_id).await?;
-                    format!(
-                        "Front page set to static page ID: {} (Show on front: {})",
-                        page_id,
-                        settings.show_on_front.unwrap_or("page".to_string())
-                    )
-                } else {
-                    if page_id.is_some() {
-                        return Err(McpError::InvalidParams(
-                            "page_id is used only with show 'page'; to set the page that lists the posts, use posts_page_id".to_string(),
-                        ));
-                    }
-                    self.set_front_page_to_posts(posts_page_id).await?;
-                    format!(
-                        "Front page set to latest posts{}",
-                        match posts_page_id {
-                            Some(0) => " (no posts page)".to_string(),
-                            Some(id) => format!(" (Posts page ID: {id})"),
-                            None => String::new(),
-                        }
-                    )
-                };
-                Ok(serde_json::json!({
-                    "content": [{"type": "text", "text": text}],
-                    "isError": false
-                }))
-            }
             _ => Err(McpError::ToolNotFound(params.name)),
         }
     }
+}
+
+/// トップページの設定（`update_settings`）の応答が、求めたとおりか（#910）。違えばエラー。応答に
+/// 無い項目は、確かめられないので見ない
+pub(super) fn check_saved_front_page(
+    settings: &WordPressSettings,
+    show: &str,
+    saved_page: Option<u64>,
+    page: Option<u64>,
+) -> Result<(), McpError> {
+    let same_show = settings
+        .show_on_front
+        .as_deref()
+        .is_none_or(|saved| saved == show);
+    let same_page = match (saved_page, page) {
+        (Some(saved), Some(page)) => saved == page,
+        _ => true,
+    };
+    if same_show && same_page {
+        return Ok(());
+    }
+    // トップページと投稿一覧のページを取り違えないよう、項目の名前を付ける
+    let pages: String = [
+        ("page_on_front", settings.page_on_front),
+        ("page_for_posts", settings.page_for_posts),
+    ]
+    .into_iter()
+    .filter_map(|(name, id)| id.map(|id| format!(", {name}: {id}")))
+    .collect();
+    Err(McpError::ExternalApi(format!(
+        "WordPress accepted the request but did not save the front page as asked: it now has show_on_front: '{}'{pages}. Check it with get_settings; a plugin or the theme may control the front page",
+        // 応答の文字列をそのまま入れない（監査ログに残る。PR #917のレビュー）
+        match settings.show_on_front.as_deref() {
+            Some("page") => "page",
+            Some("posts") => "posts",
+            _ => "unknown",
+        }
+    )))
 }
 
 /// 項目のツールの`taxonomy`（#876）。タクソノミーの名前か`rest_base`
@@ -2117,7 +2119,7 @@ fn taxonomy_arg(args: &HashMap<String, serde_json::Value>) -> Result<&str, McpEr
             Ok(taxonomy.trim())
         }
         None | Some(serde_json::Value::Null) => Err(McpError::InvalidParams(
-            "Missing taxonomy: 'category', 'post_tag', or a taxonomy from get_taxonomies"
+            "Missing taxonomy: 'category', 'post_tag', or a taxonomy from get_site_info with type 'taxonomies'"
                 .to_string(),
         )),
         Some(_) => Err(McpError::InvalidParams(

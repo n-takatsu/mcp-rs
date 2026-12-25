@@ -30,7 +30,7 @@ const HEALTH_DESCRIPTION_CHARS: usize = 400;
 pub(super) const MAX_UNUSED_MEDIA_LISTED: usize = 200;
 
 /// 使われていないメディアを探すときに、あわせて見ないもの（結果に書く）
-const UNUSED_MEDIA_NOTE: &str = "These are candidates only. mcp-rs did not look at widgets, the theme's header and background images, menus, custom fields, or data that plugins keep (such as product galleries), and it cannot see other sites that link to a file. Check each one before deleting it: delete_media deletes a file permanently (the media library has no trash).";
+const UNUSED_MEDIA_NOTE: &str = "These are candidates only. mcp-rs did not look at widgets, the theme's header and background images, menus, custom fields, or data that plugins keep (such as product galleries), and it cannot see other sites that link to a file. Check each one before deleting it: delete_item with type 'media' deletes a file permanently (the media library has no trash).";
 
 /// 同期パターンの中の同期パターンを、何段まで展開するか
 const MAX_PATTERN_DEPTH: usize = 3;
@@ -381,7 +381,7 @@ impl WordPressHandler {
                 Err(error) if endpoint == "posts" || endpoint == "pages" => {
                     if is_edit_context_denied(&error) {
                         return Err(McpError::ExternalApi(format!(
-                            "{error}. get_unused_media reads every post, including drafts, so it needs credentials that may edit others' posts (Editor or Administrator)"
+                            "{error}. get_media with unused reads every post, including drafts, so it needs credentials that may edit others' posts (Editor or Administrator)"
                         )));
                     }
                     return Err(error);
@@ -451,7 +451,11 @@ impl WordPressHandler {
             looked_at,
             UNUSED_MEDIA_NOTE
         );
-        if statuses.is_none() {
+        // `/statuses`は、プラグインが内部用（internal）として足した状態を
+        // 返さない（#910）
+        if statuses.is_some() {
+            text.push_str("\nWordPress does not list statuses that plugins register as internal, so media used only by posts in such a status is listed too.");
+        } else {
             text.push_str("\nWordPress did not list its post statuses, so posts in statuses that status=any leaves out (some added by plugins) were not checked.");
         }
         if !logo_checked {
@@ -467,7 +471,7 @@ impl WordPressHandler {
     }
 
     /// ゴミ箱のほかの、記事の状態（`publish,draft,...`）。読めなければ`None`
-    async fn post_statuses_except_trash(&self) -> Option<String> {
+    pub(super) async fn post_statuses_except_trash(&self) -> Option<String> {
         let url = format!("{}/wp-json/wp/v2/statuses", self.base_url);
         let statuses: serde_json::Value = self
             .execute_request_with_retry(self.authed(self.client.get(&url)))
@@ -538,14 +542,14 @@ impl WordPressHandler {
             .is_some_and(|c| c.protected && c.raw.is_none())
         {
             return Err(McpError::ExternalApi(
-                "This post is password-protected, and WordPress hid its content: get_post_markdown needs credentials that may edit it".to_string(),
+                "This post is password-protected, and WordPress hid its content: get_post with format 'markdown' needs credentials that may edit it".to_string(),
             ));
         }
         let body = match post.content.as_ref() {
             Some(content) => match content.raw.as_deref() {
-                Some(raw) if raw.contains("<!-- wp:") => {
-                    html_to_markdown(&self.expand_synced_patterns(raw).await)
-                }
+                Some(raw) if raw.contains("<!-- wp:") => html_to_markdown(&mark_dynamic_blocks(
+                    &self.expand_synced_patterns(raw).await,
+                )),
                 _ => html_to_markdown(&content.rendered),
             },
             None => String::new(),
@@ -757,9 +761,89 @@ impl WordPressHandler {
     }
 }
 
+/// 1つの記事で、中身の無いブロックの場所に書く知らせの数の上限
+const MAX_DYNAMIC_BLOCK_NOTES: usize = 100;
+
+/// 本文に中身が保存されていないブロック（`<!-- wp:latest-posts /-->`か、
+/// 開始と終わりの間が空のもの）の場所に、知らせを入れる（#910）。中身はWordPressが表示のときに作るので、
+/// Markdownには書き出せない。黙って落とさない。区切り線等、中身が要らない
+/// ものは除く
+fn mark_dynamic_blocks(content: &str) -> String {
+    let mut marked = String::with_capacity(content.len());
+    let mut last = 0;
+    let (mut notes, mut more) = (0usize, 0usize);
+    let blocks = super::blocks::delimiters(content);
+    for (index, block) in blocks.iter().enumerate() {
+        let end = if block.void {
+            block.end
+        } else {
+            // 開始のすぐ後に、同じ名前の終わりがあるか（PR #917のレビュー）
+            match blocks.get(index + 1) {
+                Some(next)
+                    if !block.closer
+                        && next.closer
+                        && next.name == block.name
+                        && content[block.end..next.start].trim().is_empty() =>
+                {
+                    next.end
+                }
+                _ => continue,
+            }
+        };
+        if matches!(
+            block.name.as_str(),
+            "core/block" | "core/paragraph" | "core/separator" | "core/spacer"
+        ) {
+            continue;
+        }
+        if notes >= MAX_DYNAMIC_BLOCK_NOTES {
+            more += 1;
+            continue;
+        }
+        notes += 1;
+        marked.push_str(&content[last..block.start]);
+        marked.push_str(&format!(
+            "<p>(Block {} is not included: the post has no saved content for it; WordPress creates such content when the page is shown)</p>",
+            block.name
+        ));
+        last = end;
+    }
+    marked.push_str(&content[last..]);
+    if more > 0 {
+        marked.push_str(&format!(
+            "<p>({more} more blocks without saved content are not included)</p>"
+        ));
+    }
+    marked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 中身の保存されていないブロックは、省いたことを書く（#910）
+    #[test]
+    fn test_mark_dynamic_blocks() {
+        let markdown = html_to_markdown(&mark_dynamic_blocks(
+            "<!-- wp:paragraph --><p>a</p><!-- /wp:paragraph -->\n<!-- wp:latest-posts {\"postsToShow\":3} /-->\n<!-- wp:separator /-->\n<!-- wp:my-plugin/list /-->\n<!-- wp:my-plugin/pair -->\n<!-- /wp:my-plugin/pair -->\n<!-- wp:my-plugin/saved --><p>b</p><!-- /wp:my-plugin/saved -->\n<!-- wp:paragraph --><!-- /wp:paragraph -->",
+        ));
+        assert!(markdown.starts_with("a\n"), "{markdown}");
+        assert!(markdown.ends_with("b\n"), "{markdown}");
+        assert_eq!(markdown.matches("is not included").count(), 3);
+        for name in ["core/latest-posts", "my-plugin/list", "my-plugin/pair"] {
+            assert!(
+                markdown.contains(&format!("Block {name} is not included")),
+                "{markdown}"
+            );
+        }
+        assert!(!markdown.contains("separator"), "{markdown}");
+        let marked = mark_dynamic_blocks(&"<!-- wp:a /-->".repeat(MAX_DYNAMIC_BLOCK_NOTES + 5));
+        assert_eq!(
+            marked.matches("Block core/a ").count(),
+            MAX_DYNAMIC_BLOCK_NOTES
+        );
+        assert!(marked.contains("(5 more blocks"));
+    }
 
     #[test]
     fn test_upload_key() {
@@ -866,9 +950,13 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_site_health", serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = call_tool_with(
+            &handler,
+            "check_site",
+            serde_json::json!({"check": "site_health"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&result);
         assert!(
             text.starts_with("Site Health: 1 critical, 1 recommended, 1 good"),
@@ -908,9 +996,13 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let error = call_tool_with(&handler, "get_site_health", serde_json::json!({}))
-            .await
-            .unwrap_err();
+        let error = call_tool_with(
+            &handler,
+            "check_site",
+            serde_json::json!({"check": "site_health"}),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error.to_string().contains("view_site_health_checks"),
             "{error}"
@@ -925,10 +1017,14 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let error = call_tool_with(&handler, "get_site_health", serde_json::json!({}))
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = call_tool_with(
+            &handler,
+            "check_site",
+            serde_json::json!({"check": "site_health"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("No Site Health check could be run: background-updates:"),
             "{error}"
@@ -944,9 +1040,13 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_users", serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = call_tool_with(
+            &handler,
+            "get_site_info",
+            serde_json::json!({"type": "users"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&result);
         assert!(text.starts_with("Found 1 users"), "{text}");
         assert!(text.contains("\"name\": \"Ann & Bob\""), "{text}");
@@ -1002,7 +1102,7 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_unused_media", serde_json::json!({}))
+        let result = call_tool_with(&handler, "get_media", serde_json::json!({"unused": true}))
             .await
             .unwrap();
         let text = tool_text(&result);
@@ -1015,7 +1115,7 @@ mod tests {
             assert!(!text.contains(used), "{used}: {text}");
         }
         assert!(
-            text.contains("delete_media deletes a file permanently"),
+            text.contains("delete_item with type 'media' deletes a file permanently"),
             "{text}"
         );
         assert!(
@@ -1038,7 +1138,7 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_unused_media", serde_json::json!({}))
+        let result = call_tool_with(&handler, "get_media", serde_json::json!({"unused": true}))
             .await
             .unwrap();
         let text = tool_text(&result);
@@ -1075,7 +1175,7 @@ mod tests {
         ])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_unused_media", serde_json::json!({}))
+        let result = call_tool_with(&handler, "get_media", serde_json::json!({"unused": true}))
             .await
             .unwrap();
         let text = tool_text(&result);
@@ -1189,8 +1289,8 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 7}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 7}),
         )
         .await
         .unwrap();
@@ -1202,8 +1302,8 @@ mod tests {
         // アイキャッチのURLが無ければ、IDを書く（PR #896のレビュー）
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 8}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 8}),
         )
         .await
         .unwrap();
@@ -1215,8 +1315,8 @@ mod tests {
 
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 11}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 11}),
         )
         .await
         .unwrap();
@@ -1232,8 +1332,8 @@ mod tests {
 
         let result = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 12}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 12}),
         )
         .await
         .unwrap();
@@ -1252,8 +1352,8 @@ mod tests {
         // 許していない投稿タイプは、読まずに断る
         let error = call_tool_with(
             &handler,
-            "get_post_markdown",
-            serde_json::json!({"post_id": 7, "post_type": "event"}),
+            "get_post",
+            serde_json::json!({"format": "markdown", "post_id": 7, "post_type": "event"}),
         )
         .await
         .unwrap_err();

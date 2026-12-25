@@ -176,8 +176,9 @@ pub(super) fn format_wp_error(status: reqwest::StatusCode, body: &str) -> String
         }
     }
     format!(
-        "WordPress API error {}: {}",
+        "WordPress API error {}{}{}",
         status,
+        crate::mcp::error::RAW_BODY_NOTE,
         truncate_chars_with_ellipsis(body, 200)
     )
 }
@@ -1014,7 +1015,12 @@ mod tests {
             spawn_cut_off_body_server("200 OK", post_response_json("x"), 3).await;
         let handler = handler_for_local_server(base_url);
 
-        let result = handler.set_featured_image(7, 3).await;
+        let result = call_tool_with(
+            &handler,
+            "update_post",
+            serde_json::json!({"post_id": 7, "featured_media_id": 3}),
+        )
+        .await;
         assert!(
             matches!(result, Err(McpError::ExternalApi(ref msg))
                 if msg.contains("receiving its response failed") && msg.contains("Not retried automatically")),
