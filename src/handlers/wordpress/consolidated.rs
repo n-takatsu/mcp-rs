@@ -580,6 +580,20 @@ pub(super) fn operation_for(mut params: ToolCallParams) -> Result<ToolCallParams
             }
         }
         "get_media" => {
+            // 真偽値の引数は、どの処理にするかを決める前に確かめる。
+            // `"false"`・`0`等を渡されたときに、渡されたものとして、使われて
+            // いないメディアを探す処理（本文も読む）にしない（v0.34.0の前の
+            // レビュー、PR #943）
+            for flag in FLAG_ARGUMENTS {
+                if !matches!(
+                    args.get(*flag),
+                    None | Some(serde_json::Value::Null | serde_json::Value::Bool(_))
+                ) {
+                    return Err(McpError::InvalidParams(format!(
+                        "{flag} must be true or false"
+                    )));
+                }
+            }
             refuse_together(args, "media_id", &["missing_alt", "unused"])?;
             refuse_together(args, "unused", &["missing_alt"])?;
             if given(args, "media_id") {
@@ -880,6 +894,21 @@ mod tests {
                 "get_media",
                 json!({"missing_alt": true, "unused": true}),
                 "unused and missing_alt cannot be used together",
+            ),
+            (
+                "get_media",
+                json!({"unused": "false"}),
+                "unused must be true or false",
+            ),
+            (
+                "get_media",
+                json!({"unused": 0}),
+                "unused must be true or false",
+            ),
+            (
+                "get_media",
+                json!({"missing_alt": "true"}),
+                "missing_alt must be true or false",
             ),
         ] {
             let error = call(name, args.clone()).unwrap_err();
