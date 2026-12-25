@@ -558,7 +558,7 @@ impl PluginConfig {
     /// イメージのタグ・ダイジェスト（版を上げても入れ直さなくてよい）だけ
     pub fn keyring_binding(&self) -> String {
         /// `[[plugins]]`で、結び付けない項目
-        const NOT_BOUND: [&str; 9] = [
+        const NOT_BOUND: [&str; 10] = [
             "name",
             "enabled",
             "keyring",
@@ -569,6 +569,7 @@ impl PluginConfig {
             // 動かすもの・場所は変えない（資格情報は本体が持つ、#787・#841）
             "wordpress_sites",
             "api_sites",
+            "allow_site_writes",
         ];
         /// `[plugins.container]`・`[plugins.kubernetes]`で、結び付けない
         /// 項目（資源の上限と、待つ時間）
@@ -755,6 +756,12 @@ pub struct PluginConfig {
     /// 付けて送る
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_sites: Vec<String>,
+    /// `true`で、信頼度が未検証のプラグインにも、`wordpress_sites`・
+    /// `api_sites`のサイトへ`GET`以外（作る・変える・消す）を送らせる（#844）。
+    /// 省略時は`false`: 未検証のプラグインは、サイトを読むことだけができる。
+    /// 公式・コミュニティのプラグインには要らない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_site_writes: Option<bool>,
 }
 
 impl fmt::Debug for PluginConfig {
@@ -778,6 +785,7 @@ impl fmt::Debug for PluginConfig {
             .field("trust_annotations", &self.trust_annotations)
             .field("wordpress_sites", &self.wordpress_sites)
             .field("api_sites", &self.api_sites)
+            .field("allow_site_writes", &self.allow_site_writes)
             .finish()
     }
 }
@@ -1286,6 +1294,13 @@ pub struct HttpTransportConfig {
     /// the limit (and the pings). Defaults to 300.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub websocket_idle_timeout_seconds: Option<u64>,
+    /// Time limit in seconds for answering one request over `/mcp` and `/ws`
+    /// (#916). When it passes, the request is stopped where it is and the
+    /// client gets 408 (`/ws`: error `-32001`). Tools that change items one
+    /// after another (such as `update_comments`) stop before it and return
+    /// the results so far. Between 1 and 86400. Defaults to 120.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_timeout_seconds: Option<u64>,
     /// Start even when listening on a non-loopback address without any
     /// authentication (API keys, OAuth, or mTLS), #540. Only for
     /// deployments where something in front of mcp-rs authenticates
@@ -1424,6 +1439,12 @@ pub struct WordPressConfig {
     /// `[]`と書くと、そのサイトでは使わない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest_namespaces: Option<Vec<RestNamespaceConfig>>,
+    /// このサイトの`debug.log`の、mcp-rsが動く機械の上の場所（#839。例:
+    /// 使い捨ての環境の`wp-content`を写したフォルダの`debug.log`）。書くと
+    /// `get_debug_log`で末尾を読める。省略（既定）なら読まない。サイトごとの
+    /// ものなので、`sites`では各サイトに書く
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_log: Option<String>,
     /// ツールの`site`の引数を省いたときに使うサイトの名前（#640）。
     /// `[handlers.wordpress]`にだけ書く。使うサイトが1つなら省ける
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1525,6 +1546,7 @@ impl fmt::Debug for WordPressConfig {
             .field("post_types", &self.post_types)
             .field("abilities", &self.abilities)
             .field("rest_namespaces", &self.rest_namespaces)
+            .field("debug_log", &self.debug_log)
             .field("default_site", &self.default_site)
             .field("sites", &self.sites)
             .finish()
@@ -1584,6 +1606,7 @@ impl WordPressConfig {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         })
@@ -1733,6 +1756,7 @@ impl WordPressConfig {
                 "encrypted_credentials",
                 self.encrypted_credentials.is_some(),
             ),
+            ("debug_log", self.debug_log.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
@@ -2132,6 +2156,7 @@ fn apply_wordpress_env_overrides(
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                debug_log: None,
                 default_site: None,
                 sites: Default::default(),
             });
@@ -2803,6 +2828,7 @@ impl McpConfig {
                     request_timeout_seconds: None,
                     max_connections: None,
                     websocket_idle_timeout_seconds: None,
+                    response_timeout_seconds: None,
                     allow_unauthenticated_external: None,
                 }),
             },
@@ -2820,6 +2846,7 @@ impl McpConfig {
                     post_types: None,
                     abilities: None,
                     rest_namespaces: None,
+                    debug_log: None,
                     default_site: None,
                     sites: Default::default(),
                 }),
@@ -3055,6 +3082,7 @@ impl McpConfig {
                 allowed_origins: http.allowed_origins.clone().unwrap_or_default(),
                 max_connections: http.max_connections.filter(|n| *n > 0).unwrap_or(1024),
                 websocket_idle_timeout_secs: http.websocket_idle_timeout_seconds.unwrap_or(300),
+                response_timeout_secs: http.response_timeout_seconds.unwrap_or(120),
                 allow_unauthenticated_external: http
                     .allow_unauthenticated_external
                     .unwrap_or(false),
@@ -4510,6 +4538,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4559,6 +4588,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         });
@@ -4596,6 +4626,7 @@ mod additional_tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                debug_log: None,
                 default_site: None,
                 sites: Default::default(),
             };
@@ -4616,6 +4647,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4637,6 +4669,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4671,6 +4704,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4715,6 +4749,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4744,6 +4779,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4769,6 +4805,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -4795,6 +4832,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            debug_log: None,
             default_site: None,
             sites: Default::default(),
         };
@@ -5778,6 +5816,7 @@ context = \"prod\"
             trust_annotations: None,
             wordpress_sites: Vec::new(),
             api_sites: Vec::new(),
+            allow_site_writes: None,
         };
 
         let mut relative = plugin("./server", Some("data"));

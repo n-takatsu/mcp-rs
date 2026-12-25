@@ -26,6 +26,12 @@ pub trait McpHandler: Send + Sync {
         None
     }
 
+    /// このハンドラーが動いているか（#910）。プラグインは、プロセスが終わって
+    /// いれば`false`。既定は`true`
+    async fn is_running(&self) -> bool {
+        true
+    }
+
     /// `uri`のリソースと同じデータを返す、このハンドラーのツールの名前
     /// （#538）。APIキー・アクセストークンでツールを制限した呼び出し元は、
     /// このツールを使えるときだけ、そのリソースを一覧で見て読める。`None`
@@ -35,10 +41,17 @@ pub trait McpHandler: Send + Sync {
     }
 
     /// 一覧に出さなくなった、前の版のツールの名前なら、代わりのツールの名前
-    /// （#795）。`tools/call`は、前の版の名前を、このハンドラーの代わりの
+    /// （#795、#926）。`tools/call`は、前の版の名前を、このハンドラーの代わりの
     /// ツールとして振り分ける（認可は、前の版の名前と、代わりのツールの印で
     /// 行う）。既定は無し
     fn renamed_tool(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// 前の版にあり、なくしたツールの名前なら、代わりのツールの使い方（#914）。
+    /// 呼ばれたときのエラーに書き添える。そのツールとしては動かさない。
+    /// 既定は無し
+    fn removed_tool(&self, _name: &str) -> Option<String> {
         None
     }
 
@@ -81,14 +94,15 @@ pub trait McpHandler: Send + Sync {
 
 /// 呼び出し元が使えないツールの`tools/call`への結果
 fn tool_denied_result(name: &str) -> serde_json::Value {
+    tool_error_result(format!(
+        "Tool '{name}' is not allowed for this API key or access token"
+    ))
+}
+
+/// ツールの呼び出しの失敗（`isError: true`）の結果
+fn tool_error_result(text: String) -> serde_json::Value {
     serde_json::json!({
-        "content": [{
-            "type": "text",
-            "text": format!(
-                "Tool '{}' is not allowed for this API key or access token",
-                name
-            )
-        }],
+        "content": [{ "type": "text", "text": text }],
         "isError": true
     })
 }
@@ -1203,7 +1217,8 @@ impl McpServer {
                             );
                         }
                         session.set_protocol_version(version);
-                        let instructions = status.startup_failure_instructions(caller, handlers);
+                        let instructions =
+                            status.startup_failure_instructions(caller, handlers).await;
                         Ok(Self::initialize_all(handlers, params, version, instructions).await)
                     }
                     Err(e) => Err(McpError::InvalidParams(e.to_string())),
@@ -1276,7 +1291,16 @@ impl McpServer {
                         if !allowed {
                             Self::audit_denied(audit_logger, caller, Denied::Tool, &params.name)
                                 .await;
-                            Ok(tool_denied_result(&params.name))
+                            // なくしたツールは、その名前を許した呼び出し元にだけ、
+                            // 代わりのツールを知らせる（#914）
+                            match Self::removed_tool(handlers, &params.name)
+                                .filter(|_| caller.access.allows_name(&params.name))
+                            {
+                                Some(text) if route.is_none() => {
+                                    Ok(tool_error_result(format!("Tool not found: {text}")))
+                                }
+                                _ => Ok(tool_denied_result(&params.name)),
+                            }
                         } else {
                             let result = match route {
                                 Some((owner, tool, trusted)) => {
@@ -1291,17 +1315,14 @@ impl McpServer {
                                     )
                                     .await
                                 }
-                                None => Err(McpError::ToolNotFound(params.name)),
+                                None => Err(McpError::ToolNotFound(
+                                    Self::removed_tool(handlers, &params.name)
+                                        .unwrap_or(params.name),
+                                )),
                             };
                             match result {
                                 Ok(value) => Ok(call_tool_result_for_version(version, value)),
-                                Err(e) => Ok(serde_json::json!({
-                                    "content": [{
-                                        "type": "text",
-                                        "text": e.to_string()
-                                    }],
-                                    "isError": true
-                                })),
+                                Err(e) => Ok(tool_error_result(e.to_string())),
                             }
                         }
                     }
@@ -1639,7 +1660,7 @@ impl McpServer {
     /// 実行は、ここで決めた1つを使う（#760）
     ///
     /// 一覧に無い名前は、前の版のツールの名前か（`renamed_tool`）を見る
-    /// （#795）。代わりのツールを一覧に出すハンドラーが、名前を変えた
+    /// （#795、#926）。代わりのツールを一覧に出すハンドラーが、名前を変えた
     /// ハンドラー自身のときだけ振り分ける。返す定義は代わりのツールのもので、
     /// 名前だけを前の版のものにする（APIキー・トークンの、ツールの名前での
     /// 制限は、前の版の名前で判定する）
@@ -1688,6 +1709,14 @@ impl McpServer {
             }
         }
         None
+    }
+
+    /// なくしたツールの名前なら、名前と代わりのツールの使い方（#914）
+    fn removed_tool(handlers: &[(String, Arc<dyn McpHandler>)], name: &str) -> Option<String> {
+        handlers
+            .iter()
+            .find_map(|(_, handler)| handler.removed_tool(name))
+            .map(|usage| format!("{name}. {usage}"))
     }
 
     /// `route_tool`で決めたハンドラーの`tool`を呼ぶ。一覧は取り直さない
@@ -1841,7 +1870,7 @@ impl McpServer {
         .with_action(handler_name.to_string(), uri.to_string())
         .with_result(outcome.to_string());
         if let Err(e) = result {
-            entry = entry.add_metadata("error".to_string(), e.to_string());
+            entry = entry.add_metadata("error".to_string(), e.audit_text());
         }
         let entry = crate::mcp::with_caller(caller.clone(), async {
             crate::mcp::audit_tool_call_context(entry, started)
@@ -2581,6 +2610,65 @@ mod tests {
         }
     }
 
+    /// リソースの読み取りの監査にも、応答の本文を残さない（#910）
+    #[tokio::test]
+    async fn test_resource_audit_omits_the_response_body() {
+        let logger = crate::security::AuditLogger::with_defaults();
+        let error = McpError::ExternalApi(format!(
+            "WordPress API error 403 Forbidden{}<p>secret</p>",
+            crate::mcp::error::RAW_BODY_NOTE
+        ));
+        McpServer::audit_resource_read(
+            Some(&logger),
+            &crate::mcp::Caller::unrestricted(),
+            "wordpress",
+            "wordpress://post/7",
+            &Err(error),
+            std::time::Instant::now(),
+        )
+        .await;
+        let entries = logger.get_all_entries().await;
+        let logged = &entries.last().unwrap().metadata["error"];
+        assert!(logged.contains("403 Forbidden"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
+    }
+
+    /// 起動した後に止まったプラグインのモック（#910）
+    struct StoppedHandler;
+
+    #[async_trait]
+    impl McpHandler for StoppedHandler {
+        async fn initialize(
+            &self,
+            params: InitializeParams,
+        ) -> Result<serde_json::Value, McpError> {
+            BrokenHandler.initialize(params).await
+        }
+
+        async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
+            BrokenHandler.list_tools().await
+        }
+
+        async fn call_tool(&self, params: ToolCallParams) -> Result<serde_json::Value, McpError> {
+            BrokenHandler.call_tool(params).await
+        }
+
+        async fn list_resources(&self) -> Result<Vec<Resource>, McpError> {
+            BrokenHandler.list_resources().await
+        }
+
+        async fn read_resource(
+            &self,
+            params: ResourceReadParams,
+        ) -> Result<serde_json::Value, McpError> {
+            BrokenHandler.read_resource(params).await
+        }
+
+        async fn is_running(&self) -> bool {
+            false
+        }
+    }
+
     fn two_handlers() -> Handlers {
         vec![
             (
@@ -2676,7 +2764,7 @@ mod tests {
             .contains("no_such_tool"));
     }
 
-    /// 前の版のツールの名前（`renamed_tool`）を返すモック（#795）
+    /// 前の版のツールの名前（`renamed_tool`）を返すモック（#795、#926）
     struct RenamingHandler {
         inner: NamedHandler,
         renamed: (&'static str, &'static str),
@@ -2718,7 +2806,7 @@ mod tests {
     /// 前の版のツールの名前は、一覧に出さず、名前を変えたハンドラーの代わりの
     /// ツールとして振り分ける。ツールの名前で制限したAPIキーは、前の版の名前で
     /// 判定する。代わりのツールを別のハンドラーが一覧に出していれば、振り分け
-    /// ない（#795）
+    /// ない（#795、#926）
     #[tokio::test]
     async fn test_renamed_tool_is_routed_to_its_current_tool() {
         let renaming = |label, tools, renamed| -> Arc<dyn McpHandler> {
@@ -2810,6 +2898,127 @@ mod tests {
             .unwrap()
             .iter()
             .all(|t| t["name"] != "create_advanced_post" && t["name"] != "old_echo"));
+    }
+
+    /// なくしたツール（`removed_tool`）のあるモック（#914）
+    struct RemovingHandler {
+        inner: NamedHandler,
+        removed: (&'static str, &'static str),
+    }
+
+    #[async_trait]
+    impl McpHandler for RemovingHandler {
+        async fn initialize(
+            &self,
+            params: InitializeParams,
+        ) -> Result<serde_json::Value, McpError> {
+            self.inner.initialize(params).await
+        }
+
+        async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
+            self.inner.list_tools().await
+        }
+
+        async fn call_tool(&self, params: ToolCallParams) -> Result<serde_json::Value, McpError> {
+            self.inner.call_tool(params).await
+        }
+
+        async fn list_resources(&self) -> Result<Vec<Resource>, McpError> {
+            Ok(Vec::new())
+        }
+
+        async fn read_resource(
+            &self,
+            params: ResourceReadParams,
+        ) -> Result<serde_json::Value, McpError> {
+            self.inner.read_resource(params).await
+        }
+
+        fn removed_tool(&self, name: &str) -> Option<String> {
+            (name == self.removed.0).then(|| self.removed.1.to_string())
+        }
+    }
+
+    /// なくしたツールは動かさず、代わりのツールの使い方をエラーに書く。制限の
+    /// あるAPIキーには、その名前を許しているときだけ知らせる。同じ名前のツールを
+    /// 別のハンドラーが一覧に出していれば、そちらを動かす（#914）
+    #[tokio::test]
+    async fn test_removed_tool_is_refused_with_its_replacement() {
+        let removing = |label, tools, removed| -> Arc<dyn McpHandler> {
+            Arc::new(RemovingHandler {
+                inner: NamedHandler {
+                    label,
+                    tools,
+                    resources: vec![],
+                },
+                removed,
+            })
+        };
+        let mut server = McpServer::new();
+        server.add_handler(
+            "first".to_string(),
+            removing("first", vec!["get_post"], ("old_echo", "Use get_post")),
+        );
+        server.add_handler(
+            "second".to_string(),
+            removing(
+                "second",
+                vec!["create_post", "old_echo"],
+                ("create_advanced_post", "Use create_post"),
+            ),
+        );
+        let dispatcher = server.dispatcher();
+        let call = |name: &'static str, tools: Option<&[&str]>| {
+            let dispatcher = &dispatcher;
+            let caller = match tools {
+                None => Caller::default(),
+                Some(tools) => Caller::new(
+                    "api_key:limited",
+                    crate::mcp::ToolAccess::from_patterns(Some(
+                        &tools.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+                    ))
+                    .unwrap(),
+                ),
+            };
+            let message = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": {} }
+            })
+            .to_string();
+            async move {
+                let result = dispatcher
+                    .handle_message_as(&message, &caller)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .result
+                    .unwrap();
+                result["content"][0]["text"].as_str().unwrap().to_string()
+            }
+        };
+
+        let removed = "Tool not found: create_advanced_post. Use create_post";
+        assert_eq!(call("create_advanced_post", None).await, removed);
+        for tools in [&["create_advanced_post"][..], &["create_*"][..]] {
+            assert_eq!(call("create_advanced_post", Some(tools)).await, removed);
+        }
+        for tools in [&["create_post"][..], &["@read_only"][..], &[][..]] {
+            assert!(
+                call("create_advanced_post", Some(tools))
+                    .await
+                    .contains("is not allowed"),
+                "{tools:?}"
+            );
+        }
+        // 一覧に出ているツールが先
+        assert_eq!(call("old_echo", None).await, "second:old_echo");
+        assert!(call("old_echo", Some(&["get_post"]))
+            .await
+            .contains("is not allowed"));
+        assert_eq!(
+            call("no_such_tool", None).await,
+            "Tool not found: no_such_tool"
+        );
     }
 
     #[tokio::test]
@@ -2925,7 +3134,10 @@ mod tests {
             "api_key:reader",
             crate::mcp::ToolAccess::from_patterns(Some(&["@read_only".to_string()])).unwrap(),
         );
-        assert_eq!(info.startup_failure_instructions(&restricted, &[]), None);
+        assert_eq!(
+            info.startup_failure_instructions(&restricted, &[]).await,
+            None
+        );
 
         // 同じ名前の2つ目だけ起動しなかったときは、動いている1つ目を
         // 使えないとは書かない
@@ -2935,6 +3147,7 @@ mod tests {
         )];
         let text = info
             .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+            .await
             .unwrap();
         assert!(text.contains("not available: git."), "{text}");
         assert!(!text.contains("fs"), "{text}");
@@ -2946,9 +3159,37 @@ mod tests {
             ("plugin:git".to_string(), Arc::new(BrokenHandler)),
         ];
         assert_eq!(
-            info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running),
+            info.startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+                .await,
             None
         );
+
+        // 動いていた1つ目が後で止まったら、知らせる（#910）
+        let stopped: Handlers = vec![
+            (
+                "plugin:fs".to_string(),
+                Arc::new(StoppedHandler) as Arc<dyn McpHandler>,
+            ),
+            ("plugin:git".to_string(), Arc::new(BrokenHandler)),
+        ];
+        let text = info
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &stopped)
+            .await
+            .unwrap();
+        assert!(text.contains("not available: fs."), "{text}");
+
+        // 起動しなかった組み込みのハンドラーと同じ名前のプラグインが動いて
+        // いても、組み込みのほうの知らせは消さない（#910）
+        let builtin_failed = crate::mcp::StatusInfo {
+            mode: "stdio".to_string(),
+            handler_failures: vec![("git".to_string(), "refused".to_string())],
+            ..Default::default()
+        };
+        let text = builtin_failed
+            .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &running)
+            .await
+            .unwrap();
+        assert!(text.contains("not available: git."), "{text}");
 
         // 組み込みのハンドラーと同じ名前のプラグインは、別のものとみなす
         let info = crate::mcp::StatusInfo {
@@ -2962,6 +3203,7 @@ mod tests {
         )];
         let text = info
             .startup_failure_instructions(&crate::mcp::Caller::unrestricted(), &builtin)
+            .await
             .unwrap();
         assert!(text.contains("not available: wordpress."), "{text}");
     }
@@ -3898,6 +4140,7 @@ mod tests {
             config_file: Some(std::path::PathBuf::from("C:/cfg/mcp-config.toml")),
             missing_config_file: None,
             started_at: std::time::Instant::now(),
+            handler_failures: Vec::new(),
             plugin_failures: vec![("fs".to_string(), "npx was not found".to_string())],
             // テストでGitHubに問い合わせない
             check_updates: false,

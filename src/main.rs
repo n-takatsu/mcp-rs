@@ -443,7 +443,6 @@ async fn build_server(
             )
             .with_plugin_sites(plugin_sites.clone())
         });
-    startup_failures.extend(plugin_failures);
 
     // mcp_rs_statusツール（#434）に出す情報
     server.set_status_info(mcp_rs::mcp::StatusInfo {
@@ -451,7 +450,8 @@ async fn build_server(
         config_file: config.config_file.clone(),
         missing_config_file: config.missing_config_file.clone(),
         started_at: mcp_rs::mcp::process_started_at(),
-        plugin_failures: startup_failures,
+        handler_failures: startup_failures,
+        plugin_failures,
         // HTTPモードでは問い合わせない（#635）
         check_updates: !http_mode && config.server.check_updates != Some(false),
     });

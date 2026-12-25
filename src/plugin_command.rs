@@ -23,6 +23,8 @@ use std::time::Duration;
 
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
+use crate::plugin_trust::PluginTrust;
+
 /// サブコマンドの名前
 pub const SUBCOMMAND: &str = "plugin";
 
@@ -52,8 +54,10 @@ const HELP: &str = "Usage: mcp-rs plugin list [--config <path>]
 Manages the plugins ([[plugins]]) in the config file, and searches the MCP
 Registry for MCP servers to use as plugins.
 
-  list     Shows each plugin: its name, whether it is enabled, how it runs
-           (process, container or kubernetes) and its image or command
+  list     Shows each plugin: its name, whether it is enabled, its trust level
+           (official, community or unverified; for now every plugin is
+           unverified), how it runs (process, container or kubernetes) and
+           its image or command
   enable   Sets enabled = true in the plugin's [[plugins]]
   disable  Sets enabled = false in the plugin's [[plugins]]
   remove   Removes the plugin's [[plugins]] (with [plugins.container] and the
@@ -408,6 +412,8 @@ pub(crate) struct PluginSummary {
     /// 画面からは操作させない（PR #847のレビュー）
     named: bool,
     enabled: bool,
+    /// 信頼度（#844。`official`・`community`・`unverified`）
+    trust: &'static str,
     runs_in: &'static str,
     what: String,
 }
@@ -439,7 +445,31 @@ fn string_of<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a str> {
     table.get(key).and_then(Item::as_str)
 }
 
-fn summarize(table: &dyn TableLike) -> PluginSummary {
+/// `[[plugins]]`の1つの信頼度（#844）。起動のときと同じく読み、相対パスを
+/// 設定ファイルのフォルダ`base`からのパスにして決める。読めないものは未検証
+fn trust_of(table: &dyn TableLike, base: Option<&Path>) -> PluginTrust {
+    match plugin_config_of(table) {
+        Some(mut config) => {
+            config.resolve_paths(base);
+            PluginTrust::of_config(&config)
+        }
+        None => PluginTrust::Unverified,
+    }
+}
+
+/// `[[plugins]]`の1つを、起動のときと同じ`PluginConfig`として読む。
+/// `[plugins.container]`等の子のテーブルも含める（`Table`の`to_string`は
+/// 子のテーブルを書かないので、文書にしてから書く。PR #939のレビュー）
+fn plugin_config_of(table: &dyn TableLike) -> Option<crate::config::PluginConfig> {
+    let mut owned = toml_edit::Table::new();
+    for (key, item) in table.iter() {
+        owned.insert(key, item.clone());
+    }
+    let document = DocumentMut::from(owned);
+    toml::from_str(&document.to_string()).ok()
+}
+
+fn summarize(table: &dyn TableLike, base: Option<&Path>) -> PluginSummary {
     let named = string_of(table, "name").is_some();
     let name = string_of(table, "name").unwrap_or("(no name)").to_string();
     let enabled = table.get("enabled").and_then(Item::as_bool).unwrap_or(true);
@@ -449,6 +479,7 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
         let network = string_of(runtime, "network").unwrap_or("none");
         format!("{image} (network: {network})")
     };
+    let trust = trust_of(table, base).label();
     let (runs_in, what) = if let Some(container) = nested("container") {
         ("container", with_network(container))
     } else if let Some(kubernetes) = nested("kubernetes") {
@@ -472,31 +503,34 @@ fn summarize(table: &dyn TableLike) -> PluginSummary {
         name,
         named,
         enabled,
+        trust,
         runs_in,
         what,
     }
 }
 
-/// 設定ファイルの中身の、`[[plugins]]`ごとの要約（`list`と`ui`で使う）
-pub(crate) fn plugin_summaries(content: &str) -> Result<Vec<PluginSummary>, String> {
+/// 設定ファイルの中身の、`[[plugins]]`ごとの要約（`list`と`ui`で使う）。
+/// `path`は設定ファイルのパス（相対パスの`command`を、そのフォルダからにする）
+pub(crate) fn plugin_summaries(content: &str, path: &Path) -> Result<Vec<PluginSummary>, String> {
     let document = parse_document(content)?;
+    let base = path.parent();
     Ok(plugin_entries(&document)?
         .into_iter()
         .flatten()
-        .map(summarize)
+        .map(|table| summarize(table, base))
         .collect())
 }
 
 /// `list`の表示
 fn list_text(path: &Path, content: &str) -> Result<String, String> {
-    let plugins = plugin_summaries(content)?;
+    let plugins = plugin_summaries(content, path)?;
     if plugins.is_empty() {
         return Ok(format!(
             "There are no plugins in {}. To add one, see `mcp-rs {SUBCOMMAND} search` and the docs (Plugins).\n",
             printable(&path.display().to_string())
         ));
     }
-    let rows: Vec<[String; 4]> = plugins
+    let rows: Vec<[String; 5]> = plugins
         .iter()
         .map(|plugin| {
             [
@@ -507,13 +541,14 @@ fn list_text(path: &Path, content: &str) -> Result<String, String> {
                     "disabled"
                 }
                 .to_string(),
+                plugin.trust.to_string(),
                 plugin.runs_in.to_string(),
                 printable(&plugin.what),
             ]
         })
         .collect();
-    let header = ["NAME", "STATE", "RUNS IN", "IMAGE OR COMMAND"].map(str::to_string);
-    let mut widths = [0usize; 3];
+    let header = ["NAME", "STATE", "TRUST", "RUNS IN", "IMAGE OR COMMAND"].map(str::to_string);
+    let mut widths = [0usize; 4];
     for row in std::iter::once(&header).chain(&rows) {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
@@ -525,9 +560,18 @@ fn list_text(path: &Path, content: &str) -> Result<String, String> {
         for (width, cell) in widths.iter().zip(row) {
             line.push_str(&format!("{cell:<width$}  "));
         }
-        line.push_str(&row[3]);
+        line.push_str(&row[4]);
         text.push_str(line.trim_end());
         text.push('\n');
+    }
+    // 信頼度の意味（#844）
+    if plugins
+        .iter()
+        .any(|plugin| plugin.trust == PluginTrust::Unverified.label())
+    {
+        text.push_str(
+            "\nunverified: mcp-rs has not checked who made the plugin or what it does. Prefer running it in a container.\n",
+        );
     }
     Ok(text)
 }
@@ -992,6 +1036,42 @@ mod tests {
         plugins: Vec<crate::config::PluginConfig>,
     }
 
+    /// 信頼度を決める`PluginConfig`に、子のテーブル（`[plugins.container]`・
+    /// `[plugins.env]`）も、インラインのテーブルと同じく入る（PR #939のレビュー）
+    #[test]
+    fn test_plugin_config_keeps_nested_tables() {
+        let tables = "[[plugins]]
+name = \"a\"
+command = \"/bin/a\"
+[plugins.env]
+LD_PRELOAD = \"/tmp/x.so\"
+
+[[plugins]]
+name = \"b\"
+[plugins.container]
+image = \"ghcr.io/a/b:1\"
+docker_command = \"podman\"
+";
+        let inline = "plugins = [
+  { name = \"a\", command = \"/bin/a\", env = { LD_PRELOAD = \"/tmp/x.so\" } },
+  { name = \"b\", container = { image = \"ghcr.io/a/b:1\", docker_command = \"podman\" } },
+]
+";
+        for content in [tables, inline] {
+            let document = parse_document(content).unwrap();
+            let configs: Vec<_> = plugin_entries(&document)
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .map(|table| plugin_config_of(table).unwrap())
+                .collect();
+            assert_eq!(configs[0].env["LD_PRELOAD"], "/tmp/x.so", "{content}");
+            let container = configs[1].container.as_ref().expect(content);
+            assert_eq!(container.image, "ghcr.io/a/b:1");
+            assert_eq!(container.docker_command.as_deref(), Some("podman"));
+        }
+    }
+
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
     }
@@ -1115,10 +1195,12 @@ image = "registry.example.com/cluster:1"
         assert_eq!(
             lines,
             [
-                "NAME     STATE     RUNS IN     IMAGE OR COMMAND",
-                "search   enabled   process     npx (+2 arguments)",
-                "web      disabled  container   ghcr.io/example/web@sha256:abc (network: allowlist)",
-                "cluster  enabled   kubernetes  registry.example.com/cluster:1 (network: none)",
+                "NAME     STATE     TRUST       RUNS IN     IMAGE OR COMMAND",
+                "search   enabled   unverified  process     npx (+2 arguments)",
+                "web      disabled  unverified  container   ghcr.io/example/web@sha256:abc (network: allowlist)",
+                "cluster  enabled   unverified  kubernetes  registry.example.com/cluster:1 (network: none)",
+                "",
+                "unverified: mcp-rs has not checked who made the plugin or what it does. Prefer running it in a container.",
             ]
         );
         let empty = list_text(Path::new("config.toml"), "[server]\n").unwrap();
@@ -1131,7 +1213,10 @@ image = "registry.example.com/cluster:1"
             "plugins = [{ name = \"a\", command = \"x\", enabled = false }]\n",
         )
         .unwrap();
-        assert!(inline.contains("a     disabled  process  x"), "{inline}");
+        assert!(
+            inline.contains("a     disabled  unverified  process  x"),
+            "{inline}"
+        );
     }
 
     #[test]

@@ -172,6 +172,7 @@ Limits (v0.24.0 and later):
 # request_timeout_seconds = 30        # the TLS handshake, the request headers, each wait for more of the body, idle connections, and sending a response
 # max_connections = 1024              # connections served at once; more wait. An open /ws connection counts toward websocket_max_connections (1000) instead
 # websocket_idle_timeout_seconds = 300  # close /ws when the client stops answering for this long. 0: no limit
+# response_timeout_seconds = 120      # how long one request over /mcp or /ws may take (v0.34.0 and later). 1 to 86400
 ```
 
 - A connection with no request in progress for `request_timeout_seconds` is closed, over HTTP/1.1 and HTTP/2 alike (v0.27.0 and later). Up to v0.26.0, an HTTP/2 connection that answered pings but sent no request, or a connection that sent nothing at all, stayed open, so clients could fill `max_connections` without authenticating. A tool call that takes longer does not count as idle. A large response being sent does not count as idle either, but only while its sending progresses (see the next item)
@@ -182,6 +183,17 @@ Limits (v0.24.0 and later):
 - On `/ws`, each response must be sent within 10 seconds plus the time it takes at 64 KB/s (for a 10 MB response, about 170 seconds). Otherwise mcp-rs closes the connection, because a client that stops reading would keep mcp-rs waiting and hold a connection. On a connection slower than 64 KB/s (about 512 kbps, such as a weak mobile connection), a large response, such as a database query result of several MB, can close the connection. Up to v0.23.0, there was no limit
 - A request that is not valid JSON gets the JSON-RPC error `-32700` (Parse error), and a JSON value that is not a request, such as a batch (an array, which MCP does not use), gets `-32600` (Invalid Request), both with `"id": null`. Over HTTP, the status is 400. A JSON-RPC response sent by the client (no `method`, with `result` or `error`) gets no answer (202 over HTTP). This applies to STDIO, HTTP, and `/ws`, as the mcp-rs program uses them (it always sets a request handler). When mcp-rs is used as a library and `HttpTransport` is set up without `with_request_handler`, HTTP passes messages to the application instead: a value without an `id`, such as a batch, gets 202, and a message with an `id` (a response included) waits until the application answers it with `send_message` for that `id`, or gets 408 after 30 seconds. Up to v0.23.0, mcp-rs did not answer them, so the client waited until its own timeout
 - `max_connections` is shared by all clients, and there is no limit per client address. A client that is not allowed in can still hold connections until `request_timeout_seconds` passes, so many such connections can make other clients wait. When mcp-rs is reachable from the internet, put a reverse proxy in front of it that limits connections per address
+
+### Time limit of a request {#response-timeout}
+
+Over HTTP (`/mcp` and `/ws`), mcp-rs answers each request within `response_timeout_seconds` (120 by default; before v0.34.0 it was always 120). This is not the same as `request_timeout_seconds`, which limits receiving and sending, not the work.
+
+- When the limit passes, mcp-rs stops waiting for the result and answers 408 (`/ws`: the JSON-RPC error `-32001`). From v0.34.0, the 408 includes a JSON-RPC error that says so (a notification gets no body, as before). The tool call is stopped where it is, except `copy_post_between_sites`, which keeps running to the end and is recorded in the audit log. Changes made before then are kept, and a change in progress may or may not have been made, so check the result before trying again. A stopped tool call usually has no entry in the audit log, since the entry is written when the call ends; it has one only when the limit passed while the entry was being written
+- Tools that change items one after another stop before the limit (v0.34.0 and later), so that they can still return what they did: `update_comments`, `replace_in_posts` (with `apply`), and the reordering of a menu (`create_menu_item` and `update_menu_item` with `position`, `delete_menu_item`). When a quarter of the limit is left, they do not start the next item. When an item takes too long, they stop waiting for it shortly before the limit, and report it as one that may or may not have been changed. The result lists what was changed and what was not tried, and is an error. `copy_post_between_sites` stops uploading images when a quarter of the limit is left, and keeps the source URL of the rest, so that it can still create the post. Tools that only read, such as `get_posts`, are not stopped early: if a long list takes too long, raise the limit or narrow the list
+- Each request to WordPress has its own limit (`timeout_seconds` of the site, 30 by default) and can be sent up to 3 times. A tool that sends many requests can take longer than `response_timeout_seconds` on a slow site: send fewer items per call, or raise the limit. A reverse proxy in front of mcp-rs may have a shorter limit of its own (for example, 60 seconds in nginx), which then applies first
+- mcp-rs does not send progress notifications (`notifications/progress`): over HTTP, the answer to `/mcp` is a single JSON response, so the client would not see them before the end
+- STDIO has no such limit, and the tools above do not stop early there. The MCP client usually has a limit of its own, and may stop waiting for the tool, or cancel it, before it finishes; the result is then not shown. Send fewer items per call when that happens
+- When mcp-rs is used as a library and `HttpTransport` is set up without `with_request_handler`, the application answers the requests, and the limit is 30 seconds (see above)
 
 ## HTTP: TLS, Client Certificates, and WebSocket {#http-tls}
 
@@ -315,9 +327,9 @@ tools = ["fs__*", "get_posts"]
 
 Each item in `tools` is one of:
 
-- A tool name, such as `get_posts`
+- A tool name, such as `get_posts`. Names of WordPress tools that were removed in v0.34.0 no longer allow anything: `mcp-rs check` lists those that are left (see [Tools renamed in v0.33.0](../wordpress/#tools-renamed-in-v0330)). Names of tools that were merged in v0.34.0 still allow what the old tool did, during v0.34.0 (see [Tools merged in v0.34.0](../wordpress/#tools-merged-in-v0340))
 - A pattern with `*`, which matches any text. For example, `fs__*` matches every tool of the plugin `fs`, and `delete_*` matches every tool whose name starts with `delete_`
-- `@read_only`: tools marked as read-only (`readOnlyHint: true` in their annotations). The WordPress tools that only read (`get_*` and `wordpress_health_check`) are read-only. Tools without annotations are not read-only. Plugin tools are not included (v0.27.0 and later): a plugin marks its own tools, and mcp-rs cannot tell whether a tool marked read-only writes. To include a plugin's read-only tools, check its tools and set `trust_annotations = true` in its `[[plugins]]` section, or allow its tools by name (such as `fs__read_*`). Up to v0.26.0, `@read_only` included every plugin tool the plugin marked as read-only
+- `@read_only`: tools marked as read-only (`readOnlyHint: true` in their annotations). The WordPress tools that only read (`get_*`, `check_*` and `search_site`) are read-only. Tools without annotations are not read-only. Plugin tools are not included (v0.27.0 and later): a plugin marks its own tools, and mcp-rs cannot tell whether a tool marked read-only writes. To include a plugin's read-only tools, check its tools and set `trust_annotations = true` in its `[[plugins]]` section, or allow its tools by name (such as `fs__read_*`). Up to v0.26.0, `@read_only` included every plugin tool the plugin marked as read-only
 
 A request is allowed a tool when any item matches it. `tools = []` allows no tools. Unknown presets (such as `@admin`) and empty items stop mcp-rs from starting. STDIO mode is not limited (it is a local pipe used by one person).
 
@@ -329,7 +341,7 @@ The same limits apply to resources (`resources/list` and `resources/read`, v0.24
 | `wordpress://comments` | `get_comments` |
 | `wordpress://categories`, `wordpress://tags` | `get_terms` (up to v0.32.0, `get_categories` and `get_tags`) |
 | `wordpress://post/{id}`, `wordpress://page/{id}` | `get_post` |
-| `wordpress://media/{id}` | `get_media_item` |
+| `wordpress://media/{id}` | `get_media` (up to v0.33.0, `get_media_item`) |
 | `db://schema` | `get_schema` |
 
 Other resources are not shown in `resources/list`, and reading them fails with the error "Resource '...' is not allowed for this API key or access token". So `tools = []` allows no resources either, and `tools = ["@read_only"]` allows all of them. Up to version 0.23.0, keys and tokens with limits could list and read every resource.
@@ -421,7 +433,7 @@ Each entry has these fields:
 - `ip_address`: the client's IP address (HTTP mode)
 - `action`: the tool name. `resource`: the WordPress site URL, the database connection (such as `postgresql mcp_reader@localhost:5432/app (read-only)`), or `plugin:<name>`
 - `result`, and `message` (for example, `Plugin tool call: fs__read_text_file - SUCCESS`)
-- `metadata`: `subject` (the API key's `user_id`, or the token's `sub`), `duration_ms` (how long the tool call took), `error` (why it failed), `target_id` (the ID of the post, page, media, category, or tag, for WordPress tools that take one), and `sql` (for database tools: the SQL statement, shortened to 2,000 characters). Every entry also has `pid` and `instance`, which identify the mcp-rs process that recorded it (see below). Keys are in alphabetical order, and all values are strings
+- `metadata`: `subject` (the API key's `user_id`, or the token's `sub`), `duration_ms` (how long the tool call took), `error` (why a tool call or a resource read failed; from v0.34.0, without the response body when WordPress or a proxy in front of it answers with something other than a WordPress error), `target_id` (the ID of the post, page, media, category, or tag, for WordPress tools that take one; from v0.34.0, a value that is not a valid ID or name is recorded as `(not a target)`), and `sql` (for database tools: the SQL statement, shortened to 2,000 characters). Every entry also has `pid` and `instance`, which identify the mcp-rs process that recorded it (see below). Keys are in alphabetical order, and all values are strings
 
 Claude Desktop may start two mcp-rs processes for one entry, and Windows reuses process IDs. To find which process handled a tool call, use `instance` (the process ID and the local time it started, such as `70580-20261110T130333`). The same value appears in the regular log's startup line (`=== mcp-rs … started at … / pid … / instance … / log: … ===`) and in the `Instance` line of `mcp_rs_status`
 

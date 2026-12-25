@@ -177,7 +177,8 @@ it. Connecting to the site and starting a plugin each wait up to {timeout}
 seconds; connecting to the database waits up to {database} seconds plus
 query_timeout_seconds, as when starting mcp-rs.
 
-Not checked yet: the HTTP mode settings.
+Not checked yet: the HTTP mode settings, except tool names that were
+removed from mcp-rs in the tools of API keys and in scope_tools (warned).
 
 Options:
   --config <path>  Config file to check, as for starting mcp-rs. Without
@@ -263,6 +264,7 @@ pub async fn check_file(config_path: Option<&str>, offline: bool) -> Report {
         &crate::security::keyring_store::OsKeyring,
         &mut report,
     );
+    check_tool_limits(&config, &mut report);
     check_logs(&config, &mut report);
     check_audit_log(&config, &mut report).await;
     note_unchecked(&config, &mut report);
@@ -699,6 +701,31 @@ async fn connect_database(_settings: &crate::config::DatabaseSettings) -> Result
     Ok(())
 }
 
+/// プラグインの信頼の一覧（#844）。使えないときは、すべてのプラグインを
+/// 未検証として扱うことを知らせる。一覧が無いのはふつうのこと（信頼の一覧は
+/// 入れたときだけ使う）なので、何も出さない
+fn report_trust_list(state: &crate::plugin_trust::TrustListState, report: &mut Report) {
+    use crate::plugin_trust::TrustListState;
+    let item = "plugin trust list";
+    match state {
+        TrustListState::Missing => {}
+        TrustListState::Invalid(reason) => report.push(
+            Status::Warn,
+            item,
+            format!("not used, so every plugin is treated as unverified: {reason}"),
+        ),
+        TrustListState::Loaded(list) => report.push(
+            Status::Ok,
+            item,
+            format!(
+                "signed list issued at {} ({} plugins)",
+                list.issued_at(),
+                list.plugin_count()
+            ),
+        ),
+    }
+}
+
 /// `[[plugins]]`: 1つずつ、起動に使うコマンドが見つかるかと、起動して
 /// MCPの`initialize`・`tools/list`に答えるか（#589）。確かめたら止める
 async fn check_plugins(
@@ -707,6 +734,9 @@ async fn check_plugins(
     offline: bool,
     report: &mut Report,
 ) {
+    if !plugins.is_empty() {
+        report_trust_list(crate::plugin_trust::trust_list_state(), report);
+    }
     let mut seen = std::collections::HashSet::new();
     for plugin in plugins {
         let item = format!("plugin '{}'", plugin.name);
@@ -762,6 +792,13 @@ async fn check_plugins(
             report.push(Status::Error, &item, e);
             continue;
         }
+        // 未検証のプラグインを、隔離せずに子プロセスで動かす（#844）
+        if let Some(warning) = crate::plugin_proxy::unisolated_warning(plugin) {
+            report.push(Status::Warn, &item, warning);
+        }
+        if let Some(warning) = crate::plugin_proxy::site_writes_warning(plugin) {
+            report.push(Status::Warn, &item, warning);
+        }
         if offline {
             report.push(
                 Status::Skip,
@@ -800,6 +837,55 @@ fn check_pagespeed(
             ITEM,
             format!("{e}. measure_page_speed returns an error until it is fixed"),
         ),
+    }
+}
+
+/// HTTPモードのAPIキーの`tools`・OAuthの`scope_tools`に残った、なくした
+/// ツールの名前（#914）。新しいツールはできることが広いので、読み替えずに
+/// 知らせる。無ければ何も出さない
+fn check_tool_limits(config: &McpConfig, report: &mut Report) {
+    let Some(http) = &config.transport.http else {
+        return;
+    };
+    let keys = http.api_keys.iter().flatten().filter_map(|key| {
+        let tools = key.tools.as_ref()?;
+        Some((format!("tools of the API key '{}'", key.name), tools))
+    });
+    let scopes = http
+        .oauth
+        .iter()
+        .flat_map(|oauth| &oauth.scope_tools)
+        .map(|(scope, tools)| (format!("scope_tools of the scope '{scope}'"), tools));
+    for (place, tools) in keys.chain(scopes) {
+        let removed: Vec<String> = crate::handlers::wordpress::removed_tools_in(tools)
+            .into_iter()
+            .map(|(item, currents)| format!("'{item}' (now {})", currents.join(", ")))
+            .collect();
+        // 一覧に出さなくなった名前（#926）。この版では、その名前で動く
+        let deprecated: Vec<String> = crate::handlers::wordpress::deprecated_tools_in(tools)
+            .into_iter()
+            .map(|(item, current)| format!("'{item}' (now {current})"))
+            .collect();
+        if !deprecated.is_empty() {
+            report.push(
+                Status::Warn,
+                "HTTP tool limits",
+                format!(
+                    "{place} names WordPress tools that are no longer listed and will be removed in the next version of mcp-rs: {}. They still work under these names in this version, but clients do not see them in the list. Replace them with the new names. A new tool can do more than the old one (for example, delete_item deletes posts, comments, media, terms and menu items), so check that this is what you want to allow",
+                    deprecated.join(", ")
+                ),
+            );
+        }
+        if !removed.is_empty() {
+            report.push(
+                Status::Warn,
+                "HTTP tool limits",
+                format!(
+                    "{place} names WordPress tools that were removed in mcp-rs v0.34.0: {}. Replace them with the new names. A new tool can do more than the old one (for example, update_post also changes the content and the status), so check that this is what you want to allow",
+                    removed.join(", ")
+                ),
+            );
+        }
     }
 }
 
@@ -848,7 +934,6 @@ async fn report_plugin_start(
     item: &str,
     report: &mut Report,
 ) {
-    use crate::mcp::McpHandler as _;
     let started = tokio::time::timeout(
         CONNECT_TIMEOUT,
         crate::plugin_proxy::PluginHandler::start_with_sites(
@@ -860,13 +945,14 @@ async fn report_plugin_start(
     .await;
     match started {
         Ok(Ok(handler)) => {
-            let tools = handler.list_tools().await.map(|t| t.len()).unwrap_or(0);
+            // ツールの数・動かし方・信頼度・プラグインが名乗った名前（#844）
+            let summary = handler.summary();
             // 落とすと、プロセス（コンテナ・Job）を止める
             drop(handler);
             report.push(
                 Status::Ok,
                 item,
-                format!("started and answered with {} tool(s); stopped", tools),
+                format!("started and answered ({summary}); stopped"),
             );
         }
         Ok(Err(e)) => report.push(Status::Error, item, e),
@@ -953,6 +1039,25 @@ mod tests {
             site_info: None,
             log_destination: String::new(),
         }
+    }
+
+    /// 信頼の一覧（#844）。無いときは出さず、使えないときは警告する
+    #[test]
+    fn test_report_trust_list() {
+        use crate::plugin_trust::{TrustList, TrustListState};
+        let mut report = Report::default();
+        report_trust_list(&TrustListState::Missing, &mut report);
+        assert!(report.find("plugin trust list").is_none());
+        report_trust_list(
+            &TrustListState::Invalid("the signature does not match".into()),
+            &mut report,
+        );
+        let (status, detail) = report.find("plugin trust list").unwrap();
+        assert_eq!(status, Status::Warn);
+        assert!(detail.contains("unverified"), "{detail}");
+        let mut report = Report::default();
+        report_trust_list(&TrustListState::Loaded(TrustList::default()), &mut report);
+        assert_eq!(report.find("plugin trust list").unwrap().0, Status::Ok);
     }
 
     /// サインインが失敗したら、その項目のエラーにし、権限・メディアは
@@ -1187,6 +1292,62 @@ mod tests {
         assert!(text.ends_with("1 error, 1 warning.\n"), "{text}");
     }
 
+    /// `tools`・`scope_tools`に残った、なくしたツールの名前を、どのキー・
+    /// スコープかと、代わりの名前と合わせて警告する（#914）。キーの値は出さない
+    #[test]
+    fn test_check_tool_limits() {
+        let http = |keys: &str| {
+            let (config, report) = check_text(&format!(
+                "[server]\n\n[handlers]\n\n[transport]\ntype = \"http\"\n\n[transport.http]\n{keys}"
+            ));
+            config
+                .unwrap_or_else(|| panic!("config did not load: {}", report.render()))
+                .0
+        };
+        let key = |name: &str, tools: &str| {
+            format!(
+                "\n[[transport.http.api_keys]]\nkey = \"secret-key-value\"\nname = \"{name}\"\nuser_id = \"u\"\n{tools}\n"
+            )
+        };
+        let mut report = Report::default();
+        check_tool_limits(
+            &http(&format!(
+                "{}{}{}",
+                key("all", ""),
+                key("new", "tools = [\"@read_only\", \"create_*\"]"),
+                key(
+                    "old",
+                    "tools = [\"get_posts\", \"update_post_categories_tags\"]"
+                ),
+            )),
+            &mut report,
+        );
+        assert_eq!(report.count(Status::Warn), 1);
+        let (_, detail) = report.find("HTTP tool limits").unwrap();
+        assert!(
+            detail.starts_with("tools of the API key 'old' names")
+                && detail.contains("'update_post_categories_tags' (now update_post)"),
+            "{detail}"
+        );
+        assert!(!report.render().contains("secret-key-value"));
+
+        let mut report = Report::default();
+        check_tool_limits(
+            &http("[transport.http.oauth]\nissuer = \"https://auth.example.com\"\nresource = \"https://mcp.example.com/mcp\"\n[transport.http.oauth.scope_tools]\n\"mcp:read\" = [\"get_tags\"]\n"),
+            &mut report,
+        );
+        let (_, detail) = report.find("HTTP tool limits").unwrap();
+        assert!(
+            detail.starts_with("scope_tools of the scope 'mcp:read' names")
+                && detail.contains("'get_tags' (now get_terms)"),
+            "{detail}"
+        );
+
+        let mut report = Report::default();
+        check_tool_limits(&config_with(""), &mut report);
+        assert!(report.find("HTTP tool limits").is_none());
+    }
+
     /// `[database]`・`[[plugins]]`を足した設定を読む（#589）
     fn config_with(extra: &str) -> McpConfig {
         let text = format!(
@@ -1310,18 +1471,21 @@ mod tests {
         )
         .await;
 
-        let (status, detail) = report.find("plugin 'found'").unwrap();
-        assert_eq!(status, Status::Skip);
-        assert!(detail.contains("--offline"), "{detail}");
-        // 同じ名前の2つ目
-        let duplicate = report
+        let found: Vec<&(Status, String, String)> = report
             .items
             .iter()
             .filter(|(_, item, _)| item == "plugin 'found'")
-            .nth(1)
-            .unwrap();
-        assert_eq!(duplicate.0, Status::Error);
-        assert!(duplicate.2.contains("same name"));
+            .collect();
+        // 未検証のプラグインを子プロセスで動かす注意（#844）、`--offline`、
+        // 同じ名前の2つ目
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[0].0, Status::Warn);
+        assert!(found[0].2.contains("unverified"), "{}", found[0].2);
+        assert!(found[0].2.contains("without isolation"), "{}", found[0].2);
+        assert_eq!(found[1].0, Status::Skip);
+        assert!(found[1].2.contains("--offline"), "{}", found[1].2);
+        assert_eq!(found[2].0, Status::Error);
+        assert!(found[2].2.contains("same name"));
 
         let (status, detail) = report.find("plugin 'missing'").unwrap();
         assert_eq!(status, Status::Error);
@@ -1421,7 +1585,13 @@ mod tests {
             .rfind(|(_, item, _)| item == "plugin 'echo'")
             .unwrap();
         assert_eq!(*status, Status::Ok, "{detail}");
-        assert!(detail.starts_with("started and answered with"), "{detail}");
+        // ツールの数・動かし方・信頼度・プラグインが名乗った名前（#844）
+        assert!(
+            detail.starts_with("started and answered (")
+                && detail
+                    .contains(" tools, process, unverified; it calls itself 'test-plugin' 1.0.0)"),
+            "{detail}"
+        );
         assert!(detail.ends_with("stopped"), "{detail}");
     }
 

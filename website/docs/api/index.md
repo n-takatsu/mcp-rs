@@ -247,7 +247,7 @@ Lists available tools.
 
 `annotations` are hints for the client, such as whether to ask before running the tool (versions `2025-06-18` and later). The WordPress tools have them:
 
-- `get_*`, `compare_revisions` and `wordpress_health_check`: `readOnlyHint: true`
+- `get_*`, `check_*` and `search_site`: `readOnlyHint: true`
 - `create_*` and `upload_media`: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false` (they add new items, and each call adds another one)
 - `update_*` (except `update_post_block`), `set_*`, `delete_*`, and `restore_revision`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: true` (they change or delete existing items)
 - `update_post_block` and `replace_in_posts`: `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false` (calling again can insert the block again, or replace the new text again)
@@ -272,7 +272,7 @@ Log: C:\Users\me\.mcp-rs\logs\mcp-rs.log.2026-11-09 (exists, 38.2 KB, last write
 Audit log: C:\Users\me\AppData\Roaming\Claude\mcp-rs\audit.log
 Handlers:
 - wordpress: WordPress site https://example.com
-- plugin:fs: plugin 'fs' (process): running, 16 tools
+- plugin:fs: plugin 'fs' (process, unverified): running, 16 tools; it calls itself 'secure-filesystem-server' 0.2.0
 Handlers and plugins that failed to start:
 - broken: could not start '...': ...
 ```
@@ -552,7 +552,7 @@ Retrieves WordPress comments (approved ones by default).
 - `post_id` (number, optional)
 - `status` (string, optional): `approve`, `hold`, `spam`, `trash`, or `all`
 
-`create_comment`, `update_comment`, and `delete_comment` reply to, moderate, and delete comments. See [WordPress](../wordpress/#comments).
+`create_comment`, `update_comments`, and `delete_item` (with `type` `comment`) reply to, moderate, and delete comments. See [WordPress](../wordpress/#comments).
 
 ### Resources
 

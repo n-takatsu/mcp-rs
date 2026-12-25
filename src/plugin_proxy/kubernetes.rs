@@ -952,6 +952,7 @@ mod tests {
             trust_annotations: None,
             wordpress_sites: Vec::new(),
             api_sites: Vec::new(),
+            allow_site_writes: None,
         }
     }
 

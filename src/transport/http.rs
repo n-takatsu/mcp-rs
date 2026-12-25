@@ -217,6 +217,14 @@ pub struct HttpConfig {
     /// the pings.
     #[serde(default = "default_websocket_idle_timeout_secs")]
     pub websocket_idle_timeout_secs: u64,
+    /// Time limit in seconds for answering one JSON-RPC request handled by
+    /// the request handler (`with_request_handler`), over `/mcp` and `/ws`
+    /// (#916). When it passes, the request is stopped where it is, and the
+    /// client gets 408 (`/ws`: error `-32001`). Tools that change items one
+    /// after another stop before it and return the results so far. Values
+    /// are kept between 1 and 86400. Defaults to 120.
+    #[serde(default = "default_response_timeout_secs")]
+    pub response_timeout_secs: u64,
     /// Start even when `bind_addr` is not loopback and no authentication is
     /// configured (no API keys, OAuth, or mTLS), #540. Without it, such a
     /// configuration refuses to start, since anyone who can reach the
@@ -236,6 +244,10 @@ fn default_max_connections() -> usize {
 
 fn default_websocket_idle_timeout_secs() -> u64 {
     300
+}
+
+fn default_response_timeout_secs() -> u64 {
+    120
 }
 
 /// A single API key accepted by this transport when `auth_enabled = true`.
@@ -304,6 +316,7 @@ impl Default for HttpConfig {
             allowed_origins: Vec::new(),
             max_connections: default_max_connections(),
             websocket_idle_timeout_secs: default_websocket_idle_timeout_secs(),
+            response_timeout_secs: default_response_timeout_secs(),
             allow_unauthenticated_external: false,
         }
     }
@@ -777,7 +790,16 @@ fn ws_request_error(id: Option<&Value>, code: i32, message: &str) -> Option<Mess
     Some(Message::Text(body.to_string().into()))
 }
 
-/// `/ws`の要求が期限までに終わらなかったときのエラー（#774）
+/// `/ws`の要求の応答を期限までに作れなかったときのエラー（#916）
+fn ws_stopped_error(id: Option<&Value>) -> Option<Message> {
+    ws_request_error(id, -32001, REQUEST_STOPPED_MESSAGE)
+}
+
+/// `with_request_handler`の応答の待機が期限切れになったときのエラーの文（#916）
+/// 別のタスクで最後まで続く処理（記事の複製）もあるので、止めたとは言い
+/// 切らない（PR #918のレビュー）
+const REQUEST_STOPPED_MESSAGE: &str = "Request timed out: mcp-rs stopped waiting for the result. Some work, such as copying a post between sites, can continue after the timeout. Changes already made are kept, and a change in progress may or may not have been made. Check the result before trying again";
+
 fn ws_timeout_error(id: Option<&Value>) -> Option<Message> {
     ws_request_error(
         id,
@@ -839,9 +861,35 @@ fn is_error_without_id(response: &Value) -> bool {
     response.get("error").is_some() && response.get("id").is_none_or(Value::is_null)
 }
 
-/// `JsonRpcRequestHandler`で1件を処理する時間の上限。ツール側（WordPress・
-/// プラグイン）にもそれぞれタイムアウトがあるため、それより長くとる。
-const REQUEST_HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// `JsonRpcRequestHandler`で1件を処理する時間の上限（`response_timeout_secs`、
+/// #916）。ツール側（WordPress・プラグイン）にもそれぞれタイムアウトがある
+/// ため、既定はそれより長い120秒。大きすぎる値で時刻の計算があふれないよう、
+/// 1日までにする
+fn request_handler_timeout(config: &HttpConfig) -> std::time::Duration {
+    std::time::Duration::from_secs(config.response_timeout_secs.clamp(1, 86_400))
+}
+
+/// `JsonRpcRequestHandler`で1件を処理する。期限（`limit`）をツールに伝え
+/// （[`crate::mcp::with_call_deadline`]）、過ぎたら止める（#916）。止めたら
+/// `None`
+async fn handle_within_limit(
+    handler: &dyn JsonRpcRequestHandler,
+    limit: std::time::Duration,
+    message: &str,
+    caller: &crate::mcp::Caller,
+    protocol_version: Option<&'static str>,
+    session: &crate::mcp::Session,
+) -> Option<std::result::Result<Option<Value>, String>> {
+    tokio::time::timeout(
+        limit,
+        crate::mcp::with_call_deadline(
+            limit,
+            handler.handle_jsonrpc_in_session(message, caller, protocol_version, session),
+        ),
+    )
+    .await
+    .ok()
+}
 
 /// `HttpTransport`が`#[derive(Debug)]`のままでいられるよう、ハンドラーを
 /// 包む（`dyn JsonRpcRequestHandler`はDebugを実装しない）。
@@ -865,6 +913,8 @@ const MIN_RECOMMENDED_API_KEY_CHARS: usize = 16;
 #[derive(Clone)]
 struct HttpTransportState {
     request_handler: Option<Arc<dyn JsonRpcRequestHandler>>,
+    /// `request_handler`で1件を処理する時間の上限（#916）
+    request_handler_timeout: std::time::Duration,
     /// `with_request_handler`を使わないときに、要求を渡すチャンネル
     channel: RequestChannel,
     stats: SharedStats,
@@ -1753,8 +1803,10 @@ impl HttpTransport {
             websocket_connections: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             websocket_total_connections: Arc::new(AtomicU64::new(0)),
             request_handler: self.request_handler.0.clone(),
+            request_handler_timeout: request_handler_timeout(&self.config),
             websocket_handler: Arc::new(JsonRpcWsHandler {
                 request_handler: self.request_handler.0.clone(),
+                request_handler_timeout: request_handler_timeout(&self.config),
                 callers: ws_callers,
                 channel: self.channel.clone(),
                 stats: self.stats.clone(),
@@ -4444,13 +4496,18 @@ async fn respond_with_request_handler(
     start_time: Instant,
 ) -> std::result::Result<Response, StatusCode> {
     let session = crate::mcp::Session::default();
-    match tokio::time::timeout(
-        REQUEST_HANDLER_TIMEOUT,
-        handler.handle_jsonrpc_in_session(request_str, caller, protocol_version, &session),
+    let limit = state.request_handler_timeout;
+    match handle_within_limit(
+        handler,
+        limit,
+        request_str,
+        caller,
+        protocol_version,
+        &session,
     )
     .await
     {
-        Ok(Ok(Some(response_value))) => {
+        Some(Ok(Some(response_value))) => {
             {
                 // 大きさは、ロックの外で数える（PR #771のレビュー）
                 let response_size = response_value.to_string().len() as u64;
@@ -4469,22 +4526,44 @@ async fn respond_with_request_handler(
             };
             Ok((status, response_headers(state), Json(response_value)).into_response())
         }
-        Ok(Ok(None)) => {
+        Some(Ok(None)) => {
             state.stats.lock().total_responses += 1;
             Ok((StatusCode::ACCEPTED, response_headers(state)).into_response())
         }
-        Ok(Err(e)) => {
+        Some(Err(e)) => {
             warn!("Rejected an invalid JSON-RPC message: {}", e);
             state.stats.lock().total_errors += 1;
             Ok(jsonrpc_error_response(-32600, "Invalid Request"))
         }
-        Err(_) => {
+        None => {
             warn!(
-                "JSON-RPC request did not finish within {} seconds",
-                REQUEST_HANDLER_TIMEOUT.as_secs()
+                "JSON-RPC response deadline reached after {} seconds; stopped waiting for the result",
+                limit.as_secs()
             );
             state.stats.lock().total_errors += 1;
-            Err(StatusCode::REQUEST_TIMEOUT)
+            // 待機をやめたことを本文に書く（#916。以前は本文の無い408）。通知には
+            // 応答しないので、本文を付けない（PR #918のレビュー）
+            let request = serde_json::from_str::<Value>(request_str).ok();
+            if request
+                .as_ref()
+                .is_some_and(|request| request.is_object() && request.get("id").is_none())
+            {
+                return Err(StatusCode::REQUEST_TIMEOUT);
+            }
+            let id = request
+                .and_then(|request| request.get("id").cloned())
+                .filter(|id| id.is_string() || id.is_number())
+                .unwrap_or(Value::Null);
+            Ok((
+                StatusCode::REQUEST_TIMEOUT,
+                response_headers(state),
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32001, "message": REQUEST_STOPPED_MESSAGE },
+                    "id": id
+                })),
+            )
+                .into_response())
         }
     }
 }
@@ -4555,6 +4634,8 @@ trait MessageHandler: Send + Sync {
 struct JsonRpcWsHandler {
     /// 設定されていれば、フレームをチャンネルに流さず直接処理する（#400）
     request_handler: Option<Arc<dyn JsonRpcRequestHandler>>,
+    /// `request_handler`で1件を処理する時間の上限（#916）
+    request_handler_timeout: std::time::Duration,
     /// 接続 → 呼び出し元（#52）と接続の状態。見つからない接続は、どの
     /// ツールも使えない
     callers: WsClients,
@@ -4609,25 +4690,30 @@ impl MessageHandler for JsonRpcWsHandler {
         if let Some(handler) = &self.request_handler {
             // `/ws`は、今までどおり`initialize`で版を決める（legacy、#570）。
             // 版は接続ごと
-            let response = match tokio::time::timeout(
-                REQUEST_HANDLER_TIMEOUT,
-                handler.handle_jsonrpc_in_session(&text, &client.caller, None, &client.session),
+            let limit = self.request_handler_timeout;
+            let response = match handle_within_limit(
+                handler.as_ref(),
+                limit,
+                &text,
+                &client.caller,
+                None,
+                &client.session,
             )
             .await
             {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => {
+                Some(Ok(response)) => response,
+                Some(Err(e)) => {
                     warn!("Rejected an invalid WebSocket JSON-RPC message: {}", e);
                     self.stats.lock().total_errors += 1;
                     return Ok(Some(jsonrpc_error_message(-32600, "Invalid Request")));
                 }
-                Err(_) => {
+                None => {
                     warn!(
-                        "WebSocket JSON-RPC request did not finish within {} seconds",
-                        REQUEST_HANDLER_TIMEOUT.as_secs()
+                        "WebSocket JSON-RPC response deadline reached after {} seconds; stopped waiting for the result",
+                        limit.as_secs()
                     );
                     self.stats.lock().total_errors += 1;
-                    return Ok(ws_timeout_error(request.get("id")));
+                    return Ok(ws_stopped_error(request.get("id")));
                 }
             };
             let Some(response) = response else {
@@ -8721,6 +8807,7 @@ mod tests {
             );
             let handler = JsonRpcWsHandler {
                 request_handler: None,
+                request_handler_timeout: request_handler_timeout(&HttpConfig::default()),
                 callers,
                 channel,
                 stats: SharedStats::default(),
@@ -8907,6 +8994,7 @@ mod tests {
         let (channel, mut receiver) = test_request_channel(1);
         let handler = JsonRpcWsHandler {
             request_handler: None,
+            request_handler_timeout: request_handler_timeout(&HttpConfig::default()),
             callers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             channel,
             stats: SharedStats::default(),
@@ -8960,6 +9048,7 @@ mod tests {
     async fn test_websocket_handler_timeout_returns_an_error_with_the_id() {
         let handler = JsonRpcWsHandler {
             request_handler: Some(Arc::new(NeverRespondingHandler)),
+            request_handler_timeout: request_handler_timeout(&HttpConfig::default()),
             callers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             channel: test_request_channel(1).0,
             stats: SharedStats::default(),
@@ -8975,12 +9064,116 @@ mod tests {
         let body = ws_reply_json(reply);
         assert_eq!(body["id"], serde_json::json!(7));
         assert_eq!(body["error"]["code"], serde_json::json!(-32001));
+        // 止めたことを書く（#916）
+        assert_eq!(
+            body["error"]["message"],
+            serde_json::json!(REQUEST_STOPPED_MESSAGE)
+        );
 
         let reply =
             send(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
                 .await
                 .unwrap();
         assert!(reply.is_none(), "{reply:?}");
+    }
+
+    /// 期限（`crate::mcp::call_deadline`）が見えるかを返すハンドラー
+    struct DeadlineReportingHandler;
+
+    #[async_trait]
+    impl JsonRpcRequestHandler for DeadlineReportingHandler {
+        async fn handle_jsonrpc(
+            &self,
+            message: &str,
+            _caller: &crate::mcp::Caller,
+        ) -> std::result::Result<Option<Value>, String> {
+            let request: Value = serde_json::from_str(message).map_err(|e| e.to_string())?;
+            let left = crate::mcp::call_deadline()
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            Ok(Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": { "seconds_left": left.map(|left| left.as_secs_f64()) }
+            })))
+        }
+    }
+
+    /// `/mcp`の要求は、`response_timeout_secs`を期限としてツールに伝え、
+    /// 過ぎたら待機をやめたことを書いた408を返す（#916。以前は期限が
+    /// 120秒に決まっていて、本文の無い408だった）
+    #[tokio::test]
+    async fn test_request_handler_timeout_is_configurable_and_explained() {
+        for (handler, request, expected_status) in [
+            // 通知には、期限を過ぎても本文を返さない（PR #918のレビュー）
+            (
+                Arc::new(NeverRespondingHandler) as Arc<dyn JsonRpcRequestHandler>,
+                serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                StatusCode::REQUEST_TIMEOUT,
+            ),
+            (
+                Arc::new(DeadlineReportingHandler),
+                serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+                StatusCode::OK,
+            ),
+            (
+                Arc::new(EchoRequestHandler),
+                serde_json::json!({ "jsonrpc": "2.0", "id": "slow", "method": "tools/list", "params": { "sleep_ms": 5000 } }),
+                StatusCode::REQUEST_TIMEOUT,
+            ),
+        ] {
+            let transport = HttpTransport::new(HttpConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                response_timeout_secs: 1,
+                ..HttpConfig::default()
+            })
+            .unwrap()
+            .with_request_handler(handler);
+            transport.start_server().await.unwrap();
+            let server_addr = transport.bound_addr().await.unwrap();
+            wait_for_plain_server_ready(server_addr).await;
+            let url = format!("http://127.0.0.1:{}/mcp", server_addr.port());
+            let response = reqwest::Client::new()
+                .post(&url)
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status);
+            if request.get("id").is_none() {
+                assert!(response.bytes().await.unwrap().is_empty());
+                transport.stop_server().await;
+                continue;
+            }
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["id"], request["id"], "{body}");
+            if expected_status == StatusCode::OK {
+                let left = body["result"]["seconds_left"].as_f64().unwrap();
+                assert!(left > 0.0 && left <= 1.0, "{body}");
+            } else {
+                assert_eq!(body["error"]["code"], serde_json::json!(-32001), "{body}");
+                assert_eq!(
+                    body["error"]["message"],
+                    serde_json::json!(REQUEST_STOPPED_MESSAGE)
+                );
+            }
+            transport.stop_server().await;
+        }
+    }
+
+    /// 期限の設定は、1秒から1日までにする（#916）
+    #[test]
+    fn test_request_handler_timeout_is_kept_in_range() {
+        for (secs, expected) in [(0, 1), (1, 1), (120, 120), (u64::MAX, 86_400)] {
+            let config = HttpConfig {
+                response_timeout_secs: secs,
+                ..HttpConfig::default()
+            };
+            assert_eq!(request_handler_timeout(&config).as_secs(), expected);
+        }
+        assert_eq!(
+            request_handler_timeout(&HttpConfig::default()).as_secs(),
+            120
+        );
     }
 
     /// 受信側には、クライアントの付けた`id`も`original_id`で渡る（PR #771の

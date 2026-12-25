@@ -39,8 +39,8 @@ Our project follows a detailed 0.01 increment versioning strategy to provide gra
   （`/wp-json/wc/<版>/customers`）への`GET`以外を断る（顧客のパスワードを
   変えて、中継を通らずに入れるようになるため）
 - **プラグインの標準エラー**（#909）: 資格情報ストアの値は、短くても伏せる。
-  `args`の秘密らしい値（`--token=...`の`=`の後ろ、`--api-key`等の次の引数）も
-  伏せる
+  `args`の秘密らしい値（`--token=...`の`=`の後ろ、`--api-key`等の次の引数）も、
+  6文字以上なら伏せる（短い値は伏せないので、秘密は資格情報ストアに入れる）
 - **ライブラリとして使う場合**: `plugin_proxy::PluginWordPressSites`を
   `plugin_proxy::PluginSites`に替えた（WordPressのサイトと`api_sites`を
   合わせて持つ）。`start_plugins_until`等は、これを受け取る。`serde_json`の
@@ -55,7 +55,9 @@ Our project follows a detailed 0.01 increment versioning strategy to provide gra
   `update_post_block`で1つだけ差し替え・足し・消す
 - **2つの版の差分**（#811）: `compare_revisions`
 - **まとめて置き換える**（#837）: `replace_in_posts`。既定は確かめるだけで、
-  確かめた記事だけを、1回に50件まで置き換える
+  置き換えるときは、渡した記事（IDと版）を1回に50件まで置き換える。確かめた
+  後に変わった記事は飛ばす。確かめた記事だけを渡しているかは見分けないので、
+  渡す記事は呼ぶ側で選ぶ
 - **画像の縮小とWebP**（#834）: `upload_media`の`max_width`・`max_height`・
   `convert_to`・`quality`
 - **サイトの間で写す**（#813）: `copy_post_between_sites`（サイトが2つ以上の

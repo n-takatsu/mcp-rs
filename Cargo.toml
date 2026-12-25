@@ -124,7 +124,9 @@ reqwest = { version = "0.12.24", default-features = false, features = ["json", "
 regex = "1.12"
 url = "2.5.9"
 urlencoding = "2.1"
-ammonia = "4.1.9"
+# 4.1.11 は RUSTSEC-2026-0716 の修正版。4.2.0〜4.2.6 は同じ勧告の対象なので
+# 4.2 系は選ばない（4.2.7 に上げるときは、下の html5ever も 0.40 に上げる。#934）
+ammonia = ">=4.1.11, <4.2"
 # 記事の本文をMarkdownにするときの、HTMLの字句解析（ammoniaが使うものと同じ版。#814）
 html5ever = "0.39"
 

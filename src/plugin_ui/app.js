@@ -93,13 +93,17 @@ function render(answer) {
   const empty = document.getElementById("empty");
   const body = table.querySelector("tbody");
   body.replaceChildren();
+  const plugins = (!answer.error && answer.plugins) || [];
+  // What "unverified" means, shown only when the list has such a plugin
+  document.getElementById("trust-note").hidden = !plugins.some(
+    (plugin) => plugin.trust === "unverified",
+  );
   if (answer.error) {
     table.hidden = true;
     empty.hidden = true;
     say(answer.error, true);
     return;
   }
-  const plugins = answer.plugins || [];
   table.hidden = plugins.length === 0;
   empty.hidden = plugins.length !== 0;
   for (const plugin of plugins) {
@@ -107,6 +111,7 @@ function render(answer) {
     row.append(
       cell(plugin.name),
       cell(plugin.enabled ? "enabled" : "disabled"),
+      cell(plugin.trust),
       cell(plugin.runs_in),
       cell(plugin.what),
     );
