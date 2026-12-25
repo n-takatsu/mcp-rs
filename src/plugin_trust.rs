@@ -19,9 +19,9 @@
 //!   （`npx`等）は、何が動くか決まらないので未検証。`LD_PRELOAD`等の、別の
 //!   コードを読み込ませる環境変数を`env`に書いたものも未検証
 //!
-//! 一覧を確かめる公開鍵は、一覧を配る仕組み（リリース）と合わせて足す。鍵が
-//! 無い間、一覧が無い間、一覧の署名が合わない間は、すべてのプラグインを未検証
-//! として扱う。
+//! 一覧は、リリースのワークフロー（release-binaries.yml）が、`plugins/`の下の
+//! プラグインの実行ファイルから作って署名し、リリースに付ける。一覧が無い間、
+//! 一覧の署名が合わない間は、すべてのプラグインを未検証として扱う。
 //!
 //! 表示（`plugin list`・`plugin ui`・`mcp-rs check`・ログ・`mcp_rs_status`）と、
 //! 未検証の既定の守り（`plugin add`・`plugin keyring set`での確認、子プロセスで
@@ -39,10 +39,28 @@ pub(crate) const TRUST_LIST_FILE: &str = "plugin-trust.json";
 /// 信頼の一覧の署名のファイルの名前（Ed25519の署名64バイトを、base64で書く）
 pub(crate) const TRUST_LIST_SIGNATURE_FILE: &str = "plugin-trust.json.sig";
 
-/// 信頼の一覧に署名するmcp-rsの公開鍵（Ed25519、32バイト）。どれか1つで
-/// 署名が合えば受け入れる（鍵を替えるときに、新旧を並べるため）。鍵は、
-/// 一覧を配る仕組み（リリース）と合わせて足す
-const TRUST_LIST_KEYS: &[[u8; 32]] = &[];
+/// 信頼の一覧に署名するmcp-rsの公開鍵（Ed25519の32バイトを、base64で書く）。
+/// どれか1つで署名が合えば受け入れる（鍵を替えるときに、新旧を並べるため）。
+/// 対の秘密鍵は、GitHubの環境plugin-trust-signingのsecretにあり、リリースの
+/// ワークフロー（release-binaries.yml）が、署名の後にここの鍵で確かめる。
+/// ワークフローは`"<base64>"`の形で探すので、1つずつ引用符で囲んで書く
+const TRUST_LIST_KEYS: &[&str] = &[];
+
+/// `TRUST_LIST_KEYS`の鍵のバイト列。32バイトにならないものは飛ばす
+/// （テストで、すべて32バイトになることを確かめる）
+fn trust_list_keys() -> Vec<[u8; 32]> {
+    use base64::Engine;
+    TRUST_LIST_KEYS
+        .iter()
+        .filter_map(|key| {
+            base64::engine::general_purpose::STANDARD
+                .decode(key)
+                .ok()?
+                .try_into()
+                .ok()
+        })
+        .collect()
+}
 
 /// 読む一覧の大きさの上限
 const MAX_TRUST_LIST_BYTES: u64 = 1024 * 1024;
@@ -301,7 +319,7 @@ pub(crate) fn trust_list_state() -> &'static TrustListState {
             return TrustListState::Missing;
         }
         let state = match trust_list_dir() {
-            Some(dir) => read_trust_list(&dir, TRUST_LIST_KEYS),
+            Some(dir) => read_trust_list(&dir, &trust_list_keys()),
             None => TrustListState::Missing,
         };
         if let TrustListState::Invalid(reason) = &state {
@@ -481,6 +499,31 @@ image = {image:?}
         assert_eq!(PluginTrust::Unverified.label(), "unverified");
         assert_eq!(PluginTrust::Official.label(), "official");
         assert_eq!(PluginTrust::Community.label(), "community");
+    }
+
+    /// 本体に埋めた鍵は、すべて32バイトの公開鍵として読める
+    #[test]
+    fn test_embedded_keys_are_valid() {
+        assert_eq!(trust_list_keys().len(), TRUST_LIST_KEYS.len());
+    }
+
+    /// リリースのワークフローと同じく、OpenSSLで署名した一覧を確かめられる
+    /// （`openssl pkeyutl -sign -rawin`。鍵はこのテストのためだけに作ったもの）
+    #[test]
+    fn test_verify_openssl_signature() {
+        use base64::Engine;
+        let public: [u8; 32] = base64::engine::general_purpose::STANDARD
+            .decode("VpO6449Poo10fP6jmc/fAAcMyCXiLabpxHwGMHuhUQA=")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let bytes = r#"{"format":1,"issued_at":"2026-12-25T00:00:00Z","release":"v0.0.0","plugins":[{"id":"io.github.n-takatsu/mcp-rs-acf","trust":"official","sha256":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}]}"#;
+        let signature = "Ah9Dv223+TjMfsMXqV0WZTaE6ot78gVASjYXledVjSTXdQhpFj3V5iSeStFmCjgYPPyqD97ONRdDaw2hJ4r5AA==\n";
+        let list = TrustList::verify(bytes.as_bytes(), signature, &[public]).unwrap();
+        assert_eq!(
+            list.lookup(DIGEST_A).unwrap().id,
+            "io.github.n-takatsu/mcp-rs-acf"
+        );
     }
 
     #[test]
