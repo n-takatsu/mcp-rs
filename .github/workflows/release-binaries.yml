@@ -462,9 +462,10 @@ jobs:
           trap 'rm -f "${key}"' EXIT
           (umask 077 && printf '%s\n' "${SIGNING_KEY}" > "${key}")
           openssl pkeyutl -sign -inkey "${key}" -rawin -in trust/plugin-trust.json -out trust/signature.bin
-          # 公開鍵の32バイト（DERの後ろ32バイト）のbase64が、本体に埋めたものか
+          # 公開鍵の32バイト（DERの後ろ32バイト）のbase64が、本体に埋めたものか。
+          # テストの鍵に一致しないよう、TRUST_LIST_KEYSの配列の中だけを探す
           public="$(openssl pkey -in "${key}" -pubout -outform DER | tail -c 32 | base64 -w 0)"
-          if ! grep -Fq "\"${public}\"" src/plugin_trust.rs; then
+          if ! sed -n '/^const TRUST_LIST_KEYS/,/^];/p' src/plugin_trust.rs | grep -Fq "\"${public}\""; then
             echo "::error::The signing key does not match any key in TRUST_LIST_KEYS of src/plugin_trust.rs"
             exit 1
           fi

@@ -66,7 +66,7 @@ mcp-rs reads the list once when it starts (after replacing it, start mcp-rs agai
 
 From v0.34.0, each [release](https://github.com/n-takatsu/mcp-rs/releases) has the plugins in this repository (`mcp-rs-microcms`, `mcp-rs-mastodon`, `mcp-rs-redirection`, `mcp-rs-acf` and `mcp-rs-woocommerce`, for Windows, macOS (Apple silicon) and Linux) and the trust list for them, signed by the release workflow. To use them as `official`:
 
-1. Download `plugin-trust.json` and `plugin-trust.json.sig` from the release into `~/.config/mcp-rs` (on Windows, `%USERPROFILE%\.config\mcp-rs`), next to `config.toml`
+1. Download `plugin-trust.json` and `plugin-trust.json.sig` from the release into `.config/mcp-rs` in your home folder, next to `config.toml`. The home folder is `HOME` if it is set and not empty, otherwise `USERPROFILE` (so on Windows it is usually `%USERPROFILE%\.config\mcp-rs`)
 2. Download the plugin's file for your OS from the same release (such as `mcp-rs-woocommerce-v0.34.0-x86_64-pc-windows-msvc.zip`), and unpack it
 3. In its `[[plugins]]`, write the path of the program as `command`, such as `command = 'C:\Users\you\mcp-rs-plugins\mcp-rs-woocommerce.exe'`
 4. Run `mcp-rs check`: it shows the list (`plugin trust list`), and `mcp-rs plugin list` shows the plugin as `official`
