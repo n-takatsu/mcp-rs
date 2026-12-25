@@ -44,7 +44,10 @@ pub(crate) const TRUST_LIST_SIGNATURE_FILE: &str = "plugin-trust.json.sig";
 /// 対の秘密鍵は、GitHubの環境plugin-trust-signingのsecretにあり、リリースの
 /// ワークフロー（release-binaries.yml）が、署名の後にここの鍵で確かめる。
 /// ワークフローは`"<base64>"`の形で探すので、1つずつ引用符で囲んで書く
-const TRUST_LIST_KEYS: &[&str] = &[];
+const TRUST_LIST_KEYS: &[&str] = &[
+    // 2026-12-25に作った鍵（#844）
+    "H2TkO+xSMdz4YOPgHAQsnja3V5ole6p+YGDlNr8OJLw=",
+];
 
 /// `TRUST_LIST_KEYS`の鍵のバイト列。32バイトにならないものは飛ばす
 /// （テストで、すべて32バイトになることを確かめる）
@@ -489,7 +492,7 @@ image = {image:?}
 
     #[test]
     fn test_no_list_means_unverified() {
-        // テストでは利用者の一覧を読まない。鍵もまだ無い
+        // テストでは、利用者のフォルダの一覧を読まない
         assert!(matches!(trust_list_state(), TrustListState::Missing));
         assert_eq!(
             PluginTrust::of_config(&container(&format!("ghcr.io/a/b@sha256:{DIGEST_A}"))),
