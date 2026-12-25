@@ -62,7 +62,18 @@ The level is not something a config file can claim: mcp-rs decides it from a tru
 - In a container or on Kubernetes: an image pinned by digest (`...@sha256:<64 hex digits>`). An image with only a tag is `unverified`, because what the tag points to can change. So is one whose `docker_command` is not `docker` or `podman`, or whose `kubectl_command` is not `kubectl` (a path, or the name of another program), because that program could run something other than the image
 - As a child process: a `command` that is the path of the program file (a relative path is from the folder of the config file). A name looked up in `PATH`, such as `npx`, is `unverified`, because what it runs is not fixed. So is a plugin whose `env` sets a variable that makes the program load other code (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` or the `DYLD_*` ones)
 
-mcp-rs reads the list once when it starts (after replacing it, start mcp-rs again). If the list is missing, every plugin is `unverified`. If it cannot be used (its signature does not match, it was changed after signing, or this version of mcp-rs cannot read it), every plugin is `unverified` too, and `mcp-rs check` and the log say why. The mcp-rs key and the list itself are not published yet, so **every plugin is `unverified` for now**, whatever its `[[plugins]]` says. For an unverified plugin:
+mcp-rs reads the list once when it starts (after replacing it, start mcp-rs again). If the list is missing, every plugin is `unverified`. If it cannot be used (its signature does not match, it was changed after signing, or this version of mcp-rs cannot read it), every plugin is `unverified` too, and `mcp-rs check` and the log say why. Without the list, **every plugin is `unverified`**, whatever its `[[plugins]]` says.
+
+From v0.34.0, each [release](https://github.com/n-takatsu/mcp-rs/releases) has the plugins in this repository (`mcp-rs-microcms`, `mcp-rs-mastodon`, `mcp-rs-redirection`, `mcp-rs-acf` and `mcp-rs-woocommerce`, for Windows, macOS (Apple silicon) and Linux) and the trust list for them, signed by the release workflow. To use them as `official`:
+
+1. Download `plugin-trust.json` and `plugin-trust.json.sig` from the release into `.config/mcp-rs` in your home folder, next to `config.toml`. The home folder is `HOME` if it is set and not empty, otherwise `USERPROFILE` (so on Windows it is usually `%USERPROFILE%\.config\mcp-rs`)
+2. Download the plugin's file for your OS from the same release (such as `mcp-rs-woocommerce-v0.34.0-x86_64-pc-windows-msvc.zip`), and unpack it
+3. In its `[[plugins]]`, write the path of the program as `command`, such as `command = 'C:\Users\you\mcp-rs-plugins\mcp-rs-woocommerce.exe'`
+4. Run `mcp-rs check`: it shows the list (`plugin trust list`), and `mcp-rs plugin list` shows the plugin as `official`
+
+The list holds the plugins of its own release. When you update the plugins, download the list of the same release. A program you build yourself from the source is not in the list (its digest differs), so it is `unverified`.
+
+For an unverified plugin:
 
 - `mcp-rs plugin add` (and the page) says so and what it means before adding it, and adds it only if you answer `y` (the default is not to add it)
 - `mcp-rs plugin keyring set` asks whether to give the plugin environment variables before asking for any, and stores nothing unless you answer `y`

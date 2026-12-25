@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- リリースに、`plugins/`の下の5つのプラグイン（microCMS・Mastodon・
+  Redirection・ACF・WooCommerce）の実行ファイル（Windows・macOS・Linux）と、
+  それらを公式とする信頼の一覧（`plugin-trust.json`と署名
+  `plugin-trust.json.sig`）を付ける（#844）。一覧を`~/.config/mcp-rs`に置き、
+  リリースの実行ファイルのパスを`command`に書くと、プラグインは公式になる
+  - 一覧は、リリースに付けるファイルの中の実行ファイルのsha256から作り、
+    mcp-rsの鍵（Ed25519）で署名する。署名の後、本体に埋めた公開鍵で確かめる
+  - 鍵は、v*.*.*のタグからだけ使えるGitHubの環境に置く
 - プラグインの信頼度を、mcp-rsの鍵で署名した信頼の一覧から決める仕組みを
   足した（#844）。一覧（`~/.config/mcp-rs/plugin-trust.json`）と署名
   （`plugin-trust.json.sig`、Ed25519）を確かめ、動かすもののsha256の
@@ -21,8 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `allow_site_writes`無しにサイトへ書き込める
   - 一覧が使えない（署名が合わない、署名の後に変えた等）ときは、すべてを
     未検証とし、`mcp-rs check`とログで理由を出す
-  - mcp-rsの鍵と一覧はまだ配っていないので、今はすべてのプラグインが
-    未検証のまま
+  - 一覧を置かなければ、今までどおりすべてのプラグインが未検証
 - WordPressのプラグインWooCommerceの商品・価格・在庫を読み書きするプラグインを
   足した（#789の3つ目。`plugins/woocommerce`、本体とは別のパッケージ）。
   `wordpress_sites`の仕組みで、本体に登録したサイトをパスワードを持たずに使う
