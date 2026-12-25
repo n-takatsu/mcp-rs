@@ -48,12 +48,21 @@ pub enum McpError {
 /// 監査ログには、ここから後ろを残さない（`McpError::audit_text`、#910）
 pub(crate) const RAW_BODY_NOTE: &str = "; the response body starts with: ";
 
+/// 外部のサービスの応答を解析できなかったときの、解析のエラーの前置き。
+/// 解析のエラーの文は、応答の値（`invalid type: string "..."`）を含みうるので、
+/// 監査ログには、ここから後ろを残さない（PR #944のレビュー）
+pub(crate) const PARSE_ERROR_NOTE: &str = "; the parser said: ";
+
 impl McpError {
     /// 監査ログに残すエラーの文。外部のサービスの応答の本文は、要求の中身を
     /// 含みうるので残さない（#910）
     pub(crate) fn audit_text(&self) -> String {
         let text = self.to_string();
-        match text.find(RAW_BODY_NOTE) {
+        let at = [RAW_BODY_NOTE, PARSE_ERROR_NOTE]
+            .iter()
+            .filter_map(|note| text.find(note))
+            .min();
+        match at {
             Some(at) => format!("{} (response body not recorded)", &text[..at]),
             None => text,
         }

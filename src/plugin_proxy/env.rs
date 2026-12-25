@@ -224,6 +224,15 @@ pub(super) fn plugin_env_with(
                 name.trim()
             ));
         }
+        // 別のコードを読み込ませる変数は、`env`に書いたときだけ渡す。`env`なら
+        // 信頼度を未検証にできるが、資格情報ストアの中は信頼度の判定に
+        // 見えないため（PR #944のレビュー）
+        if is_local_process(config) && crate::plugin_trust::is_loader_env_var(key) {
+            return Err(format!(
+                "keyring: the entry '{}' has {key}, which makes the program load other code. Write it in env of [[plugins]] instead (the plugin is then unverified)",
+                name.trim()
+            ));
+        }
         env.push((key.clone(), value.to_string()));
     }
     // 項目の名前も、`env`と同じくコンテナ・Kubernetesで使えるかを確かめる
@@ -241,6 +250,11 @@ pub(super) fn plugin_env_with(
     }
     env.sort();
     Ok(env)
+}
+
+/// コンテナ・Kubernetesでなく、子プロセスとして動かすか
+fn is_local_process(config: &PluginConfig) -> bool {
+    config.container.is_none() && config.kubernetes.is_none()
 }
 
 /// `env`に書いた環境変数（書いた値のまま）。`${...}`のある値があれば、
@@ -518,6 +532,21 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("\"x\""));
+        // 別のコードを読み込ませる変数は、資格情報ストアからは渡さない
+        // （信頼度の判定に見えないため。PR #944のレビュー）
+        store_plugin_credentials(
+            &store,
+            "p",
+            &PluginKeyringCredentials {
+                runs: config.keyring_binding(),
+                env: env(&[("LD_PRELOAD", "/tmp/x.so")]),
+            },
+        )
+        .unwrap();
+        let err = plugin_env_with(&config, &store).unwrap_err();
+        assert!(err.contains("LD_PRELOAD"), "{err}");
+        assert!(err.contains("Write it in env"), "{err}");
+        assert!(!err.contains("/tmp/x.so"), "{err}");
         // 引数が違うときのエラーに、引数（トークンのことがある）を出さない
         store_plugin_credentials(
             &store,

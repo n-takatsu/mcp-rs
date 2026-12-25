@@ -1638,6 +1638,17 @@ mod tests {
         assert!(error
             .audit_text()
             .contains("Invalid post ID. (rest_post_invalid_id)"));
+
+        // 解析のエラーの文にある応答の値も残さない（PR #944のレビュー）
+        let error = client::parse_success_body::<crate::handlers::wordpress::types::WordPressPost>(
+            br#"{"id":"secret","status":"publish"}"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("secret"), "{error}");
+        let logged = error.audit_text();
+        assert!(logged.contains("could not be parsed"), "{logged}");
+        assert!(logged.contains("response body not recorded"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
     }
 
     #[tokio::test]

@@ -234,6 +234,12 @@ fn runtime_allows(config: &PluginConfig, variable: &str) -> Result<(), String> {
         ));
     }
     if config.container.is_none() && config.kubernetes.is_none() {
+        // 起動も断る（`plugin_env_with`。PR #944のレビュー）
+        if crate::plugin_trust::is_loader_env_var(variable) {
+            return Err(format!(
+                "{variable} makes the program load other code. Write it in env of [[plugins]] instead (the plugin is then unverified)"
+            ));
+        }
         return Ok(());
     }
     let mut with_variable = config.clone();

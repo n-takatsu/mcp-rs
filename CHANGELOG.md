@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - コンテナ・Kubernetesはダイジェストで固定したイメージ、子プロセスは
     パスで書いた実行ファイルのダイジェストで決める。タグだけのイメージ、
     `PATH`から探すコマンド、パスで書いた`docker_command`・`kubectl_command`、
-    `env`の`LD_PRELOAD`等は未検証のまま
+    `env`の`LD_PRELOAD`等は未検証のまま。子プロセスで動かすプラグインには、
+    `LD_PRELOAD`等を資格情報ストア（`plugin keyring`）からは渡さない
+    （`env`に書く）
   - 公式のプラグインと、審査で許したコミュニティのプラグインは、
     `allow_site_writes`無しにサイトへ書き込める
   - 一覧が使えない（署名が合わない、署名の後に変えた等）ときは、すべてを
@@ -92,8 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - プラグインの信頼度（`official`・`community`・`unverified`）を出す（#844）。
   `mcp-rs plugin list`・`plugin ui`の画面・`mcp-rs check`・起動のログ・
   `mcp_rs_status`に出る。信頼度は設定ファイルの自己申告では決めず、mcp-rsが
-  確かめられる証拠（イメージの署名・審査の一覧）から決める。その仕組みはまだ
-  無いので、今はすべてのプラグインが`unverified`。未検証のプラグインでは、
+  確かめられる証拠（署名した信頼の一覧。上の項目）から決める。一覧を置かない
+  ときと、一覧で確かめられないプラグインは`unverified`。未検証のプラグインでは、
   `plugin add`が起きうることを示してから既定を「足さない」にして確かめ、
   `plugin keyring set`は値を聞く前に渡すかを確かめる（既定は「渡さない」）。
   子プロセスで動かすときは、`mcp-rs check`と起動のログが警告する
@@ -180,9 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   だけを送る**（#844。互換性の無い変更）。作る・変える・消す要求（`POST`・`PUT`・
   `PATCH`・`DELETE`）を送らせるには、その`[[plugins]]`に
   `allow_site_writes = true`を書く。書かなければ、mcp-rsはその要求を送らずに断り、
-  プラグインには設定の名前を書いたエラーを返す。今はすべてのプラグインが未検証
-  なので、サイトを変えるプラグイン（`plugins/`の下のRedirection・ACF・
-  WooCommerce・Mastodon・microCMSも）を使っているなら、この設定を足す。書いた
+  プラグインには設定の名前を書いたエラーを返す。サイトを変えるプラグイン
+  （`plugins/`の下のRedirection・ACF・WooCommerce・Mastodon・microCMSも）を、
+  信頼の一覧で確かめられない形（一覧を置かない、自分でビルドした等）で使って
+  いるなら、この設定を足す。書いた
   ときは、`mcp-rs check`と起動のたびのログが、そのプラグインがサイトのアカウントに
   できることをすべてできると警告する。公式のプラグインと、審査で書き込みを
   許したコミュニティのプラグインには要らない（信頼の一覧の`site_writes`が

@@ -233,10 +233,13 @@ jobs:
 
       - name: Make the list
         shell: bash
+        env:
+          # Packageと同じ版（手動の実行でタグを選ぶと、タグの名前。PR #944のレビュー）
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
           set -euo pipefail
           mkdir -p trust
-          bash scripts/plugin-trust-list.sh dist "${GITHUB_SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > trust/plugin-trust.json
+          bash scripts/plugin-trust-list.sh dist "${VERSION}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > trust/plugin-trust.json
           cat trust/plugin-trust.json
 
       - name: Upload

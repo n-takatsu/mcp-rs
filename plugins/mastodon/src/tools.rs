@@ -424,6 +424,16 @@ impl Tool<'_> {
             }
             body.insert("language".to_string(), json!(language));
         }
+        // 空の日時は断る。省いたものとして扱うと、すぐに投稿してしまう
+        // （PR #944のレビュー）
+        if self
+            .string("scheduled_at")?
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(ToolError::Failed(
+                "scheduled_at is empty. To post now, leave scheduled_at out".to_string(),
+            ));
+        }
         let scheduled_at = match self.text("scheduled_at")? {
             None => None,
             Some(text) => {
@@ -1282,6 +1292,9 @@ mod tests {
                 "post_status",
                 json!({ "status": "x", "scheduled_at": "2026-12-17T00:00:00Z" }),
             ),
+            // 空の日時（すぐに投稿しない。PR #944のレビュー）
+            ("post_status", json!({ "status": "x", "scheduled_at": " " })),
+            ("draft_post", json!({ "status": "x", "scheduled_at": "" })),
             ("post_status", json!({ "status": "x", "media_ids": ["1"] })),
             ("post_status", json!({ "status": 1 })),
             ("get_scheduled_posts", json!({ "limit": 41 })),

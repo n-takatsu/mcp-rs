@@ -302,7 +302,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
                 "properties": update,
                 "required": ["id"]
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "update_variation",
@@ -313,7 +313,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
                 "properties": variation,
                 "required": ["product_id", "id"]
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
         }),
     ]
 }

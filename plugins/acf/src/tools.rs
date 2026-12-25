@@ -169,7 +169,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
                 },
                 "required": ["id", "fields"]
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
         }),
     ]
 }
