@@ -1,7 +1,7 @@
 # 🗺️ mcp-rs プロジェクト ロードマップ
 
-> **最終更新**: 2026年12月16日
-> **バージョン**: v1.23
+> **最終更新**: 2026年12月26日
+> **バージョン**: v1.24
 > **ステータス**: アクティブ開発中
 
 ## 🎯 プロジェクト概要
@@ -34,6 +34,7 @@ mcp-rsは、Rustで書いたModel Context Protocol (MCP) サーバーです。Cl
 | v0.31.0 | 2026-11-28 | データベース: SQLite（#528）、Redis（#529）、MongoDB（#530）、`explain_query`（#646）、マイクロセグメンテーションを`execute_command`にも（#609）、データベースのライブラリのコードのレビューの指摘（#768。列の暗号化は外した）、v0.30.0のレビューで後回しにした指摘（#785）、v0.30.0からの変更のレビューの指摘（#806〜#810）、`upload_media`の許可フォルダの案内（#819） |
 | v0.32.0 | 2026-12-01 | プラグイン: プラグインを探して入れ・管理する（`mcp-rs plugin`・`plugin add`・`plugin ui`・`keyring`。#616）、外への通信の許可リスト（コンテナ#615・Kubernetes#830）、取り消しを伝える（#766）、起動の途中の終了（#775）、本体のWordPressのサイトを使わせる（#787）、動いたままの`[[plugins]]`の反映（#849）、PRの出し方とCodeRabbitの設定（#833）、v0.31.0からの変更のレビューの指摘（#859〜#861） |
 | v0.33.0 | 2026-12-16 | WordPressの強化: 似たツールをまとめる（#795・#876）、Markdownの本文（#835・#875）、ブロック単位の編集（#812）、2つの版の差分（#811）、一括の置き換え（#837）、画像の縮小とWebP（#834）、サイトの間の写し（#813）、公開の前の確認（#836）、SEO（#783）、表示の速さ（#838）、運用の道具（#814）、WordPress本体の機能（#786）、Abilities API（#885）、汎用のREST（#788）、プラグインに使わせるほかのサイトのAPIとmicroCMSのプラグイン（#841）、プラグインの`env`の`${VAR}`の廃止（#866）、止まった理由の表示（#897）、ログの分け方の既定（#898）、ファイルの分割（#858・#867）、v0.32.0からの変更のレビューの指摘（#909） |
+| v0.34.0 | 2026-12-26 | プラグイン: Redirection・ACF・WooCommerceのプラグイン（#789）、Mastodonのプラグイン（#840）、プラグインの信頼度と、署名した信頼の一覧、リリースに付けるプラグインの実行ファイル（#844）、ほかのサイトへのリンクの確認（#895）、手元のWordPressと`debug.log`の読み取り（#839）、WordPressのツールをまとめる（#926）、古いツール名16個をなくす（#914）、長い一括処理とHTTPの期限（#916）、v0.32.0からの変更のレビューの指摘（#910）、v0.33.0からの変更のレビューの指摘（#946） |
 
 ---
 
@@ -57,20 +58,21 @@ mcp-rsは、Rustで書いたModel Context Protocol (MCP) サーバーです。Cl
 
 2026-12-15の見直しで、v0.33.0が大きくなったので、残りの#789・#839・#840と、#844・#895を、新しい版v0.34.0に移した。v0.32.0からの変更をまとめてレビューし（#907・#908）、見つかった指摘のうち、先に直すもの（#909）をv0.33.0で直し、残り（#910）をv0.34.0に入れた。v0.33.0で一覧から外した古いツールの名前は、v0.34.0でなくす。
 
+2026-12-26の見直しで、v0.34.0の予定の項目がすべて終わったので、v0.33.0からの変更をまとめてレビューし（#943・#944）、見つかった指摘をv0.34.0で直した（#946）。後に回した指摘は#945に、#789・#839・#840・#844から分けた項目は、それぞれのIssueにした。
+
 MCPのクライアント（Claude Desktop・Claude Code等）から使える機能に絞る（#419で範囲を見直した。SAML・LDAP・MFA・マルチテナント・請求システム・ゼロコピー/分散キャッシュは対象外。SAML・LDAPとの連携は、OAuth 2.1の認可サーバー（IdP）側で行う）。
 
-### 🔜 v0.34.0（[マイルストーン](https://github.com/n-takatsu/mcp-rs/milestone/13)）
+### 📌 版を決めていない項目
 
-v0.33.0から移した、プラグインで作る項目と、設計が要る項目。
+v0.34.0の項目から分けたもの。
 
-- #789 WordPressのメジャーなプラグインと連携するプラグイン（Redirection・WooCommerce・ACF・多言語）
-- #839 AIがテーマ・CSSの変更を試して確かめる手段（使い捨てのWordPress環境・`debug.log`の読み取り。権限の設計を先に決める）
-- #840 記事の公開をSNSで告知するプラグイン（予約投稿に合わせた投稿・反応の取得）
-- #844 プラグインを信頼度（公式・コミュニティ・未検証）で分け、使える本体の機能を変える
-- #895 記事の中の外部リンクの切れを報告するツール（#814から分けたもの）
-- #910 v0.32.0からの変更のレビューの指摘のうち、後に回したもの
-- #914 v0.33.0で一覧から外した、WordPressの古いツール名16個をなくす（#795・#876の続き。互換性の無い変更）
-- #926 WordPressのツールをまとめて数を減らす（読み取り・書き込み・削除で分けたまま。Glamaの指摘への対応。互換性の無い変更）
+- #920 プラグインの実績・保守の状態をバッジで示す（信頼度とは別にし、権限は変えない）
+- #922 Blueskyで記事の公開を告知するプラグイン（#840から分けたもの）
+- #924 本番のサーバーの`debug.log`を読む経路（#839から分けたもの）
+- #936 Polylang Proと連携して翻訳記事を作るプラグイン（#789から分けたもの）
+- #941 プラグインから呼べるmcp-rsの機能を、権限の名前で区切る（#844から分けたもの）
+- #942 コミュニティのプラグインの審査と、信頼の一覧への載せ方・取り消し方（#844から分けたもの）
+- #945 v0.33.0からの変更のレビューで後に回した指摘
 
 ### 📦 v1.0.0（2027年6月頃、[マイルストーン](https://github.com/n-takatsu/mcp-rs/milestone/3)）
 
@@ -88,9 +90,8 @@ v0.34.0までで機能をそろえ、v1.0.0までは安定化と、実際に使�
 
 ## 📋 GitHub Issues
 
-- [Milestone v0.34.0](https://github.com/n-takatsu/mcp-rs/milestone/13) - プラグインと、v0.33.0から移した項目
 - [Milestone v1.0.0](https://github.com/n-takatsu/mcp-rs/milestone/3) - 安定化（v0.34.0より後）
-- 完了: [v0.33.0](https://github.com/n-takatsu/mcp-rs/milestone/12)（WordPressの強化）・[v0.32.0](https://github.com/n-takatsu/mcp-rs/milestone/11)（プラグイン）・[v0.31.0](https://github.com/n-takatsu/mcp-rs/milestone/10)（データベース）・[v0.30.0](https://github.com/n-takatsu/mcp-rs/milestone/9)（本体の強化（WordPress・MCP・導入））・[v0.29.0](https://github.com/n-takatsu/mcp-rs/milestone/8)（導入を簡単にする（続き）と使いやすさ）・[v0.27.0](https://github.com/n-takatsu/mcp-rs/milestone/6)（セキュリティの強化）・[v0.28.0](https://github.com/n-takatsu/mcp-rs/milestone/7)（MCPの新しい版）・[Epic #41](https://github.com/n-takatsu/mcp-rs/issues/41)（HTTPモードの認可・ツールの権限・監査ログ）
+- 完了: [v0.34.0](https://github.com/n-takatsu/mcp-rs/milestone/13)（プラグイン）・[v0.33.0](https://github.com/n-takatsu/mcp-rs/milestone/12)（WordPressの強化）・[v0.32.0](https://github.com/n-takatsu/mcp-rs/milestone/11)（プラグイン）・[v0.31.0](https://github.com/n-takatsu/mcp-rs/milestone/10)（データベース）・[v0.30.0](https://github.com/n-takatsu/mcp-rs/milestone/9)（本体の強化（WordPress・MCP・導入））・[v0.29.0](https://github.com/n-takatsu/mcp-rs/milestone/8)（導入を簡単にする（続き）と使いやすさ）・[v0.27.0](https://github.com/n-takatsu/mcp-rs/milestone/6)（セキュリティの強化）・[v0.28.0](https://github.com/n-takatsu/mcp-rs/milestone/7)（MCPの新しい版）・[Epic #41](https://github.com/n-takatsu/mcp-rs/issues/41)（HTTPモードの認可・ツールの権限・監査ログ）
 
 ## 📚 ドキュメント
 
