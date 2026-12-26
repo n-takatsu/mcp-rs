@@ -4,6 +4,87 @@
 
 Our project follows a detailed 0.01 increment versioning strategy to provide granular tracking of development progress and feature implementation.
 
+## 📝 v0.34.0 - プラグイン
+
+**Release Date:** 2026-12-26
+**Focus:** WordPressのプラグイン（Redirection・ACF・WooCommerce）とMastodonを扱う、mcp-rsのプラグインを足し、実行ファイルをリリースに付ける。プラグインを信頼度で分け、確かめられないプラグインには、サイトの変更を既定で許さない。WordPressのツールを57個から37個にまとめ、v0.33.0で予告した古い名前をなくす。v0.32.0とv0.33.0からの変更のレビューの指摘も直す
+
+### ⚠️ 互換性（更新の前に確かめる）
+
+- **未検証のプラグインは、サイトを読むだけになる**（#844。互換性の無い変更）:
+  信頼度が未検証のプラグインには、`wordpress_sites`・`api_sites`のサイトへ`GET`
+  だけを送らせる。作る・変える・消すプラグイン（v0.33.0で足したmicroCMSの
+  プラグインも）を使っているなら、下の「リリースのプラグインと信頼の一覧」の
+  とおりに公式として動かすか、その`[[plugins]]`に`allow_site_writes = true`を
+  書く。一覧を置かなければ、すべてのプラグインが未検証になる
+- **v0.33.0で一覧から外した、WordPressの古いツール名16個をなくした**（#914。
+  互換性の無い変更）: `create_advanced_post`・`get_categories`・`get_pages`等。
+  呼ぶと、WordPressに何も送らず、代わりのツールを書いたエラーを返す。対応の
+  表は[WordPressの文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#tools-renamed-in-v0330)にある
+- **WordPressのツールの名前をさらにまとめた**（#926。互換性の無い変更）:
+  `delete_post`・`get_media_item`・`get_site_health`・`update_comment`等、24個を
+  一覧から外した。v0.34.0のあいだは古い名前でも前の版の引数で動き、結果に
+  新しい使い方を書き添える。次の版でなくなるので、プロンプト・スクリプト・
+  APIキーの`tools`を新しい名前に替える。対応の表は
+  [WordPressの文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#tools-merged-in-v0340)にある
+- **HTTPモードのAPIキー・アクセストークンの`tools`**（#914・#926）: 残っている
+  古い名前は、`mcp-rs check`が代わりの名前と合わせて警告する。まとめたツールは、
+  できることが増えている。`delete_item`を許したキーは、投稿・コメント・メディア・
+  カテゴリーやタグ・メニューの項目のどれも消せる。`get_post`・`get_revisions`・
+  `get_media`・`get_menus`を許していたキーは、まとめた分も読める。
+  プロンプト`announce_post`には`check_post`、リソース`wordpress://media/{id}`には
+  `get_media`が要る
+- **`mcp-rs plugin add`**（#844）: 未検証のプラグインを足すかの確認の既定を
+  「足さない」にした
+- **ライブラリとして使う場合**: `HttpConfig`に`response_timeout_secs`、
+  `HttpTransportConfig`に`response_timeout_seconds`を足した。`StatusInfo`と、
+  トレイト`McpHandler`の変更は、CHANGELOGにある
+
+### 🔌 プラグイン
+
+- **リリースのプラグインと信頼の一覧**（#844）: リリースに、5つのプラグイン
+  （microCMS・Mastodon・Redirection・ACF・WooCommerce）の実行ファイル
+  （Windows・macOS（Apple silicon）・Linux）と、mcp-rsの鍵で署名した一覧
+  （`plugin-trust.json`・`plugin-trust.json.sig`）を付けた。一覧の2つのファイルを
+  `~/.config/mcp-rs`に置き、同じリリースの実行ファイルのパスを`command`に書くと、
+  公式のプラグインになり、`allow_site_writes`は要らない。手順は
+  [プラグインの文書](https://n-takatsu.github.io/mcp-rs/docs/plugins/#trust-levels)にある
+- **信頼度の表示**（#844）: 公式・コミュニティ・未検証を、`mcp-rs plugin list`・
+  `plugin ui`・`mcp-rs check`・`mcp_rs_status`・起動のログに出す
+- **Redirection**（#789）: リダイレクトを読み、足し、変える。記事のスラッグを
+  変えたときに、古いURLから張れる。削除はしない
+- **ACF（Advanced Custom Fields）**（#789）: カスタムフィールドを読み、変える
+- **WooCommerce**（#789）: 商品・価格・在庫を読み、変える。商品は下書きで足す。
+  注文と顧客は扱わない
+- **Mastodon**（#840）: 記事の公開を告知する。投稿の前の確認・予約投稿・反応の
+  数の取得
+
+Redirection・ACF・WooCommerceのプラグインは、本体に登録したサイトを、
+パスワードを持たずに使う。
+
+### 📝 WordPress
+
+- **ほかのサイトへのリンクの確認**（#895）: `check_external_links`が、公開した
+  記事の切れたリンクと、転送されるリンクを、記事ごとに報告する
+- **テーマ・CSSの変更を手元で試す**（#839）: 手元の機械で動かす、使い捨ての
+  WordPressを`http://`で登録でき、`get_debug_log`でPHPのエラーを読める。
+  パスワード等らしい部分は、伏せてから返す（すべてを見つけられるとは
+  限らない）。mcp-rsは、使い捨てのWordPressを起動しない
+- **長い一括処理**（#916）: HTTPモードで要求の上限が近づくと、次の項目を始めずに
+  止め、そこまでの結果と残りを返す。上限は`[transport.http]`の
+  `response_timeout_seconds`で変えられる
+
+### 🔧 レビューの指摘とセキュリティ
+
+- **v0.32.0からv0.33.0までの変更のレビュー**（#910）: 監査ログに確かめていない
+  値を残さない、結果を実際に保存されたものに合わせる、ブロックの読み取り等
+- **v0.33.0からの変更のレビュー**（#943・#944。#946で直した）: `get_debug_log`で
+  複数行の秘密の値が残る、監査ログに応答の値が残る等
+- **`ammonia`**: RUSTSEC-2026-0716の修正版4.1.11に上げた。mcp-rsの使い方は、
+  この脆弱性の条件に当たらない
+
+詳しくは[CHANGELOG](CHANGELOG.md)を参照。
+
 ## 📝 v0.33.0 - WordPressの強化
 
 **Release Date:** 2026-12-16

@@ -93,7 +93,18 @@ See [Database Integration](docs/database/) for the settings.
 
 ## Current Status
 
-## ✅ Recently Completed (v0.33.0)
+## ✅ Recently Completed (v0.34.0)
+
+Plugins. Check three things before updating: a plugin that mcp-rs cannot verify can now only read your sites, unless you write `allow_site_writes = true` in its `[[plugins]]` or run it as an official plugin; the 16 WordPress tool names that v0.33.0 stopped listing no longer work; and more WordPress tools were merged, from 57 to 37 (the names of v0.33.0 still work in v0.34.0 and will be removed in the next version). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.34.0) before updating.
+
+- **🔌 Plugins for WordPress plugins**: Redirects of [Redirection](docs/plugins/#the-redirection-plugin), custom fields of [ACF](docs/plugins/#the-acf-plugin), and products, prices and stock of [WooCommerce](docs/plugins/#the-woocommerce-plugin), without giving the plugin your WordPress password
+- **📣 Mastodon**: A [plugin](docs/plugins/#the-mastodon-plugin) that drafts, posts and schedules the announcement of an article, and reads the reactions
+- **🛡️ Trust levels**: Plugins are official, community or unverified, decided from a list signed with the mcp-rs key. Each release has the plugins of this repository, built for Windows, macOS (Apple silicon) and Linux, and the signed list. See [Trust levels](docs/plugins/#trust-levels)
+- **🔗 Links to other sites**: `check_external_links` reports the broken and redirected links in the published posts
+- **🧪 Trying a theme change first**: Register a disposable WordPress on your machine over `http://`, and read its PHP errors with `get_debug_log`
+- **🔧 Fixes**: Long bulk changes over HTTP stop before the time limit and return what they did, a security update of `ammonia`, and fixes from the reviews of the changes since v0.32.0
+
+## ✅ v0.33.0
 
 More for WordPress. Two things to check before updating: a plugin whose `env` has a `${...}` value no longer starts (move API keys to the OS credential store), and WordPress tools that did the same thing were merged (the old names still work in v0.33.0 and are removed in v0.34.0). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.33.0) before updating.
 
