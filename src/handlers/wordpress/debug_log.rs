@@ -217,14 +217,6 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     (text, redacted)
 }
 
-/// 行をまたぐ秘密の値のうち、今いる値
-enum OpenSecret {
-    /// PEMの秘密鍵の`-----END ...-----`まで
-    Pem,
-    /// 秘密らしい名前の値の、閉じる引用符まで
-    Quote(char),
-}
-
 /// 行の中の、エスケープされていない最初の`quote`の位置
 fn closing_quote(line: &str, quote: char) -> Option<usize> {
     let mut escaped = false;
@@ -240,13 +232,47 @@ fn closing_quote(line: &str, quote: char) -> Option<usize> {
     None
 }
 
+/// 秘密らしい名前の、行の終わりまで閉じない値の、開いた引用符
+fn open_quote(line: &str) -> Option<char> {
+    let caps = OPEN_SECRET_RE.captures(line)?;
+    Some(if caps.get(1).is_some() { '"' } else { '\'' })
+}
+
+/// 行の中のPEMの秘密鍵を`[REDACTED]`に置き換える。`inside_key`は、前の行から
+/// 秘密鍵が続いているか。2つ目は、秘密鍵が次の行へ続くか
+fn mask_keys(line: &str, inside_key: bool) -> (String, bool) {
+    let mut text = String::new();
+    let mut rest = line;
+    if inside_key {
+        text.push_str(REDACTED);
+        match PEM_END_RE.find(rest) {
+            Some(end) => rest = &rest[end.end()..],
+            None => return (text, true),
+        }
+    }
+    while let Some(begin) = PEM_BEGIN_RE.find(rest) {
+        text.push_str(&rest[..begin.start()]);
+        text.push_str(REDACTED);
+        match PEM_END_RE.find_at(rest, begin.end()) {
+            Some(end) => rest = &rest[end.end()..],
+            None => return (text, true),
+        }
+    }
+    text.push_str(rest);
+    (text, false)
+}
+
 /// 行ごとに、資格情報・メールアドレスらしい部分を伏せる。行をまたぐ値
 /// （PEMの秘密鍵、秘密らしい名前の、引用符が次の行まで閉じない値）は、
 /// 続きの行も伏せる。読み始めが秘密鍵の途中（`-----BEGIN`より前に
 /// `-----END`がある）なら、その`-----END`までを伏せる（v0.34.0の前の
 /// レビュー、PR #943）。伏せたかを行ごとに返す
+///
+/// 秘密鍵を先に`[REDACTED]`に置き換え、行を分けずに調べる。分けて調べると、
+/// 秘密鍵を含む値や`Authorization:`の残りが、名前と離れて残る（PR #946の
+/// レビュー）
 fn redact_lines(lines: &[String]) -> Vec<(String, bool)> {
-    let starts_inside_key = lines
+    let mut inside_key = lines
         .iter()
         .find_map(|line| {
             let end = PEM_END_RE.find(line).map(|m| m.start());
@@ -258,60 +284,34 @@ fn redact_lines(lines: &[String]) -> Vec<(String, bool)> {
             }
         })
         .unwrap_or(false);
-    let mut open = starts_inside_key.then_some(OpenSecret::Pem);
+    // 前の行から続く値の引用符。値の中の秘密鍵が終わっても、引用符が閉じる
+    // までは続く
+    let mut quote: Option<char> = None;
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        // 前の行から続く値を伏せ、残りを`rest`にする
-        let (head, rest) = match open.take() {
-            None => (String::new(), line.as_str()),
-            Some(OpenSecret::Pem) => match PEM_END_RE.find(line) {
-                Some(m) => (REDACTED.to_string(), &line[m.end()..]),
-                None => {
-                    open = Some(OpenSecret::Pem);
-                    out.push((REDACTED.to_string(), true));
-                    continue;
-                }
-            },
-            Some(OpenSecret::Quote(quote)) => match closing_quote(line, quote) {
-                Some(i) => (REDACTED.to_string(), &line[i..]),
-                None => {
-                    open = Some(OpenSecret::Quote(quote));
-                    out.push((REDACTED.to_string(), true));
-                    continue;
-                }
-            },
+        let (masked, key_continues) = mask_keys(line, inside_key);
+        inside_key = key_continues;
+        let has_key = masked != *line;
+        let Some(open) = quote else {
+            let (text, redacted) = redact_line(&masked);
+            quote = open_quote(&masked);
+            out.push((text, redacted || has_key || quote.is_some()));
+            continue;
         };
-        let continued = !head.is_empty();
-        // この行で始まって閉じない秘密鍵は、始まりから行の終わりまでを伏せる。
-        // 同じ行で閉じる秘密鍵は、その間を伏せる
-        let mut text = String::new();
-        let mut redacted = continued;
-        let mut remaining = rest;
-        while let Some(begin) = PEM_BEGIN_RE.find(remaining) {
-            let (before, _) = redact_line(&remaining[..begin.start()]);
-            text.push_str(&before);
-            text.push_str(REDACTED);
-            redacted = true;
-            match PEM_END_RE.find_at(remaining, begin.end()) {
-                Some(end) => remaining = &remaining[end.end()..],
-                None => {
-                    open = Some(OpenSecret::Pem);
-                    remaining = "";
-                    break;
-                }
-            }
-        }
-        if open.is_none() {
-            let (after, r) = redact_line(remaining);
-            redacted |= r;
-            if let Some(caps) = OPEN_SECRET_RE.captures(remaining) {
-                let quote = if caps.get(1).is_some() { '"' } else { '\'' };
-                open = Some(OpenSecret::Quote(quote));
-                redacted = true;
-            }
-            text.push_str(&after);
-        }
-        out.push((format!("{head}{text}"), redacted));
+        let Some(end) = closing_quote(&masked, open) else {
+            out.push((REDACTED.to_string(), true));
+            continue;
+        };
+        let rest = &masked[end..];
+        quote = open_quote(rest).or_else(|| open_quote(&masked));
+        // 前の値が閉じずに切れていて、この行が別の値の始まりのこともある。
+        // 行全体で見て秘密らしい値があれば、どちらとも決めずに行を伏せる
+        let text = if redact_line(&masked).1 || quote.is_some() {
+            REDACTED.to_string()
+        } else {
+            format!("{REDACTED}{}", redact_line(rest).0)
+        };
+        out.push((text, true));
     }
     out
 }
@@ -665,6 +665,34 @@ mod tests {
         assert_eq!(
             out.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
             [true, true, true, false, true, true]
+        );
+        // 秘密鍵の後ろに続く、同じ値・同じ見出しの残り（PR #946のレビュー）
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----MIIEvQIB-----END PRIVATE KEY-----";
+        check(
+            &format!("password=\"{KEY}hunter2\" ok"),
+            &["password=", " ok"],
+        );
+        check(
+            &format!("password=\"{KEY} hunter2\" ok"),
+            &["password=", " ok"],
+        );
+        check(
+            &format!("Authorization: {KEY} hunter2"),
+            &["Authorization:"],
+        );
+        check(&format!("Cookie: a={KEY}; b=hunter2"), &["Cookie:"]);
+        check(
+            "password=\"-----BEGIN PRIVATE KEY-----\nMIIEvQIB\n-----END PRIVATE KEY-----hunter2\nhunter2\" ok\nnext",
+            &["password=", " ok", "next"],
+        );
+        // 前の値が閉じずに切れて、次の行に別の値がある（PR #946のレビュー）
+        check(
+            "password=\"Zm9vYmFy\npassword=\"hunter2\"\nPHP Notice: next",
+            &["password=", "PHP Notice: next"],
+        );
+        check(
+            "password=\"Zm9vYmFy\npassword=\"MIIEvQIB\nhunter2\"\nPHP Notice: next",
+            &["PHP Notice: next"],
         );
         // ふつうの行は、今までどおり
         let log = "PHP Notice: the test passed\nStack trace: #0 {main}";

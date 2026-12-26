@@ -57,6 +57,14 @@ impl McpError {
     /// 監査ログに残すエラーの文。外部のサービスの応答の本文は、要求の中身を
     /// 含みうるので残さない（#910）
     pub(crate) fn audit_text(&self) -> String {
+        // JSONの値を型にできなかったエラーの文は、その値を含みうる（PR #946の
+        // レビュー）
+        if let McpError::Serialization(e) = self {
+            return format!(
+                "Serialization error: {:?} (details not recorded)",
+                e.classify()
+            );
+        }
         let text = self.to_string();
         let at = [RAW_BODY_NOTE, PARSE_ERROR_NOTE]
             .iter()

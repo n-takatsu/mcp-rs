@@ -1649,6 +1649,23 @@ mod tests {
         assert!(logged.contains("could not be parsed"), "{logged}");
         assert!(logged.contains("response body not recorded"), "{logged}");
         assert!(!logged.contains("secret"), "{logged}");
+        // カテゴリー・タグの項目と、設定の応答も同じ（PR #946のレビュー）
+        let error = terms::term_item::<types::WordPressCategory>(serde_json::json!({
+            "id": "secret"
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("secret"), "{error}");
+        assert!(!error.audit_text().contains("secret"));
+        let error = McpError::from(
+            serde_json::from_value::<types::WordPressSettings>(serde_json::json!({
+                "posts_per_page": "secret"
+            }))
+            .unwrap_err(),
+        );
+        assert!(error.to_string().contains("secret"), "{error}");
+        let logged = error.audit_text();
+        assert!(logged.contains("Serialization error"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
     }
 
     #[tokio::test]
