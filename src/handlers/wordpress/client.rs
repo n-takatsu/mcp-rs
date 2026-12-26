@@ -156,7 +156,8 @@ where
             e
         );
         McpError::ExternalApi(format!(
-            "WordPress processed the request, but its response could not be parsed: {}",
+            "WordPress processed the request, but its response could not be parsed{}{}",
+            crate::mcp::error::PARSE_ERROR_NOTE,
             e
         ))
     })
@@ -602,7 +603,8 @@ impl WordPressHandler {
                     e
                 );
                 McpError::ExternalApi(format!(
-                    "WordPress processed the request, but its response could not be parsed: {}",
+                    "WordPress processed the request, but its response could not be parsed{}{}",
+                    crate::mcp::error::PARSE_ERROR_NOTE,
                     e
                 ))
             })?;

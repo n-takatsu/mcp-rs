@@ -367,13 +367,19 @@ pub fn site_writes_warning(config: &PluginConfig) -> Option<String> {
 /// 後では、値の一部が残るため。PR #921のレビュー）。URLはhttp・httpsのものだけ
 fn server_info_text(initialized: &Value, secrets: &[String]) -> Option<String> {
     let info = initialized.get("serverInfo")?;
+    let printable = |text: &str| -> String { text.chars().filter(|c| !c.is_control()).collect() };
+    // 秘密の値も、制御文字を除いた形で照合する。除いた文字列だけを伏せると、
+    // 値に制御文字があるとき（`"begin\tvalue"`）に一致しない（PR #944のレビュー）。
+    // URLは、解析の前に元の形でも伏せる
+    let secrets: Vec<String> = secrets
+        .iter()
+        .flat_map(|secret| [secret.clone(), printable(secret)])
+        .filter(|secret| !secret.is_empty())
+        .collect();
     let field = |key: &str, max: usize| {
         info.get(key)
             .and_then(Value::as_str)
-            .map(|text| {
-                let text: String = text.chars().filter(|c| !c.is_control()).collect();
-                truncate(redact_secrets(&text, secrets).trim(), max)
-            })
+            .map(|text| truncate(redact_secrets(&printable(text), &secrets).trim(), max))
             .filter(|text| !text.is_empty())
     };
     let name = field("title", 80).or_else(|| field("name", 80))?;
@@ -384,10 +390,10 @@ fn server_info_text(initialized: &Value, secrets: &[String]) -> Option<String> {
     let website = info
         .get("websiteUrl")
         .and_then(Value::as_str)
-        .and_then(|url| url::Url::parse(redact_secrets(url, secrets).trim()).ok())
+        .and_then(|url| url::Url::parse(redact_secrets(url, &secrets).trim()).ok())
         .filter(|url| matches!(url.scheme(), "http" | "https"));
     if let Some(website) = website {
-        let website = redact_secrets(website.as_str(), secrets);
+        let website = redact_secrets(website.as_str(), &secrets);
         text.push_str(&format!(" ({})", truncate(&website, 200)));
     }
     Some(text)
@@ -2460,6 +2466,31 @@ password = \"secret\"
             text,
             format!("'{}***' *** (https://example.com/?key=***)", "n".repeat(70))
         );
+        // 秘密の値に制御文字があっても、除いた形で伏せる（PR #944のレビュー）
+        let text = server_info_text(
+            &json!({ "serverInfo": { "name": "begin\tprivate-value", "version": "begin\tprivate-value" } }),
+            &["begin\tprivate-value".to_string(), "\u{7}".to_string()],
+        )
+        .unwrap();
+        assert_eq!(text, "'***' ***");
+        // 制御文字を除いた値が、ほかの値の一部でも、残りを出さない（PR #946の
+        // レビュー）
+        let text = server_info_text(
+            &json!({ "serverInfo": { "name": "abcdefg" } }),
+            &["abc\t\tdef".to_string(), "abcdefg".to_string()],
+        )
+        .unwrap();
+        assert_eq!(text, "'***'");
+        // 一部だけが重なる値も、`*`だけの値がいくつあっても、1度だけ伏せる
+        let text = server_info_text(
+            &json!({ "serverInfo": { "name": "prefixXlonger" } }),
+            &["prefix\tX".to_string(), "Xlonger".to_string()],
+        )
+        .unwrap();
+        assert_eq!(text, "'***'");
+        let stars: Vec<String> = (0..20).map(|n| format!("*{}", "\t".repeat(n))).collect();
+        let text = server_info_text(&json!({ "serverInfo": { "name": "*" } }), &stars).unwrap();
+        assert_eq!(text, "'***'");
     }
 
     /// 未検証のプラグインを子プロセスで動かすときだけ注意する（#844）

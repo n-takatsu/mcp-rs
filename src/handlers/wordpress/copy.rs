@@ -159,7 +159,12 @@ impl Created {
         {
             return error;
         }
+        // 応答の値は監査ログに残らないので、作ったものはその前に書く（PR #946の
+        // レビュー）
         let mut text = error.to_string();
+        let response = crate::mcp::error::response_note_at(&text)
+            .map(|at| text.split_off(at))
+            .unwrap_or_default();
         if !self.terms.is_empty() {
             text.push_str(&format!(
                 ". Categories and tags created on '{to_name}' for this copy were kept: {}",
@@ -185,6 +190,7 @@ impl Created {
                 self.unconfirmed_media.len()
             ));
         }
+        text.push_str(&response);
         McpError::ExternalApi(text)
     }
 }
@@ -1667,6 +1673,26 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// 応答の値を監査ログから除いても、作ったものは残る（PR #946のレビュー）
+    #[test]
+    fn test_created_items_stay_in_the_audit_text() {
+        let created = Created {
+            terms: vec!["category 'News' (ID 3)".to_string()],
+            media: vec![50],
+            ..Default::default()
+        };
+        let bad_term = serde_json::json!({ "id": "private-value" });
+        let parse_error =
+            super::super::terms::term_item::<super::super::types::WordPressCategory>(bad_term)
+                .unwrap_err();
+        let error = created.error(parse_error, "production", &options());
+        assert!(error.to_string().contains("private-value"), "{error}");
+        let logged = error.audit_text();
+        assert!(logged.contains("category 'News' (ID 3)"), "{logged}");
+        assert!(logged.contains("IDs 50"), "{logged}");
+        assert!(!logged.contains("private-value"), "{logged}");
     }
 
     #[test]

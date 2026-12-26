@@ -733,10 +733,13 @@ impl TermFields<'_> {
     }
 }
 
-fn term_item<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, McpError> {
+pub(super) fn term_item<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<T, McpError> {
     serde_json::from_value(value).map_err(|e| {
         McpError::ExternalApi(format!(
-            "WordPress returned a term that cannot be read: {e}"
+            "WordPress returned a term that cannot be read{}{e}",
+            crate::mcp::error::PARSE_ERROR_NOTE
         ))
     })
 }

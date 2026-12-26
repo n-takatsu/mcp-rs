@@ -55,9 +55,9 @@ Manages the plugins ([[plugins]]) in the config file, and searches the MCP
 Registry for MCP servers to use as plugins.
 
   list     Shows each plugin: its name, whether it is enabled, its trust level
-           (official, community or unverified; for now every plugin is
-           unverified), how it runs (process, container or kubernetes) and
-           its image or command
+           (official, community or unverified; unverified unless the signed
+           trust list says otherwise), how it runs (process, container or
+           kubernetes) and its image or command
   enable   Sets enabled = true in the plugin's [[plugins]]
   disable  Sets enabled = false in the plugin's [[plugins]]
   remove   Removes the plugin's [[plugins]] (with [plugins.container] and the

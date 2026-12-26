@@ -1638,6 +1638,34 @@ mod tests {
         assert!(error
             .audit_text()
             .contains("Invalid post ID. (rest_post_invalid_id)"));
+
+        // 解析のエラーの文にある応答の値も残さない（PR #944のレビュー）
+        let error = client::parse_success_body::<crate::handlers::wordpress::types::WordPressPost>(
+            br#"{"id":"secret","status":"publish"}"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("secret"), "{error}");
+        let logged = error.audit_text();
+        assert!(logged.contains("could not be parsed"), "{logged}");
+        assert!(logged.contains("response body not recorded"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
+        // カテゴリー・タグの項目と、設定の応答も同じ（PR #946のレビュー）
+        let error = terms::term_item::<types::WordPressCategory>(serde_json::json!({
+            "id": "secret"
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("secret"), "{error}");
+        assert!(!error.audit_text().contains("secret"));
+        let error = McpError::from(
+            serde_json::from_value::<types::WordPressSettings>(serde_json::json!({
+                "posts_per_page": "secret"
+            }))
+            .unwrap_err(),
+        );
+        assert!(error.to_string().contains("secret"), "{error}");
+        let logged = error.audit_text();
+        assert!(logged.contains("Serialization error"), "{logged}");
+        assert!(!logged.contains("secret"), "{logged}");
     }
 
     #[tokio::test]

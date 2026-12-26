@@ -86,6 +86,12 @@ const LOADER_ENV_VARS: [&str; 7] = [
     "DYLD_FALLBACK_LIBRARY_PATH",
 ];
 
+/// 子プロセスに別のコードを読み込ませる環境変数か（[`LOADER_ENV_VARS`]）。
+/// 資格情報ストアからは渡さない（`env`に書けば未検証になる。PR #944のレビュー）
+pub(crate) fn is_loader_env_var(name: &str) -> bool {
+    LOADER_ENV_VARS.iter().any(|v| v.eq_ignore_ascii_case(name))
+}
+
 /// プラグインの信頼度
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -370,14 +376,12 @@ fn runs_digest(config: &PluginConfig) -> Option<String> {
             image_digest(&kubernetes.image)
         }
         (None, None) => {
-            if config
-                .env
-                .keys()
-                .any(|key| LOADER_ENV_VARS.iter().any(|v| v.eq_ignore_ascii_case(key)))
-            {
+            if config.env.keys().any(|key| is_loader_env_var(key)) {
                 return None;
             }
-            let command = Path::new(config.command.trim());
+            // 起動（`Command::new(&config.command)`）と同じパスで照合する。
+            // 前後の空白を除くと、別のファイルを照合しうる（PR #944のレビュー）
+            let command = Path::new(&config.command);
             command.is_absolute().then(|| program_digest(command))?
         }
     }
@@ -685,6 +689,11 @@ image = {image:?}
         let mut preload = process(&absolute);
         preload.env.insert("ld_preload".into(), "/tmp/x.so".into());
         assert!(listed_in(&list, &preload).is_none());
+        // 起動するのと同じパスで照合する（末尾の空白を除かない。PR #944の
+        // レビュー）。Windowsは、ファイル名の末尾の空白を除いて開くので、
+        // 同じファイルになる
+        #[cfg(unix)]
+        assert!(listed_in(&list, &process(&format!("{absolute} "))).is_none());
         // 中身が変わったら（大きさも変わる）、一覧に無いものになる
         std::fs::write(&program, b"changed official plugin").unwrap();
         assert!(listed_in(&list, &process(&absolute)).is_none());

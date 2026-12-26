@@ -56,8 +56,9 @@ Our project follows a detailed 0.01 increment versioning strategy to provide gra
 - **2つの版の差分**（#811）: `compare_revisions`
 - **まとめて置き換える**（#837）: `replace_in_posts`。既定は確かめるだけで、
   置き換えるときは、渡した記事（IDと版）を1回に50件まで置き換える。確かめた
-  後に変わった記事は飛ばす。確かめた記事だけを渡しているかは見分けないので、
-  渡す記事は呼ぶ側で選ぶ
+  後に変わった記事は飛ばす。ただし、版を確かめてから保存するまでの短い間
+  （別々の要求）に別の人が保存した変更は見分けられず、上書きすることがある。
+  確かめた記事だけを渡しているかは見分けないので、渡す記事は呼ぶ側で選ぶ
 - **画像の縮小とWebP**（#834）: `upload_media`の`max_width`・`max_height`・
   `convert_to`・`quality`
 - **サイトの間で写す**（#813）: `copy_post_between_sites`（サイトが2つ以上の

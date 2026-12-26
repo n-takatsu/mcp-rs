@@ -45,11 +45,27 @@ static DEFINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// `passed`・`bypass`は含まない）。引用符で囲んだ値は、空白を含めて全体を
 /// 伏せる
 static KEY_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"(?i)({SECRET_NAME})({QUOTED}|[^\s'",;&)]+)"#)).expect("valid regex")
+});
+
+/// 秘密らしい名前と、値の前の`=`・`=>`・`:`まで
+const SECRET_NAME: &str = r#"(?:^|[^a-z0-9_])[a-z0-9_\-]*(?:password|passwd|pwd|secret|token|api_?key|auth_?key|access_?key|private_?key|_pass|nonce|salt|cookie|authorization|session_?id)[a-z0-9_\-]*['"\]]*\s*(?:=>|=|:)\s*"#;
+
+/// 秘密らしい名前の、引用符で始まって行の終わりまで閉じない値。値は次の
+/// 行に続く（複数行の秘密鍵等。v0.34.0の前のレビュー、PR #943）。
+/// 2つ目のグループは、開いた引用符
+static OPEN_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?i)((?:^|[^a-z0-9_])[a-z0-9_\-]*(?:password|passwd|pwd|secret|token|api_?key|auth_?key|access_?key|private_?key|_pass|nonce|salt|cookie|authorization|session_?id)[a-z0-9_\-]*['"\]]*\s*(?:=>|=|:)\s*)({QUOTED}|[^\s'",;&)]+)"#
+        r#"(?i)(?:{SECRET_NAME})(?:(")(?:[^"\\]|\\.)*\\?|(')(?:[^'\\]|\\.)*\\?)$"#
     ))
     .expect("valid regex")
 });
+
+/// PEMの秘密鍵の始まりと終わり（`-----BEGIN RSA PRIVATE KEY-----`等）
+static PEM_BEGIN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("valid regex"));
+static PEM_END_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("valid regex"));
 
 /// `Authorization:`・`Proxy-Authorization:`の見出し。`Basic`の短い値や、
 /// `Digest`の`response=`等が残らないよう、行の終わりまで伏せる
@@ -201,27 +217,139 @@ pub(super) fn redact_line(line: &str) -> (String, bool) {
     (text, redacted)
 }
 
+/// 行の中の、エスケープされていない最初の`quote`の位置
+fn closing_quote(line: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == quote {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// 秘密らしい名前の、行の終わりまで閉じない値の、開いた引用符
+fn open_quote(line: &str) -> Option<char> {
+    let caps = OPEN_SECRET_RE.captures(line)?;
+    Some(if caps.get(1).is_some() { '"' } else { '\'' })
+}
+
+/// 行の中のPEMの秘密鍵を`[REDACTED]`に置き換える。`inside_key`は、前の行から
+/// 秘密鍵が続いているか。2つ目は、秘密鍵が次の行へ続くか
+fn mask_keys(line: &str, inside_key: bool) -> (String, bool) {
+    let mut text = String::new();
+    let mut rest = line;
+    if inside_key {
+        text.push_str(REDACTED);
+        match PEM_END_RE.find(rest) {
+            Some(end) => rest = &rest[end.end()..],
+            None => return (text, true),
+        }
+    }
+    while let Some(begin) = PEM_BEGIN_RE.find(rest) {
+        text.push_str(&rest[..begin.start()]);
+        text.push_str(REDACTED);
+        match PEM_END_RE.find_at(rest, begin.end()) {
+            Some(end) => rest = &rest[end.end()..],
+            None => return (text, true),
+        }
+    }
+    text.push_str(rest);
+    (text, false)
+}
+
+/// 行ごとに、資格情報・メールアドレスらしい部分を伏せる。行をまたぐ値
+/// （PEMの秘密鍵、秘密らしい名前の、引用符が次の行まで閉じない値）は、
+/// 続きの行も伏せる。読み始めが秘密鍵の途中（`-----BEGIN`より前に
+/// `-----END`がある）なら、その`-----END`までを伏せる（v0.34.0の前の
+/// レビュー、PR #943）。伏せたかを行ごとに返す
+///
+/// 秘密鍵を先に`[REDACTED]`に置き換え、行を分けずに調べる。分けて調べると、
+/// 秘密鍵を含む値や`Authorization:`の残りが、名前と離れて残る（PR #946の
+/// レビュー）
+fn redact_lines(lines: &[String]) -> Vec<(String, bool)> {
+    let mut inside_key = lines
+        .iter()
+        .find_map(|line| {
+            let end = PEM_END_RE.find(line).map(|m| m.start());
+            let begin = PEM_BEGIN_RE.find(line).map(|m| m.start());
+            match (begin, end) {
+                (None, None) => None,
+                (Some(begin), Some(end)) => Some(end < begin),
+                (begin, _) => Some(begin.is_none()),
+            }
+        })
+        .unwrap_or(false);
+    // 前の行から続く値の引用符。値の中の秘密鍵が終わっても、引用符が閉じる
+    // までは続く
+    let mut quote: Option<char> = None;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let (masked, key_continues) = mask_keys(line, inside_key);
+        inside_key = key_continues;
+        let has_key = masked != *line;
+        let Some(open) = quote else {
+            let (text, redacted) = redact_line(&masked);
+            quote = open_quote(&masked);
+            out.push((text, redacted || has_key || quote.is_some()));
+            continue;
+        };
+        let Some(end) = closing_quote(&masked, open) else {
+            out.push((REDACTED.to_string(), true));
+            continue;
+        };
+        let rest = &masked[end..];
+        quote = open_quote(rest).or_else(|| open_quote(&masked));
+        // 前の値が閉じずに切れていて、この行が別の値の始まりのこともある。
+        // 行全体で見て秘密らしい値があれば、どちらとも決めずに行を伏せる
+        let text = if redact_line(&masked).1 || quote.is_some() {
+            REDACTED.to_string()
+        } else {
+            format!("{REDACTED}{}", redact_line(rest).0)
+        };
+        out.push((text, true));
+    }
+    out
+}
+
+/// 読むためにファイルを開く。Unixでは`O_NONBLOCK`で開く（FIFOを開くと、
+/// 書く側が来るまで止まり、スレッドを占め続ける。PR #925・#943のレビュー）。
+/// ふつうのファイルの読み書きは、`O_NONBLOCK`の影響を受けない
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 /// ファイルの末尾（`MAX_READ_BYTES`まで）の行。行の途中から読んだときは、
 /// 最初の切れた行を除く（読み始めの直前が改行なら、最初の行は欠けていない）。
 /// ファイルが無ければ`None`
 fn read_tail(path: &Path) -> std::io::Result<Option<(Vec<String>, u64)>> {
-    // ふつうのファイルでなければ（FIFO等）、開かない。開くと、書く側が
-    // 来るまで止まり、スレッドを占め続ける（PR #925のレビュー）
-    match std::fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "not a regular file",
-            ));
-        }
-        _ => {}
-    }
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match open_without_waiting(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let size = file.metadata()?.len();
+    // ふつうのファイルでなければ（FIFO・フォルダ等）、読まない。開いた後の
+    // ものを確かめる（確かめてから開くと、その間に置き換えられる。v0.34.0の
+    // 前のレビュー、PR #943）
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let size = meta.len();
     let start = size.saturating_sub(MAX_READ_BYTES);
     // 途中から読むときは、直前の1バイトも読み、改行かを見る
     let before = u64::from(start > 0);
@@ -297,9 +425,8 @@ impl WordPressHandler {
         // 伏せてから絞り込む（伏せる前の値で絞ると、一致するかどうかで
         // 伏せた値を当てられる）。切るのは伏せた後（切ると、値の終わりの
         // 引用符が無くなり、伏せられなくなる）
-        let matching: Vec<(String, bool)> = all
-            .iter()
-            .map(|line| redact_line(line))
+        let matching: Vec<(String, bool)> = redact_lines(&all)
+            .into_iter()
             .filter(|(line, _)| {
                 contains
                     .as_deref()
@@ -476,6 +603,126 @@ mod tests {
             assert!(!redacted, "{line} -> {text}");
             assert_eq!(text, line);
         }
+    }
+
+    fn lines_of(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// 行をまたぐ秘密の値は、続きの行も伏せる（v0.34.0の前のレビュー、PR #943）
+    #[test]
+    fn test_redact_lines() {
+        let secrets = ["MIIEvQIB", "AoGBALx", "Zm9vYmFy", "hunter2"];
+        let check = |log: &str, kept: &[&str]| {
+            let out = redact_lines(&lines_of(log));
+            let text = out
+                .iter()
+                .map(|(line, _)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for secret in secrets {
+                assert!(!text.contains(secret), "{log}\n->\n{text}");
+            }
+            for keep in kept {
+                assert!(text.contains(keep), "{keep}: {log}\n->\n{text}");
+            }
+            out
+        };
+
+        // PEMの秘密鍵。名前が無くても、引用符が無くても伏せる
+        let out = check(
+            "PHP Notice: key is -----BEGIN PRIVATE KEY-----\nMIIEvQIB\nAoGBALx\n-----END PRIVATE KEY----- after\nPHP Notice: next",
+            &["PHP Notice: key is", "after", "PHP Notice: next"],
+        );
+        assert_eq!(
+            out.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
+            [true, true, true, true, false]
+        );
+        // 同じ行で閉じる秘密鍵（JSONの`\n`等）
+        check(
+            r"config: -----BEGIN RSA PRIVATE KEY-----\nMIIEvQIB\n-----END RSA PRIVATE KEY----- ok",
+            &["config:", " ok"],
+        );
+        // 秘密らしい名前の、引用符が次の行まで閉じない値
+        let out = check(
+            "private_key=\"Zm9vYmFy\nAoGBALx\nMIIEvQIB\" user=bob\nPHP Notice: next",
+            &["private_key=", "user=bob", "PHP Notice: next"],
+        );
+        assert_eq!(
+            out.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
+        // エスケープした引用符では閉じない
+        check(
+            "'password' => 'ab\\'\nhunter2' ]\nok",
+            &["'password' =>", "ok"],
+        );
+        // 読み始めが秘密鍵の途中
+        let out = check(
+            "AoGBALx\nMIIEvQIB\n-----END PRIVATE KEY-----\nPHP Notice: next\n-----BEGIN PRIVATE KEY-----\nZm9vYmFy",
+            &["PHP Notice: next"],
+        );
+        assert_eq!(
+            out.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
+            [true, true, true, false, true, true]
+        );
+        // 秘密鍵の後ろに続く、同じ値・同じ見出しの残り（PR #946のレビュー）
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----MIIEvQIB-----END PRIVATE KEY-----";
+        check(
+            &format!("password=\"{KEY}hunter2\" ok"),
+            &["password=", " ok"],
+        );
+        check(
+            &format!("password=\"{KEY} hunter2\" ok"),
+            &["password=", " ok"],
+        );
+        check(
+            &format!("Authorization: {KEY} hunter2"),
+            &["Authorization:"],
+        );
+        check(&format!("Cookie: a={KEY}; b=hunter2"), &["Cookie:"]);
+        check(
+            "password=\"-----BEGIN PRIVATE KEY-----\nMIIEvQIB\n-----END PRIVATE KEY-----hunter2\nhunter2\" ok\nnext",
+            &["password=", " ok", "next"],
+        );
+        // 前の値が閉じずに切れて、次の行に別の値がある（PR #946のレビュー）
+        check(
+            "password=\"Zm9vYmFy\npassword=\"hunter2\"\nPHP Notice: next",
+            &["password=", "PHP Notice: next"],
+        );
+        check(
+            "password=\"Zm9vYmFy\npassword=\"MIIEvQIB\nhunter2\"\nPHP Notice: next",
+            &["PHP Notice: next"],
+        );
+        // ふつうの行は、今までどおり
+        let log = "PHP Notice: the test passed\nStack trace: #0 {main}";
+        assert_eq!(
+            redact_lines(&lines_of(log)),
+            lines_of(log)
+                .into_iter()
+                .map(|line| (line, false))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// FIFOは、開くところで止まらずに断る（v0.34.0の前のレビュー、PR #943）
+    #[cfg(unix)]
+    #[test]
+    fn test_read_tail_refuses_a_fifo_without_waiting() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.log");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name`は、NULで終わる正しいパス
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(read_tail(&path).map(|_| ()));
+        });
+        let result = wait
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("read_tail waited on the FIFO");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

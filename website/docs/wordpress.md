@@ -491,7 +491,7 @@ An image in a paragraph of its own is linked to the media library when its URL i
 `replace_in_posts` replaces a text in the content of many posts or pages at once, such as an old URL, a product name or an affiliate link (v0.33.0 and later). It works in two steps:
 
 1. **Dry run** (the default, `apply` false): nothing is changed. It reads the posts with their editable source and returns the ones whose content contains `find`, with up to three places each (the text around them, as `[old → new]`), a `plan`, and `targets` (each post's ID and version). Show the places to the user
-2. **Apply** (`apply` true): pass the same `find`, `replace`, `case_sensitive` and `post_type`, the `plan`, and the `targets` (remove the posts that should not be changed). Only those posts are changed. A post that was changed after the dry run (its version differs) is skipped and listed, as is a post that could not be read or saved
+2. **Apply** (`apply` true): pass the same `find`, `replace`, `case_sensitive` and `post_type`, the `plan`, and the `targets` (remove the posts that should not be changed). Only those posts are changed. A post that was changed after the dry run (its version differs) is skipped and listed, as is a post that could not be read or saved. mcp-rs reads the version just before saving, in a separate request: a change saved by someone else in between is not noticed, and is overwritten
 
 ```json
 {

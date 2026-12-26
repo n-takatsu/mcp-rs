@@ -223,7 +223,7 @@ pub fn definitions(settings: &Settings) -> Vec<Value> {
                 },
                 "required": ["redirect_id"]
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
         }),
     ]
 }
@@ -602,8 +602,10 @@ impl Tool<'_> {
     /// path of a full URL of the site. `None` for another site, and for a full
     /// URL when the site's address cannot be read.
     fn local_path(&mut self, url: &str) -> Option<String> {
+        // `#`から後ろは、ブラウザーが送らない（完全なURLと同じく除く。PR #944の
+        // レビュー）
         if url.starts_with('/') && !url.starts_with("//") {
-            return Some(url.to_string());
+            return Some(url.split('#').next().unwrap_or_default().to_string());
         }
         let (host, path) = split_full_url(url)?;
         match self.site_host() {
@@ -1355,6 +1357,11 @@ mod tests {
                 "target must be",
             ),
             (json!({ "source": "/Old", "target": "/old/" }), "to itself"),
+            // `#`から後ろは送られない（PR #944のレビュー）
+            (
+                json!({ "source": "/old/", "target": "/old/#top" }),
+                "to itself",
+            ),
             (
                 json!({ "source": "/old/", "target": "/new/", "code": 404 }),
                 "code must be",
