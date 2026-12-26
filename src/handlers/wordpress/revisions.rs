@@ -248,7 +248,7 @@ pub(super) fn compare_versions_text(
         text.push_str(&shown);
         if let Some((shown_lines, total_lines)) = truncated {
             text.push_str(&format!(
-                "\n[Diff truncated: showed {shown_lines} of {total_lines} lines (limit {DIFF_MAX_LINES} lines or {DIFF_MAX_BYTES} bytes). Read the full versions with get_revision and get_post.]"
+                "\n[Diff truncated: showed {shown_lines} of {total_lines} lines (limit {DIFF_MAX_LINES} lines or {DIFF_MAX_BYTES} bytes). Read the full versions with get_revisions (revision_id) and get_post.]"
             ));
         }
     }
@@ -489,7 +489,7 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "get_revision",
+            "get_revisions",
             serde_json::json!({"post_id": 7, "revision_id": 11}),
         )
         .await
@@ -501,7 +501,7 @@ mod tests {
 
         let result = call_tool_with(
             &handler,
-            "get_revision",
+            "get_revisions",
             serde_json::json!({"post_id": 7, "revision_id": 11, "format": "text"}),
         )
         .await
@@ -582,7 +582,7 @@ mod tests {
         );
         let result = call_tool_with(
             &handler,
-            "get_revision",
+            "get_revisions",
             serde_json::json!({"post_id": 7, "revision_id": 11}),
         )
         .await
@@ -624,7 +624,7 @@ mod tests {
             let handler = handler_for_local_server(base);
             let result = call_tool_with(
                 &handler,
-                "get_revision",
+                "get_revisions",
                 serde_json::json!({"post_id": 7, "revision_id": 11, "format": "raw"}),
             )
             .await
@@ -730,10 +730,21 @@ mod tests {
                 serde_json::json!({"post_id": 7, "post_type": "attachment"}),
                 "post_type 'attachment' is not allowed",
             ),
+            // 前の版の名前（#926）は、前の版で必須だった引数が無ければ断る
             (
                 "get_revision",
                 serde_json::json!({"post_id": 7}),
                 "Missing revision_id",
+            ),
+            (
+                "compare_revisions",
+                serde_json::json!({"post_id": 7, "revision_id": 3}),
+                "Missing from_revision_id",
+            ),
+            (
+                "get_revisions",
+                serde_json::json!({"post_id": 7, "revision_id": 3, "from_revision_id": 2}),
+                "revision_id and from_revision_id cannot be used together",
             ),
             (
                 "restore_revision",
@@ -797,7 +808,7 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "compare_revisions",
+            "get_revisions",
             serde_json::json!({"post_id": 7, "from_revision_id": 11}),
         )
         .await
@@ -838,7 +849,7 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "compare_revisions",
+            "get_revisions",
             serde_json::json!({"post_id": 7, "from_revision_id": 11, "to_revision_id": 12}),
         )
         .await
@@ -866,7 +877,7 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "compare_revisions",
+            "get_revisions",
             serde_json::json!({"post_id": 7, "from_revision_id": 11, "to_revision_id": 12}),
         )
         .await
@@ -923,7 +934,7 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = call_tool_with(
             &handler,
-            "compare_revisions",
+            "get_revisions",
             serde_json::json!({"post_id": 7, "from_revision_id": 11}),
         )
         .await;
@@ -981,7 +992,7 @@ mod tests {
         let text = compare_versions_text("post", 7, &old, &new);
         assert!(
             text.ends_with(&format!(
-                "[Diff truncated: showed {DIFF_MAX_LINES} of {} lines (limit {DIFF_MAX_LINES} lines or {DIFF_MAX_BYTES} bytes). Read the full versions with get_revision and get_post.]",
+                "[Diff truncated: showed {DIFF_MAX_LINES} of {} lines (limit {DIFF_MAX_LINES} lines or {DIFF_MAX_BYTES} bytes). Read the full versions with get_revisions (revision_id) and get_post.]",
                 DIFF_MAX_LINES * 2 + 3
             )),
             "{}",

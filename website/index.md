@@ -43,7 +43,7 @@ MCP-RS is a Model Context Protocol (MCP) server written in Rust. MCP clients suc
 
 See [Security](docs/security/) for the settings.
 
-## 🎯 WordPress MCP Tools (56 tools available, 57 with more than one site)
+## 🎯 WordPress MCP Tools (37 tools available, 38 with more than one site)
 
 **📝 Content Management:**
 
@@ -93,13 +93,24 @@ See [Database Integration](docs/database/) for the settings.
 
 ## Current Status
 
-## ✅ Recently Completed (v0.33.0)
+## ✅ Recently Completed (v0.34.0)
 
-More for WordPress. Two things to check before updating: a plugin whose `env` has a `${...}` value no longer starts (move API keys to the OS credential store), and WordPress tools that did the same thing were merged (the old names still work in v0.33.0 and will be removed in the next version). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.33.0) before updating.
+Plugins. Check three things before updating: a plugin that mcp-rs cannot verify can now only read your sites, unless you write `allow_site_writes = true` in its `[[plugins]]` or run it as an official plugin; the 16 WordPress tool names that v0.33.0 stopped listing no longer work; and more WordPress tools were merged, from 57 to 37 (the names of v0.33.0 still work in v0.34.0 and will be removed in the next version). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.34.0) before updating.
+
+- **🔌 Plugins for WordPress plugins**: Redirects of [Redirection](docs/plugins/#the-redirection-plugin), custom fields of [ACF](docs/plugins/#the-acf-plugin), and products, prices and stock of [WooCommerce](docs/plugins/#the-woocommerce-plugin), without giving the plugin your WordPress password
+- **📣 Mastodon**: A [plugin](docs/plugins/#the-mastodon-plugin) that drafts, posts and schedules the announcement of an article, and reads the reactions
+- **🛡️ Trust levels**: Plugins are official, community or unverified, decided from a list signed with the mcp-rs key. Each release has the plugins of this repository, built for Windows, macOS (Apple silicon) and Linux, and the signed list. See [Trust levels](docs/plugins/#trust-levels)
+- **🔗 Links to other sites**: `check_external_links` reports the broken and redirected links in the published posts
+- **🧪 Trying a theme change first**: Register a disposable WordPress on your machine over `http://`, and read its PHP errors with `get_debug_log`
+- **🔧 Fixes**: Long bulk changes over HTTP stop before the time limit and return what they did, a security update of `ammonia`, and fixes from the reviews of the changes since v0.32.0
+
+## ✅ v0.33.0
+
+More for WordPress. Two things to check before updating: a plugin whose `env` has a `${...}` value no longer starts (move API keys to the OS credential store), and WordPress tools that did the same thing were merged (the old names still work in v0.33.0 and are removed in v0.34.0). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.33.0) before updating.
 
 - **✍️ Writing and editing**: Write the body in Markdown (`content_format`), change one block of a post, compare two versions, replace a text in many posts after a dry run, shrink images and convert them to WebP, and copy a post to another registered site. See [WordPress](docs/wordpress/)
 - **🔍 Before and after publishing**: Preview URLs, the title and image that social media will show, headings, broken internal links and images without alt text, and the page speed from Google PageSpeed Insights
-- **🧰 Running a site**: Sort many comments at once, read Site Health, find media that no post uses, search the site, and work with menus, reusable blocks and block patterns
+- **🧰 Running a site**: Sort many comments at once, read Site Health, list media that no post seems to use (candidates to check before deleting), search the site, and work with menus, reusable blocks and block patterns
 - **🧩 WordPress plugins**: Use the abilities (WordPress 6.9 and later) and the REST APIs that WordPress plugins add. Abilities that change data and REST namespaces work only when you allow them in the config
 - **🔌 APIs of other sites for mcp-rs plugins**: `api_sites` lets a plugin use an API such as microCMS without getting its key, and the repository has a [microCMS plugin](docs/plugins/#the-microcms-plugin) to build and use
 - **🔧 Fixes**: The reason a plugin stopped is shown in `mcp_rs_status`, a security update of `serde_json`, and fixes from the review of the changes since v0.32.0

@@ -380,6 +380,9 @@ fn encode(
 /// 拡張子を変える（無ければ足す）
 fn with_extension(filename: &str, extension: &str) -> String {
     let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    // 拡張子が長くなっても、ファイル名の長さの上限に収める（#910）
+    let room = super::upload::MAX_UPLOAD_FILENAME_CHARS - extension.chars().count() - 1;
+    let stem: String = stem.chars().take(room).collect();
     format!("{stem}.{extension}")
 }
 
@@ -918,6 +921,15 @@ mod tests {
 
     #[test]
     fn test_with_extension() {
+        // 上限の255文字を超えない（#910）
+        let long = with_extension(&format!("{}.jpg", "あ".repeat(251)), "webp");
+        assert_eq!(long.chars().count(), 255);
+        assert!(long.ends_with("あ.webp"));
+        let stem = "a".repeat(250);
+        assert_eq!(
+            with_extension(&format!("{stem}.jpg"), "webp"),
+            format!("{stem}.webp")
+        );
         assert_eq!(with_extension("photo.JPG", "webp"), "photo.webp");
         assert_eq!(with_extension("a.b.png", "webp"), "a.b.webp");
         assert_eq!(with_extension("noext", "webp"), "noext.webp");

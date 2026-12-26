@@ -73,7 +73,7 @@ pub(super) fn terms_arg(
     for (taxonomy, ids) in object {
         if !is_slug(taxonomy) || RESERVED_POST_FIELDS.contains(&taxonomy.as_str()) {
             return Err(invalid(format!(
-                "terms: '{}' is not a taxonomy (use the rest_base from get_taxonomies)",
+                "terms: '{}' is not a taxonomy (use the rest_base from get_site_info with type 'taxonomies')",
                 truncate_chars_with_ellipsis(taxonomy, MAX_ECHOED_INPUT_CHARS)
             )));
         }
@@ -390,8 +390,7 @@ impl WordPressHandler {
         if missing.is_empty() {
             return Ok(());
         }
-        // `get_terms`は`/wp/v2`の一覧だけを読む。古い`get_categories`等では
-        // なく、`get_terms`と`taxonomy`を案内する（#909）
+        // `get_terms`は`/wp/v2`の一覧だけを読む（#909）
         let see = if outside_wp_v2 {
             format!("The terms are listed at /wp-json/{namespace}/{rest_base}")
         } else {
@@ -495,7 +494,7 @@ impl WordPressHandler {
             .map(|(_, base, hierarchical)| (*base, *hierarchical))
             .ok_or_else(|| {
                 McpError::InvalidParams(format!(
-                    "taxonomy '{taxonomy}' was not found under /wp/v2 of the site's REST API (see get_taxonomies)"
+                    "taxonomy '{taxonomy}' was not found under /wp/v2 of the site's REST API (see get_site_info with type 'taxonomies')"
                 ))
             })?;
         // 項目を作る・変える・消す先の経路は、そのタクソノミーだけのものに
@@ -734,10 +733,13 @@ impl TermFields<'_> {
     }
 }
 
-fn term_item<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, McpError> {
+pub(super) fn term_item<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<T, McpError> {
     serde_json::from_value(value).map_err(|e| {
         McpError::ExternalApi(format!(
-            "WordPress returned a term that cannot be read: {e}"
+            "WordPress returned a term that cannot be read{}{e}",
+            crate::mcp::error::PARSE_ERROR_NOTE
         ))
     })
 }
@@ -1211,9 +1213,13 @@ mod tests {
         )])
         .await;
         let handler = handler_for_local_server(base);
-        let result = call_tool_with(&handler, "get_post_types", serde_json::json!({}))
-            .await
-            .unwrap();
+        let result = call_tool_with(
+            &handler,
+            "get_site_info",
+            serde_json::json!({"type": "post_types"}),
+        )
+        .await
+        .unwrap();
         let text = tool_text(&result);
         assert!(
             text.contains("post (Posts): usable; taxonomies: category, post_tag"),
@@ -1445,8 +1451,8 @@ mod tests {
                 serde_json::json!({"title": "t", "content": "c", "categories": ["3"]}),
             ),
             (
-                "create_post_with_embeds",
-                serde_json::json!({"title": "t", "content": "c", "tags": 7}),
+                "create_post",
+                serde_json::json!({"title": "t", "content": "c", "youtube_urls": ["https://youtu.be/dQw4w9WgXcQ"], "tags": 7}),
             ),
         ] {
             let result = call_tool_with(&handler, tool, args.clone()).await;
@@ -1549,8 +1555,8 @@ mod tests {
                 "categories: post type 'page' has no categories taxonomy",
             ),
             (
-                "create_post_with_embeds",
-                serde_json::json!({"title": "t", "content": "c", "post_type": "page", "tags": [3]}),
+                "create_post",
+                serde_json::json!({"title": "t", "content": "c", "youtube_urls": ["https://youtu.be/dQw4w9WgXcQ"], "post_type": "page", "tags": [3]}),
                 "tags: post type 'page' has no tags taxonomy",
             ),
         ] {
@@ -1766,8 +1772,8 @@ mod tests {
                 "Updated term ID 9 in menus to 'main'",
             ),
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "product_cat", "term_id": 7, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "product_cat", "id": 7, "force": true}),
                 "DELETE /wp-json/wp/v2/product_cat/7?force=true",
                 "Deleted term ID 7 from product_cat (force: true)",
             ),
@@ -1843,9 +1849,9 @@ mod tests {
                 "Missing term_id",
             ),
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "category", "term_id": 0}),
-                "term_id",
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "category", "id": 0}),
+                "id must be a positive integer",
             ),
             (
                 "create_term",
@@ -1854,19 +1860,19 @@ mod tests {
             ),
             // 経路がそのタクソノミーだけのものでなければ、書き換えない
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "shared_a", "term_id": 1, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "shared_a", "id": 1, "force": true}),
                 "/wp/v2/shared, which is not its own",
             ),
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "people", "term_id": 1, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "people", "id": 1, "force": true}),
                 "/wp/v2/users, which is not its own",
             ),
             // 投稿タイプと同じ経路では、項目のつもりで投稿を消してしまう
             (
-                "delete_term",
-                serde_json::json!({"taxonomy": "genre", "term_id": 1, "force": true}),
+                "delete_item",
+                serde_json::json!({"type": "term", "taxonomy": "genre", "id": 1, "force": true}),
                 "/wp/v2/books, which is not its own",
             ),
         ] {
@@ -1898,62 +1904,5 @@ mod tests {
             tool_text(&result),
             "Found 2 terms in categories:\nID 5: ニュース (slug: ニ, parent: 0, posts: 2) - お知らせ\nID 6: b (slug: b, parent: 5, posts: 0)"
         );
-    }
-
-    /// 前の版の名前は、決まったタクソノミーで、今のツールとして動く。渡した
-    /// `taxonomy`で、ほかのタクソノミーを変えさせない
-    #[tokio::test]
-    async fn test_previous_term_tool_names_keep_their_taxonomy() {
-        let (base, captured) = spawn_routing_capturing_server(vec![
-            ("/wp-json/wp/v2/categories", term_json(5, "c")),
-            ("/wp-json/wp/v2/tags", term_json(6, "t")),
-        ])
-        .await;
-        let handler = handler_for_local_server(base);
-        for (tool, args, expected_request, note) in [
-            (
-                "create_tag",
-                serde_json::json!({"name": "t", "taxonomy": "category", "parent": 3}),
-                "POST /wp-json/wp/v2/tags",
-                "Use create_term instead, with taxonomy 'post_tag'",
-            ),
-            (
-                "update_category",
-                serde_json::json!({"category_id": 5, "name": "c"}),
-                "PUT /wp-json/wp/v2/categories/5",
-                "Use update_term instead, with taxonomy 'category' and term_id in place of category_id",
-            ),
-            (
-                "delete_tag",
-                serde_json::json!({"tag_id": 6, "force": true, "term_id": 99}),
-                "DELETE /wp-json/wp/v2/tags/6?force=true",
-                "Use delete_term instead, with taxonomy 'post_tag' and term_id in place of tag_id",
-            ),
-        ] {
-            captured.lock().await.clear();
-            let result = call_tool_with(&handler, tool, args).await.unwrap();
-            let text = tool_text(&result);
-            assert!(
-                text.ends_with(&format!(
-                    "Note: the tool {tool} will be removed in the next version of mcp-rs. {note}"
-                )),
-                "{text}"
-            );
-            assert_eq!(captured.lock().await.last().unwrap().0, expected_request);
-        }
-        // 前の版のcreate_tagは、親を受け付けなかった
-        captured.lock().await.clear();
-        call_tool_with(
-            &handler,
-            "create_tag",
-            serde_json::json!({"name": "t", "parent": 3}),
-        )
-        .await
-        .unwrap();
-        let sent: serde_json::Value =
-            serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
-        assert_eq!(sent, serde_json::json!({"name": "t"}));
-        assert_eq!(current_tool_name("get_categories"), Some("get_terms"));
-        assert_eq!(current_tool_name("get_tags"), Some("get_terms"));
     }
 }

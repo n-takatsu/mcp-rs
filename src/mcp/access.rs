@@ -50,7 +50,7 @@ impl ToolPattern {
 }
 
 /// `*`だけを特別に扱う、単純なワイルドカードの照合
-fn glob_match(pattern: &str, name: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, name: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
         return pattern == name;
@@ -117,6 +117,17 @@ impl ToolAccess {
         match self {
             Self::All => true,
             Self::Only(sets) => sets.iter().any(|set| set.matches(tool)),
+        }
+    }
+
+    /// `name`という名前を許しているか（#914）。なくしたツール等、定義の無い
+    /// 名前に使う。印が分からないので、`@read_only`では許さない
+    pub(crate) fn allows_name(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(sets) => sets.iter().flat_map(|set| &set.0).any(
+                |pattern| matches!(pattern, ToolPattern::Name(item) if glob_match(item, name)),
+            ),
         }
     }
 }

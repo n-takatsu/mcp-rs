@@ -7,6 +7,340 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-26
+
+### Added
+
+- リリースに、`plugins/`の下の5つのプラグイン（microCMS・Mastodon・
+  Redirection・ACF・WooCommerce）の実行ファイル（Windows・macOS・Linux）と、
+  それらを公式とする信頼の一覧（`plugin-trust.json`と署名
+  `plugin-trust.json.sig`）を付ける（#844）。一覧を`~/.config/mcp-rs`に置き、
+  リリースの実行ファイルのパスを`command`に書くと、プラグインは公式になる
+  - 一覧は、リリースに付けるファイルの中の実行ファイルのsha256から作り、
+    mcp-rsの鍵（Ed25519）で署名する。署名の後、本体に埋めた公開鍵で確かめる
+  - 鍵は、v*.*.*のタグからだけ使えるGitHubの環境に置く
+- プラグインの信頼度を、mcp-rsの鍵で署名した信頼の一覧から決める仕組みを
+  足した（#844）。一覧（`~/.config/mcp-rs/plugin-trust.json`）と署名
+  （`plugin-trust.json.sig`、Ed25519）を確かめ、動かすもののsha256の
+  ダイジェストが一覧にあれば、一覧の信頼度（公式・コミュニティ）にする
+  - コンテナ・Kubernetesはダイジェストで固定したイメージ、子プロセスは
+    パスで書いた実行ファイルのダイジェストで決める。タグだけのイメージ、
+    `PATH`から探すコマンド、パスで書いた`docker_command`・`kubectl_command`、
+    `env`の`LD_PRELOAD`等は未検証のまま。子プロセスで動かすプラグインには、
+    `LD_PRELOAD`等を資格情報ストア（`plugin keyring`）からは渡さない
+    （`env`に書く）
+  - 公式のプラグインと、審査で許したコミュニティのプラグインは、
+    `allow_site_writes`無しにサイトへ書き込める
+  - 一覧が使えない（署名が合わない、署名の後に変えた等）ときは、すべてを
+    未検証とし、`mcp-rs check`とログで理由を出す
+  - 一覧を置かなければ、今までどおりすべてのプラグインが未検証
+- WordPressのプラグインWooCommerceの商品・価格・在庫を読み書きするプラグインを
+  足した（#789の3つ目。`plugins/woocommerce`、本体とは別のパッケージ）。
+  `wordpress_sites`の仕組みで、本体に登録したサイトをパスワードを持たずに使う
+  （WooCommerceのREST APIの鍵は要らない）
+  - `get_products`・`get_product`・`get_variations`・`get_product_categories`
+    （読み取り専用）で商品・バリエーション・商品カテゴリーを読み、
+    `create_product`で単純な商品を下書きで足し、`update_product`・
+    `update_variation`で価格・セール・在庫・状態・説明等の一部を変える。
+    結果に変える前と後の値を返す
+  - 送る前に今の商品を読み、通常価格以上のセール価格、終わりが始まりより前の
+    セール、在庫を数えていない商品の在庫数、可変商品の価格等を断る
+  - 注文と顧客は個人情報なので扱わない
+- WordPressのプラグインACF（Advanced Custom Fields）のカスタムフィールドを
+  読み書きするプラグインを足した（#789の2つ目。`plugins/acf`、本体とは別の
+  パッケージ）。Redirectionと同じく`wordpress_sites`の仕組みで、本体に登録した
+  サイトをパスワードを持たずに使う
+  - `get_fields`（読み取り専用）で投稿・固定ページ・カスタム投稿タイプ・
+    タームのフィールドを読み、`update_fields`で名前を指定して一部を変える。
+    結果に変える前と後の値を返す
+  - ACFが知らない名前を黙って捨てるため、今あるフィールドにない名前は
+    送らずに断る。利用者のフィールドは扱わない
+- WordPressのプラグインRedirectionのリダイレクトを扱うプラグインを足した
+  （#789の1つ目。`plugins/redirection`、本体とは別のパッケージ）。
+  `wordpress_sites`の仕組みで、本体に登録したサイトをパスワードを持たずに使う
+  - `get_redirects`・`get_redirect_groups`（読み取り専用）で一覧を読み、
+    `create_redirect`で足し（既定は301。記事のスラッグを変えたときに、古い
+    URLから張る）、`update_redirect`で行き先・コード・題を変えたり、止めたり
+    する。削除はしない（Redirectionの管理画面で消す）
+  - 足す前に、同じ元のリダイレクト・自分へのリダイレクト・行き先から元へ
+    戻すリダイレクト（行き来して開けなくなる）を断る
+- AIがテーマ・CSSの変更を、手元の使い捨てのWordPressで試して確かめられる
+  ようにした（#839）。mcp-rsはコンテナを起動しない（人が`wp-env`等で立て、
+  サイトとして登録する）
+  - 手元の機械（`localhost`・`127.x.x.x`・`[::1]`）のサイトだけ、`http://`で
+    つなげる。そこから機械の外へは転送されない。`mcp-rs init`・
+    `mcp-rs wordpress-keyring set`も受け付ける
+  - サイトの設定に`debug_log`（`debug.log`の場所）を書くと、`get_debug_log`で
+    その末尾を読める（読み取り専用。既定は無し）。パスワード・トークン・
+    Authorization・Cookie・メールアドレスらしい部分を伏せてから返す。
+    本番のサーバーから読む経路は別のIssue（#924）にする
+- Mastodonで記事の公開を告知するプラグインを足した（#840。`plugins/mastodon`、
+  本体とは別のパッケージ）。microCMSのプラグインと同じ`api_sites`の仕組みを
+  使い、アクセストークンを持たずに、本体を通してMastodonのAPIを使う
+  - 投稿は取り消しにくい公開の操作なので、確かめる道具と投稿する道具を
+    分けた。`draft_post`は何も投稿せず、送る内容・文字数（Mastodonの数え方の
+    見積もり。上限はサーバーから読む）・直すところを返す。読み取り専用の印が
+    あるので、本体がGETしか通さない。`post_status`で投稿する（読み取り専用で
+    ないので、MCPクライアントが実行の前に利用者に確かめる）
+  - `scheduled_at`で予約投稿する（記事の公開の時刻に合わせる。Mastodonが
+    予約を持つので、mcp-rsが動いていなくても投稿される）。
+    `get_scheduled_posts`で一覧、`cancel_scheduled_post`で取り消す
+  - `get_post_reactions`で、投稿のお気に入り・ブースト・返信・引用の数と
+    合計を読む。投稿のIDか、記事のURL（自分の最近の投稿から探す）で指定する。
+    Mastodonは表示やクリックの数を出さないので、反応の数だけ。要求を40秒
+    送ったら、それ以上は送らずに読めた分を返す（プラグインの
+    `call_timeout_seconds`を超えて止められないように。文書の設定の例は60秒）
+  - 公開範囲は`public`・`unlisted`・`private`だけ（`direct`は告知では
+    ないので出さない）。画像と投票は扱わない。Blueskyは別のIssue（#922）にする
+
+- プラグインの信頼度（`official`・`community`・`unverified`）を出す（#844）。
+  `mcp-rs plugin list`・`plugin ui`の画面・`mcp-rs check`・起動のログ・
+  `mcp_rs_status`に出る。信頼度は設定ファイルの自己申告では決めず、mcp-rsが
+  確かめられる証拠（署名した信頼の一覧。上の項目）から決める。一覧を置かない
+  ときと、一覧で確かめられないプラグインは`unverified`。未検証のプラグインでは、
+  `plugin add`が起きうることを示してから既定を「足さない」にして確かめ、
+  `plugin keyring set`は値を聞く前に渡すかを確かめる（既定は「渡さない」）。
+  子プロセスで動かすときは、`mcp-rs check`と起動のログが警告する
+- 起動のログと`mcp_rs_status`に、プラグインが`initialize`で名乗った名前・版・
+  URL（`serverInfo`）を出す（#844）。プラグインの自己申告なので、信頼度には
+  使わない。制御文字を除き、プラグインに渡した値（標準エラーで伏せるもの）を
+  `***`にし、長さを切り、URLは`http`・`https`だけ出す
+
+- ツール`check_external_links`で、記事の中のほかのサイトへのリンクを確かめ、
+  切れたもの（404・410）・転送されるもの・確かめられなかったものを、記事ごとに
+  報告する（#895）。1つの記事か、公開した記事をIDの順に`offset`から`count`件。
+  1回に100件までで、終わらなければ次の`offset`（記事の途中で止まったときは
+  `link_offset`も）を返す。送るのは`http`・`https`の
+  ポート80・443の、公開のアドレスだけ（名前を引いた後のアドレスで確かめる）。
+  転送は追わず、プロキシ・資格情報は使わない。同じサイトへは1秒ずつ間を空ける。
+  読み取りだけなので`@read_only`に入り、`openWorldHint`が`true`
+- HTTPモード（`/mcp`・`/ws`）で、要求1件を処理する時間の上限を
+  `[transport.http]`の`response_timeout_seconds`で変えられるようにした（#916）。
+  既定は今までどおり120秒（1〜86400）
+- 項目を1つずつ順に変えるツール（`update_comments`、`apply`の
+  `replace_in_posts`、メニューの並べ替え）は、HTTPモードで要求の上限が近づくと、
+  次の項目を始めずに止め、そこまでの結果と、始めなかった項目を返す（#916）。
+  以前は上限を過ぎると408だけが返り、どこまで変わったかが分からなかった。
+  `replace_in_posts`は、続けるための`targets`を返す。`copy_post_between_sites`は、
+  残りの画像を上げ直さずに元のURLのまま記事を作る。読み取りだけのツールは
+  早めに止めない。STDIOには上限が無いので、今までどおり
+- ライブラリとして使う場合: 要求の期限をツールに伝える
+  `crate::mcp::with_call_deadline`・`call_deadline`・`deadline_is_near`・
+  `before_deadline`・`until_deadline_is_near`・`carry_call_deadline`を足した
+  （#916）
+- `mcp-rs check`が、HTTPモードのAPIキーの`tools`・OAuthの`scope_tools`に残った、
+  なくしたツールの名前（下の「Removed」）を、どのキー・スコープかと、代わりの
+  名前と合わせて警告する（#914）。`*`のある項目（`*_tag`等）は、代わりの
+  ツールをどの項目も許していないときだけ警告する。新しいツールはできることが
+  広いので、自動では読み替えない
+
+### Deprecated
+
+- WordPressの`wordpress_health_check`・`get_site_health`・`get_plugins`・
+  `get_themes`・`get_users`・`get_post_types`・`get_taxonomies`・
+  `get_post_markdown`・`get_post_blocks`・`check_social_preview`・
+  `check_post_structure`・`get_revision`・`compare_revisions`・
+  `get_media_item`・`get_unused_media`・`get_menu_items`・`delete_post`・
+  `delete_comment`・`delete_media`・`delete_term`・`delete_menu_item`・
+  `set_featured_image`・`update_comment`・`set_front_page`（#926）。
+  下の「Changed」のとおり、ほかのツールにまとめた。ツールの一覧には出さないが、
+  この版のあいだは前の版の引数で受け付け、代わりのツールとして動かし、結果に
+  次の版でなくなることと使い方を書き添える。#795・#876のときと同じ扱い:
+  - APIキー・アクセストークンの`tools`は、古い名前で判定する（新しい名前だけを
+    書いたキーでは、古い名前は使えない）。古い名前だけを許したキーでは、
+    その名前のツールにできたことだけができる（`delete_post`だけを許したキーで、
+    メディアは消せない）。前の版に無かった引数は使わず、前の版が決めていた
+    対象（`type`・`format`等）は、渡された値より先に使う
+  - 前の版で必須だった引数（`get_media_item`の`media_id`等）が無ければ、
+    一覧を返す等の別の動きにせず、前の版と同じく断る
+  - 監査ログには、呼ばれた名前（古い名前）で記録する
+  - `mcp-rs check`が、`tools`・`scope_tools`に残った古い名前を、代わりの名前と
+    合わせて警告する。クライアントはツールの一覧で古い名前を見られないので、
+    新しい名前に替える
+  - ライブラリとして使う場合: トレイト`McpHandler`に`renamed_tool`（一覧に
+    出さなくなった名前から、代わりのツールの名前）を戻した。#914で`removed_tool`に
+    替えたものと、両方がある
+
+### Removed
+
+- **WordPressの古いツール名16個をなくした**（#914。互換性の無い変更）:
+  `create_advanced_post`・`create_post_with_categories_tags`・
+  `create_post_with_featured_image`・`create_post_with_embeds`・
+  `update_post_categories_tags`・`get_categories`・`get_tags`・
+  `create_category`・`create_tag`・`update_category`・`update_tag`・
+  `delete_category`・`delete_tag`・`get_pages`・`get_all_content`・
+  `set_front_page_to_posts`。v0.33.0で一覧から外し、次の版でなくすと知らせて
+  いた（#795・#876）。呼ぶと、WordPressに何も送らず、代わりのツールと使い方を
+  書いたエラーを返す。プロンプト・スクリプト・APIキーの`tools`に残っていれば、
+  新しい名前に替える。対応の表は`website/docs/wordpress.md`の
+  「Tools renamed in v0.33.0」にある
+- ライブラリとして使う場合: トレイト`McpHandler`の`renamed_tool`を、
+  `removed_tool`（なくしたツールの、代わりの使い方を返す）に替えた。ツールの
+  読み替えはしない（#914）
+
+### Changed
+
+- **信頼度が未検証のプラグインは、`wordpress_sites`・`api_sites`のサイトへ`GET`
+  だけを送る**（#844。互換性の無い変更）。作る・変える・消す要求（`POST`・`PUT`・
+  `PATCH`・`DELETE`）を送らせるには、その`[[plugins]]`に
+  `allow_site_writes = true`を書く。書かなければ、mcp-rsはその要求を送らずに断り、
+  プラグインには設定の名前を書いたエラーを返す。サイトを変えるプラグイン
+  （`plugins/`の下のRedirection・ACF・WooCommerce・Mastodon・microCMSも）を、
+  信頼の一覧で確かめられない形（一覧を置かない、自分でビルドした等）で使って
+  いるなら、この設定を足す。書いた
+  ときは、`mcp-rs check`と起動のたびのログが、そのプラグインがサイトのアカウントに
+  できることをすべてできると警告する。公式のプラグインと、審査で書き込みを
+  許したコミュニティのプラグインには要らない（信頼の一覧の`site_writes`が
+  `false`のコミュニティのプラグインには要る）
+- **WordPressの読み取りのツールと削除のツールをまとめ、ツールを58個から
+  41個にした**（#926。WordPressのツールは57個から40個。一覧に出る名前が
+  変わるので、互換性の無い変更。古い名前は、この版のあいだ受け付ける。上の
+  「Deprecated」）。Glamaの評価で、ツールの数が、AIが選び分けられる数を超えて
+  いると指摘されたことへの対応。読み取りは読み取りと、削除は削除とだけ
+  まとめたので、読み取り専用の印（`readOnlyHint`）・`tools`の`@read_only`・
+  実行の前のクライアントの確認は、これまでどおりに働く
+  - `check_site`（新しいツール）: `check`が`connection`なら接続の確かめ
+    （これまでの`wordpress_health_check`）、`site_health`ならサイトヘルスの検査
+    （`get_site_health`）
+  - `get_site_info`（新しいツール）: `type`で、プラグイン（`plugins`）・テーマ
+    （`themes`）・投稿者（`users`）・投稿タイプ（`post_types`）・タクソノミー
+    （`taxonomies`）の一覧を選ぶ
+  - `get_post`: `format`に、`markdown`（これまでの`get_post_markdown`）と
+    `blocks`（`get_post_blocks`。`block`で1つのブロック）を足した
+  - `check_post`（新しいツール）: `check`が`structure`なら見出し・リンク・画像
+    （これまでの`check_post_structure`）、`social_preview`ならSNSでの見え方
+    （`check_social_preview`）
+  - `get_revisions`: `revision_id`で1つのリビジョンを読み（これまでの
+    `get_revision`）、`from_revision_id`（と`to_revision_id`）で差分を返す
+    （`compare_revisions`）。両方は渡せない
+  - `get_media`: `media_id`で1つのファイルを読み（これまでの`get_media_item`）、
+    `unused`で使われていないメディアの候補を並べる（`get_unused_media`）。
+    `media_id`・`missing_alt`・`unused`は、いっしょに渡せない
+  - `get_menus`: `menu_id`で、そのメニューの項目を並べる（これまでの
+    `get_menu_items`）
+  - `delete_item`（新しいツール）: `type`（`post`・`comment`・`media`・`term`・
+    `menu_item`）と`id`で、1つを消す。`post_type`は`type`が`post`のとき、
+    `taxonomy`は`term`のときだけ使う。これまでの`delete_post`・
+    `delete_comment`・`delete_media`・`delete_term`・`delete_menu_item`
+  - 監査ログ: `delete_item`の記録には、`target_id`のほかに`target_type`
+    （消したものの種類）を付ける
+  - ツールの説明・エラーの文・プロンプト（`review_post_seo`・`announce_post`）に
+    出てくるツール名を、新しい名前にした
+- **WordPressの書き込みのツールを3つまとめ、ツールを41個から38個にした**
+  （#926。WordPressのツールは40個から37個。互換性の無い変更。古い名前は、
+  この版のあいだ受け付ける。上の「Deprecated」）。書き込みのツールは、
+  書き込みのツールにだけまとめた。メニューの項目を作る`create_menu_item`と
+  変える`update_menu_item`は、引数の意味が違う（リンク先は作るときだけ決める）
+  ので、まとめていない
+  - `update_post`: `featured_media_id`で、アイキャッチ画像を付ける・替える
+    （これまでの`set_featured_image`）。WordPressが画像を付けなかったら
+    （無いメディアのID等）、結果でそう伝える。ほかに変えたものが無ければ
+    エラーにする。これまでの`update_post`は、何も言わなかった。数でない
+    `featured_media_id`は、送らずに断る（これまでは、黙って捨てていた）
+  - `update_comments`: 各項目に`content`（本文）を足した（これまでの
+    `update_comment`）。`status`は、`content`があれば省ける。1件だけでも使う。
+    本文そのものは、結果に書かない
+  - `update_settings`: トップページの設定（これまでの`set_front_page`）は、
+    `show_on_front`・`page_on_front`・`page_for_posts`で変える。`show_on_front`が
+    `page`・`posts`のほかの値、IDが数でない値は、送らずに断る（これまでは、
+    黙って捨てるか、そのまま送っていた）。保存された設定が求めたものと違えば、
+    エラーにする。結果に、トップページ・投稿の一覧のページのIDを足した
+  - 前の版の名前で呼んだときの結果の文は、代わりのツールの文になる
+    （`update_comment`は「Changed 1 comment: …」、`set_front_page`は
+    「Settings updated successfully: …」）
+- 互換性: プロンプト`announce_post`が使うツールを、`check_social_preview`から
+  `check_post`にした。HTTPモードで、APIキー・アクセストークンの`tools`に
+  `check_social_preview`だけを書いていると、このプロンプトは一覧に出ない。
+  `check_post`を足す（#926）
+- 互換性: リソース`wordpress://media/{id}`は、`get_media`を許したキーで読める
+  （これまでは`get_media_item`）。`get_media_item`だけを書いたキーでは、古い
+  名前のツールは使えるが、このリソースは読めなくなる。`get_media`を足す（#926）
+- 互換性: HTTPモードで、APIキー・アクセストークンの`tools`に新しい名前を書くと、
+  そのツールにできることは全部できる（#926）。`delete_item`は、投稿・コメント・
+  メディア・項目・メニューの項目のどれも消せる。`get_site_info`は、プラグインの
+  一覧も投稿者の一覧も読める。前の版から名前の変わらない`get_post`・
+  `get_revisions`・`get_media`・`get_menus`を許していたキーは、まとめた分
+  （Markdownとブロックの一覧、リビジョンの本文と差分、1つのファイルと
+  使われていないメディア、メニューの項目）も読めるようになる。投稿だけを
+  消せるようにしたいときは、WordPressのユーザーの権限で絞る
+- なくしたツール`delete_category`・`delete_tag`を呼んだときのエラーが知らせる
+  代わりのツールを、`delete_term`から`delete_item`にした（#926）
+- `mcp-rs plugin add`（`plugin ui`の画面も）で、未検証のプラグインを足すかの
+  確認の既定を「足さない」にした（#844。以前は「足す」）。`y`と答えたときだけ
+  足す。`mcp-rs check`のプラグインの行は、ツールの数に加えて、動かし方・
+  信頼度・プラグインが名乗った名前を出す
+- HTTPモードで、要求が上限を過ぎたときの408に、応答の待機をやめたことを
+  示すJSON-RPCエラー（`-32001`、要求の`id`付き。通知には付けない）を付けた
+  （#916。以前は本文が無かった）。`/ws`も同じ文を返し、記事の複製のように
+  待機が終わっても続く処理があることを伝える（`with_request_handler`を
+  使う場合。本体はいつも使う）
+- **互換性のない変更（ライブラリ）**: `HttpConfig`に`response_timeout_secs`
+  （既定120）を、`HttpTransportConfig`に`response_timeout_seconds`を足した
+  （#916）。構造体の式で作っているなら、`HttpConfig`は
+  `..HttpConfig::default()`で、`HttpTransportConfig`は`None`で補う
+- `create_menu_item`の`destructiveHint`を`true`にした。`position`を渡すと、
+  ほかの項目の順も書き換えるため（#910）
+- ライブラリとして使う場合: `StatusInfo`に`handler_failures`（使えない組み込みの
+  ハンドラー）を足し、`plugin_failures`をプラグインだけにした。トレイト
+  `McpHandler`に`is_running`（既定は`true`）を足した（#910）
+
+### Fixed
+
+v0.32.0からv0.33.0までの変更のレビューで見つかった、害の小さい不具合を直した
+（#910）。
+
+- **監査ログに、確かめていない値を残さない**
+  - 数値のIDを取るWordPressのツールに、IDでない値を渡すと、その値が
+    `target_id`に残った。`(not a target)`と残す。abilityとパターンの名前も同じ
+  - `get_rest_data`・`run_rest_request`の断った`query`の名前、abilityの`input`の
+    名前、断ったabilityとパターンの名前を、エラーの文に入れない
+  - WordPressのエラーの形でない応答（前にあるプロキシのエラー等）の本文を、
+    `error`に残さない（呼び出し元へのエラーには、今までどおり始めを書く）。
+    リソースの読み取りの記録も同じ
+  - `set_front_page`の`show: "posts"`で、`posts_page_id`を`target_id`に残す
+- **結果を、実際に保存されたものに合わせる**
+  - `update_comments`は、WordPressが違う状態を返したコメントを、変えたと数えない
+  - `set_front_page`は、応答の設定が求めたものと違えば、エラーを返す
+  - `update_post_block`のブロックの数を、保存された本文から数える
+  - メニューの並べ替えの途中で失敗したとき、確かめた件数と、失敗した項目の
+    IDと、その項目が変わったか分からないかを、分けて書く
+  - `get_block_patterns`の一覧を項目の途中で切らず、何件まで並べたかを書く
+  - `get_menus`が、101個目からのメニューも読む
+  - `get_unused_media`の結果に、プラグインが内部用に足した状態の記事は見て
+    いないことを書く
+- `delete_menu_item`が子の繰り上げの途中で失敗した後、やり直すと子の順が
+  入れ替わることがあった
+- ブロックの区切りの読み取り: 区切りでない`<!--`の後ろにある区切りを読み飛ばし、
+  記事のブロックを読めないことがあった。区切りでないものが多く並ぶ本文で、
+  長さの2乗の時間がかかることも直した
+- `replace_in_posts`が、ブロックの親子の変わる置き換えを断る。`find`と
+  `replace`の境目だけが違う置き換えの`plan`が、同じ値になることも直した
+- Markdown
+  - リストの項目の中の区切り線（`---`）を、黙って落とさずに断る
+  - `get_post_markdown`が、文中のコードの続く空白と、`<pre><code>`の後の空行を
+    残す。表示のときにWordPressが中身を作るブロック（最新の投稿等）の場所に、
+    書き出せないことを書く
+- `GET`・`DELETE`で実行するabilityの`input`に、PHPが変える名前（`]`を含む・空
+  等）があれば、送る前に断る
+- `convert_to: "webp"`で、変えた後のファイル名が255文字を超え、送れないことが
+  あった
+- 記事の複製: 上がったか分からない画像を、アイキャッチとしてもう1度送らない。
+  同じスラッグの記事の確かめで、プラグインが足した状態も探す
+- `measure_page_speed`: 応答の本文を、大きさの上限（32 MB）付きで読む。429は、
+  本文を読む前に返す
+- プラグイン
+  - 期限の直前にプラグインとの通信が切れると、期限切れと返していた。動いて
+    いないことを返す
+  - `initialize`の案内: 同じ名前のプラグインの2つ目が起動せず、1つ目が後で
+    止まったときも知らせる。組み込みのハンドラーの失敗が、同じ名前の
+    プラグインが動いていると消えることも直した
+- 依存クレートを、セキュリティ勧告の修正版に上げた（#934、#935）。`Cargo.toml`も
+  `ammonia = ">=4.1.11, <4.2"`にしたので、mcp-rsをライブラリとして使う側も、
+  勧告の対象の版（4.1.10まで、4.2.0〜4.2.6）を選ばない
+  - `ammonia` 4.1.9 → 4.1.11（RUSTSEC-2026-0716: `math`と`set`のタグ、`set`の
+    `href`を許すと、`javascript:`のリンクが残る）。mcp-rsは記事の本文を
+    プレーンテキストにするときにタグを1つも許さないので、この条件には当たらない
+
 ## [0.33.0] - 2026-12-16
 
 ### Added
@@ -422,8 +756,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - プラグインの標準エラーで、資格情報ストアから渡した値は、短くても伏せる
     （以前は6文字未満の値を伏せず、止まった理由・ツールのエラー・
     `mcp_rs_status`・監査ログに出えた）。`args`の、`--token=...`の`=`の
-    後ろと、名前が秘密らしいオプション（`--api-key`等）の次の引数も伏せる
-    （フォルダ等、ほかの引数は伏せない）
+    後ろと、名前が秘密らしいオプション（`--api-key`等）の次の引数も、6文字以上
+    なら伏せる（短い値と、フォルダ等のほかの引数は伏せない）
   - `api_sites`の中継の答えを待つ間にツールの呼び出しが終わったとき、
     止まった理由に、WordPressではなく、APIサイトへの要求と書く
   - microCMSのプラグインは、APIの要求の答えを待つ間に、その呼び出しの

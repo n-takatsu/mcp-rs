@@ -241,6 +241,30 @@ pub fn site_origin(url: &str) -> Option<String> {
     Some(parsed.origin().ascii_serialization())
 }
 
+/// Whether `url` is an `http://` URL of this machine (`localhost`,
+/// `127.x.x.x` or `[::1]`), #839. A disposable WordPress for trying changes
+/// (such as `wp-env`) runs there without HTTPS, and what is sent to it does
+/// not leave the machine. A URL with a user name or password is not one.
+pub fn is_local_http_url(url: &str) -> bool {
+    url::Url::parse(url.trim()).is_ok_and(|parsed| {
+        parsed.scheme() == "http"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && is_loopback_url(&parsed)
+    })
+}
+
+/// Whether the host of `url` is this machine (`localhost`, `127.x.x.x` or
+/// `[::1]`), #839
+pub fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// Check that `credentials` (named `name`) are for the site at
 /// `configured_url`, the `url` of the config file (#541). The scheme counts:
 /// credentials stored for https are not sent over http.
@@ -1105,6 +1129,32 @@ mod tests {
             load_wordpress_credentials(&store, "other").unwrap_err(),
             KeyringError::Invalid("other".to_string())
         );
+    }
+
+    /// 手元の機械の`http://`のURLだけを、使い捨てのサイトとして許す（#839）
+    #[test]
+    fn test_is_local_http_url() {
+        for local in [
+            "http://localhost:8888",
+            "http://LOCALHOST/wp/",
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3",
+            "http://[::1]:8888",
+        ] {
+            assert!(is_local_http_url(local), "{local}");
+        }
+        for other in [
+            "https://localhost:8888",
+            "http://example.com",
+            "http://localhost.example.com",
+            "http://192.168.0.10",
+            "http://user:pw@localhost:8888",
+            "http://[::2]",
+            "localhost:8888",
+            "",
+        ] {
+            assert!(!is_local_http_url(other), "{other}");
+        }
     }
 
     /// サイトのURLは、オリジン（スキーム・ホスト・ポート）で比べる（#541）

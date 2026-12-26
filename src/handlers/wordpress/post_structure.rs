@@ -65,10 +65,13 @@ struct Heading {
 
 /// 本文のリンク
 #[derive(Debug, PartialEq)]
-struct ContentLink {
+pub(super) struct ContentLink {
     /// 絶対URL（`#`の後を除く）
-    url: String,
+    pub(super) url: String,
     text: String,
+    /// 元のURLに利用者名・パスワードがあったか（`url`からは除いてある。
+    /// `check_external_links`は、これを送らない。#895）
+    pub(super) had_credentials: bool,
 }
 
 /// 本文の画像
@@ -81,9 +84,9 @@ struct ContentImage {
 
 /// 本文から取り出したもの
 #[derive(Debug, Default, PartialEq)]
-struct PostStructure {
+pub(super) struct PostStructure {
     headings: Vec<Heading>,
-    links: Vec<ContentLink>,
+    pub(super) links: Vec<ContentLink>,
     images: Vec<ContentImage>,
     /// ページの中への`#`だけのリンクの数
     fragment_links: usize,
@@ -91,7 +94,7 @@ struct PostStructure {
 
 /// サイトの中へのリンクを確かめた結果
 #[derive(Debug, Clone, PartialEq)]
-enum LinkStatus {
+pub(super) enum LinkStatus {
     /// 読めた。`post`は、WordPressが応答に付けた投稿（`post 12`等）。
     /// `redirected_to`は、転送された先
     Ok {
@@ -167,7 +170,7 @@ fn attributes(attrs: &str) -> HashMap<String, String> {
 
 /// 本文のHTMLから、見出し・リンク・画像を取り出す。相対URLは`page_url`
 /// （記事のURL）を基に絶対URLにする
-fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
+pub(super) fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
     let html = COMMENT_RE.replace_all(html, "");
     let html = SCRIPT_RE.replace_all(&html, "");
     let mut structure = PostStructure::default();
@@ -204,6 +207,7 @@ fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
         url.set_fragment(None);
         // URLの中の利用者名・パスワードは使わない（確かめるときに、Basic認証
         // として送らない。PR #884のレビュー）
+        let had_credentials = !url.username().is_empty() || url.password().is_some();
         let _ = url.set_username("");
         let _ = url.set_password(None);
         let mut text = element_text(&caps[2]);
@@ -220,6 +224,7 @@ fn extract_structure(html: &str, page_url: Option<&url::Url>) -> PostStructure {
         structure.links.push(ContentLink {
             url: url.to_string(),
             text,
+            had_credentials,
         });
     }
     for caps in IMG_RE.captures_iter(&html) {
@@ -278,7 +283,7 @@ fn heading_warnings(headings: &[Heading]) -> Vec<String> {
 }
 
 /// 同じサイトか。`www.`の有無は同じと見る
-fn same_site(url: &url::Url, site: &url::Url) -> bool {
+pub(super) fn same_site(url: &url::Url, site: &url::Url) -> bool {
     let strip = |host: &str| {
         let host = host.to_ascii_lowercase();
         host.strip_prefix("www.")
@@ -586,15 +591,34 @@ fn link_check_client(site: &url::Url) -> Result<Client, McpError> {
         .map_err(McpError::Http)
 }
 
+/// 転送先（`Location`）を、利用者名・パスワードを除いて書く。それが無ければ、
+/// 相対URLも含めて、そのまま書く。URLとして読めなければ、中身は書かない
+/// （利用者名・パスワードを除けないため。PR #919のレビュー）
+fn location_without_credentials(location: &str, base: &str) -> String {
+    let resolved = url::Url::parse(location)
+        .or_else(|_| url::Url::parse(base).and_then(|base| base.join(location)));
+    match resolved {
+        Ok(mut url) if !url.username().is_empty() || url.password().is_some() => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        }
+        Ok(_) => location.to_string(),
+        Err(_) => "(a Location that is not a valid URL)".to_string(),
+    }
+}
+
 /// 1つのページを`HEAD`で読み、状態を返す。`HEAD`を受け付けない
-/// サーバーには`GET`で送り直す（本文は読まない）
-async fn check_link(client: &Client, url: &str) -> LinkStatus {
+/// サーバーには`GET`で送り直す（本文は読まない）。`GET`の前に
+/// `fallback_delay`だけ待つ（同じホストへの間隔。#895）
+pub(super) async fn check_link(client: &Client, url: &str, fallback_delay: Duration) -> LinkStatus {
     let send = |method: reqwest::Method| client.request(method, url).send();
     // `HEAD`から`GET`に切り替えても、合わせて`LINK_CHECK_TIMEOUT`まで
     // （PR #884のレビュー）
     let response = tokio::time::timeout(LINK_CHECK_TIMEOUT, async {
         match send(reqwest::Method::HEAD).await {
             Ok(response) if matches!(response.status().as_u16(), 405 | 501) => {
+                tokio::time::sleep(fallback_delay).await;
                 send(reqwest::Method::GET).await
             }
             other => other,
@@ -625,15 +649,18 @@ async fn check_link(client: &Client, url: &str) -> LinkStatus {
                 redirected_to,
             }
         }
-        // サイトの外への転送（追わない）
+        // サイトの外への転送（追わない）。相対の`Location`は、応答した
+        // URL（サイトの中の転送の後）に対して読む
         300..=399 => LinkStatus::LeavesSite {
             status,
             to: response
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("(no Location)")
-                .to_string(),
+                .map_or_else(
+                    || "(no Location)".to_string(),
+                    |location| location_without_credentials(location, response.url().as_str()),
+                ),
         },
         404 | 410 => LinkStatus::Broken { status },
         _ => LinkStatus::Other { status },
@@ -673,9 +700,10 @@ impl WordPressHandler {
         let deadline = tokio::time::Instant::now() + LINK_CHECK_TOTAL_TIMEOUT;
         let checked: Vec<(String, Option<LinkStatus>)> = futures::stream::iter(unique)
             .map(|url| async move {
-                let status = tokio::time::timeout_at(deadline, check_link(client, &url))
-                    .await
-                    .ok();
+                let status =
+                    tokio::time::timeout_at(deadline, check_link(client, &url, Duration::ZERO))
+                        .await
+                        .ok();
                 (url, status)
             })
             .buffer_unordered(LINK_CHECK_CONCURRENCY)
@@ -770,6 +798,27 @@ impl WordPressHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_location_without_credentials() {
+        let base = "https://a.example/x";
+        for (location, expected) in [
+            ("https://b.example/y", "https://b.example/y"),
+            ("/moved", "/moved"),
+            ("https://user:pw@b.example/y", "https://b.example/y"),
+            ("//user@b.example/y", "https://b.example/y"),
+            (
+                "https://user:pw@b.example:bad/y",
+                "(a Location that is not a valid URL)",
+            ),
+        ] {
+            assert_eq!(
+                location_without_credentials(location, base),
+                expected,
+                "{location}"
+            );
+        }
+    }
 
     fn site() -> url::Url {
         url::Url::parse("https://example.com/").unwrap()
@@ -1022,8 +1071,8 @@ mod tests {
         for (id, why) in [(1, "did not return its content"), (2, "password protected")] {
             let result = call_tool_with(
                 &handler,
-                "check_post_structure",
-                serde_json::json!({"post_id": id}),
+                "check_post",
+                serde_json::json!({"check": "structure", "post_id": id}),
             )
             .await;
             match result {
@@ -1039,8 +1088,8 @@ mod tests {
         let handler = handler_for_local_server(base_url.clone());
         let result = call_tool_with(
             &handler,
-            "check_post_structure",
-            serde_json::json!({"post_id": 7}),
+            "check_post",
+            serde_json::json!({"check": "structure", "post_id": 7}),
         )
         .await
         .unwrap();
@@ -1087,8 +1136,8 @@ mod tests {
         // check_linksが偽なら、リンクを読まない
         let result = call_tool_with(
             &handler,
-            "check_post_structure",
-            serde_json::json!({"post_id": 7, "check_links": false}),
+            "check_post",
+            serde_json::json!({"check": "structure", "post_id": 7, "check_links": false}),
         )
         .await
         .unwrap();

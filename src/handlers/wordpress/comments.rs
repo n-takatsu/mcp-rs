@@ -6,8 +6,17 @@ use super::*;
 /// 承認済みと承認待ち
 pub(super) const COMMENT_LIST_STATUSES: &[&str] = &["approve", "hold", "spam", "trash", "all"];
 
-/// `create_comment`・`update_comment`の`status`で受ける、コメントの状態（#639）
+/// `create_comment`・`update_comments`の`status`で受ける、コメントの状態（#639）
 pub(super) const COMMENT_SET_STATUSES: &[&str] = &["approve", "hold", "spam", "trash"];
+
+/// `status`を送ったときに、WordPressが応答に書く状態（`approve`だけ違う）
+pub(super) fn saved_comment_status(status: &str) -> &str {
+    if status == "approve" {
+        "approved"
+    } else {
+        status
+    }
+}
 
 /// `create_comment`の既定の状態（#639）。WordPressのコメントには下書きが
 /// 無いので、AIが書いた返信は承認待ちで作り、人が確かめてから公開する
@@ -34,18 +43,38 @@ pub(super) fn comment_status_arg(
 /// `update_comments`で、1回に変えるコメントの上限（#814）
 pub(super) const MAX_BULK_COMMENTS: usize = 100;
 
+/// `update_comments`の1件の変更。状態か本文の、少なくとも片方がある
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommentChange {
+    pub(super) id: u64,
+    pub(super) status: Option<String>,
+    pub(super) content: Option<String>,
+}
+
+impl CommentChange {
+    /// 変える内容を、結果の文に書く形で（`approve`・`new text`・
+    /// `approve and new text`）。本文そのものは書かない
+    fn asked(&self) -> String {
+        match (&self.status, &self.content) {
+            (Some(status), Some(_)) => format!("{status} and new text"),
+            (Some(status), None) => status.clone(),
+            _ => "new text".to_string(),
+        }
+    }
+}
+
 /// `update_comments`の`comments`を読む（#814）。どれか1つでも読めなければ、
 /// 1件も送らずに断る
 pub(super) fn bulk_comments_arg(
     args: &HashMap<String, serde_json::Value>,
-) -> Result<Vec<(u64, String)>, McpError> {
+) -> Result<Vec<CommentChange>, McpError> {
     let items = args
         .get("comments")
         .and_then(|v| v.as_array())
         .filter(|items| !items.is_empty())
         .ok_or_else(|| {
             McpError::InvalidParams(
-                "comments must be a non-empty list of {comment_id, status}".to_string(),
+                "comments must be a non-empty list of {comment_id, status, content}".to_string(),
             )
         })?;
     if items.len() > MAX_BULK_COMMENTS {
@@ -71,7 +100,7 @@ pub(super) fn bulk_comments_arg(
                 .map(|o| o.clone().into_iter().collect())
                 .ok_or_else(|| {
                     McpError::InvalidParams(format!(
-                        "comments[{index}] must be an object with comment_id and status"
+                        "comments[{index}] must be an object with comment_id and status or content"
                     ))
                 })?;
             let id = positive_id_arg(&item, "comment_id")
@@ -79,17 +108,38 @@ pub(super) fn bulk_comments_arg(
                 .ok_or_else(|| {
                     McpError::InvalidParams(format!("comments[{index}]: Missing comment_id"))
                 })?;
-            let status = comment_status_arg(&item, "status", COMMENT_SET_STATUSES)
-                .map_err(in_item)?
-                .ok_or_else(|| {
-                    McpError::InvalidParams(format!("comments[{index}]: Missing status"))
-                })?;
+            let status =
+                comment_status_arg(&item, "status", COMMENT_SET_STATUSES).map_err(in_item)?;
+            // 本文（以前の`update_comment`の`content`。#926）
+            let content = match item.get("content") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            McpError::InvalidParams(format!(
+                                "comments[{index}]: content must be a non-empty string"
+                            ))
+                        })?
+                        .to_string(),
+                ),
+            };
+            if status.is_none() && content.is_none() {
+                return Err(McpError::InvalidParams(format!(
+                    "comments[{index}]: Pass status or content to change"
+                )));
+            }
             if !seen.insert(id) {
                 return Err(McpError::InvalidParams(format!(
                     "comments[{index}]: comment {id} is listed more than once"
                 )));
             }
-            Ok((id, status))
+            Ok(CommentChange {
+                id,
+                status,
+                content,
+            })
         })
         .collect()
 }
@@ -225,48 +275,125 @@ impl WordPressHandler {
     }
 
     /// `update_comments`（#814）。1件ずつ順に変え、失敗しても残りを続ける。
-    /// どれかが失敗したら、結果を`isError`にする（成功したものも書く）
-    pub(super) async fn update_comments_text(&self, changes: &[(u64, String)]) -> (String, bool) {
+    /// どれかが失敗したら、結果を`isError`にする（成功したものも書く）。
+    /// 要求の期限が近づいたら、残りを始めずに止める（#916）
+    pub(super) async fn update_comments_text(&self, changes: &[CommentChange]) -> (String, bool) {
         let mut lines = Vec::new();
         let (mut failed, mut unknown) = (0, 0);
-        for (id, status) in changes {
-            match self.update_comment(*id, Some(status), None).await {
-                Ok(comment) => lines.push(format!(
-                    "- ID {id} on post {}: now {}",
-                    comment.post,
-                    comment.status.as_deref().unwrap_or("unknown")
-                )),
+        let mut not_tried: &[CommentChange] = &[];
+        for (index, change) in changes.iter().enumerate() {
+            let (id, asked) = (change.id, change.asked());
+            if crate::mcp::deadline_is_near() {
+                not_tried = &changes[index..];
+                break;
+            }
+            let Ok(result) = crate::mcp::before_deadline(self.update_comment(
+                id,
+                change.status.as_deref(),
+                change.content.as_deref(),
+            ))
+            .await
+            else {
+                unknown += 1;
+                lines.push(format!(
+                    "- ID {id}: may or may not have changed ({asked}): {STOPPED_WAITING}"
+                ));
+                not_tried = &changes[index + 1..];
+                break;
+            };
+            match result {
+                // 成功の応答でも、求めた状態になったかを確かめる（#910）。
+                // 本文だけを変えたときは、状態を求めていないので確かめない
+                Ok(comment) => {
+                    let text_note = if change.content.is_some() {
+                        ", text changed"
+                    } else {
+                        ""
+                    };
+                    // 状態が求めたとおりにならなくても、本文は保存されている。
+                    // 一部だけ保存されたことが、結果から分かるようにする
+                    let text_saved = if change.content.is_some() {
+                        "; the text was changed"
+                    } else {
+                        ""
+                    };
+                    match (change.status.as_deref(), comment.status.as_deref()) {
+                        (None, now) => lines.push(format!(
+                            "- ID {id} on post {}: text changed (status: {})",
+                            comment.post,
+                            now.unwrap_or("unknown")
+                        )),
+                        (Some(status), Some(now)) if now == saved_comment_status(status) => {
+                            lines.push(format!(
+                                "- ID {id} on post {}: now {now}{text_note}",
+                                comment.post
+                            ));
+                        }
+                        (Some(status), Some(now)) => {
+                            failed += 1;
+                            lines.push(format!(
+                                "- ID {id} on post {}: not changed to {status}: WordPress answered that it is {now}{text_saved}",
+                                comment.post
+                            ));
+                        }
+                        (Some(status), None) => {
+                            unknown += 1;
+                            lines.push(format!(
+                                "- ID {id} on post {}: may or may not have changed to {status}: WordPress did not say its status{text_saved}",
+                                comment.post
+                            ));
+                        }
+                    }
+                }
                 // WordPressが変えたかもしれない（応答を受け取れなかった等）
                 Err(error) if outcome_unknown(&error) => {
                     unknown += 1;
                     lines.push(format!(
-                        "- ID {id}: may or may not have changed to {status}: {error}"
+                        "- ID {id}: may or may not have changed ({asked}): {error}"
                     ));
                 }
                 Err(error) => {
                     failed += 1;
-                    lines.push(format!("- ID {id}: not changed ({status}): {error}"));
+                    lines.push(format!("- ID {id}: not changed ({asked}): {error}"));
                 }
             }
         }
-        let changed = changes.len() - failed - unknown;
-        let head = if failed == 0 && unknown == 0 {
-            format!("Changed {} comments:", changes.len())
+        let changed = changes.len() - failed - unknown - not_tried.len();
+        let noun = if changes.len() == 1 {
+            "comment"
+        } else {
+            "comments"
+        };
+        let head = if failed == 0 && unknown == 0 && not_tried.is_empty() {
+            format!("Changed {} {noun}:", changes.len())
         } else {
             let unknown_note = if unknown > 0 {
                 format!("; {unknown} unknown (WordPress may have changed them)")
             } else {
                 String::new()
             };
+            let not_tried_note = if not_tried.is_empty() {
+                String::new()
+            } else {
+                format!("; {} not tried", not_tried.len())
+            };
             format!(
-                "Changed {changed} of {} comments; {failed} failed{unknown_note} (check them with get_comments before trying again):",
+                "Changed {changed} of {} {noun}; {failed} failed{unknown_note}{not_tried_note} (check them with get_comments before trying again):",
                 changes.len()
             )
         };
-        (
-            format!("{head}\n{}", lines.join("\n")),
-            failed > 0 || unknown > 0,
-        )
+        let mut text = format!("{head}\n{}", lines.join("\n"));
+        if !not_tried.is_empty() {
+            let rest: Vec<String> = not_tried
+                .iter()
+                .map(|change| format!("ID {} ({})", change.id, change.asked()))
+                .collect();
+            text.push_str(&format!(
+                "\n{STOPPED_BEFORE_LIMIT} Not tried: {}. Call update_comments again with them",
+                rest.join(", ")
+            ));
+        }
+        (text, failed > 0 || unknown > 0 || !not_tried.is_empty())
     }
 
     /// コメントを消す（#639）。`force`が偽ならゴミ箱へ
@@ -412,6 +539,103 @@ X-WP-TotalPages: 1",
         );
     }
 
+    /// 要求の期限が近ければ、残りを始めずに止め、始めなかったIDを返す（#916）
+    #[tokio::test]
+    async fn test_update_comments_stops_before_the_deadline() {
+        let changes = [(1, "approve"), (2, "spam")].map(|(id, status)| CommentChange {
+            id,
+            status: Some(status.to_string()),
+            content: None,
+        });
+        let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::ZERO,
+            handler_for_local_server(base).update_comments_text(&changes),
+        )
+        .await;
+        assert!(is_error);
+        assert!(
+            text.starts_with("Changed 0 of 2 comments; 0 failed; 2 not tried"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(
+                "{STOPPED_BEFORE_LIMIT} Not tried: ID 1 (approve), ID 2 (spam). Call update_comments again with them"
+            )),
+            "{text}"
+        );
+        assert!(captured.lock().await.is_empty());
+
+        // 応答が来ないまま期限が近づいた: 送ったものは分からない、残りは始めない
+        let (base, count) = spawn_silent_server().await;
+        let (text, is_error) = crate::mcp::with_call_deadline(
+            Duration::from_secs(1),
+            handler_with_timeout(base, Duration::from_secs(30)).update_comments_text(&changes),
+        )
+        .await;
+        assert!(is_error);
+        assert!(
+            text.contains(&format!(
+                "- ID 1: may or may not have changed (approve): {STOPPED_WAITING}"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("Not tried: ID 2 (spam)."), "{text}");
+        assert_eq!(request_count(&count), 1);
+    }
+
+    /// 成功の応答でも、求めた状態と違えば、変えたと数えない（#910）
+    #[tokio::test]
+    async fn test_update_comments_compares_the_saved_status() {
+        let mut without_status = comment_json(3, "hold", 0);
+        without_status.as_object_mut().unwrap().remove("status");
+        let (base, _requests) = spawn_routing_capturing_server(vec![
+            (
+                "/wp-json/wp/v2/comments/1",
+                comment_json(1, "hold", 0).to_string(),
+            ),
+            (
+                "/wp-json/wp/v2/comments/2",
+                comment_json(2, "approved", 0).to_string(),
+            ),
+            ("/wp-json/wp/v2/comments/3", without_status.to_string()),
+        ])
+        .await;
+        let handler = handler_for_local_server(base);
+        let result = call_tool_with(
+            &handler,
+            "update_comments",
+            serde_json::json!({"comments": [
+                {"comment_id": 1, "status": "hold"},
+                {"comment_id": 2, "status": "hold"},
+                {"comment_id": 3, "status": "hold", "content": "New text"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(&result);
+        assert_eq!(result["isError"], true, "{text}");
+        assert!(
+            text.starts_with("Changed 1 of 3 comments; 1 failed; 1 unknown"),
+            "{text}"
+        );
+        // 本文を求めていないものには、本文のことを書かない
+        assert!(
+            text.contains(
+                "- ID 2 on post 7: not changed to hold: WordPress answered that it is approved\n"
+            ) || text.ends_with("WordPress answered that it is approved"),
+            "{text}"
+        );
+        // 状態が分からなくても、本文が保存されたことは伝える（本文は書かない）
+        assert!(
+            text.contains(
+                "- ID 3 on post 7: may or may not have changed to hold: WordPress did not say its status; the text was changed"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("New text"), "{text}");
+    }
+
     /// WordPressが変えたか分からないもの（応答を読めない等）は、「変えて
     /// いない」と言わない（PR #896のレビュー）
     #[tokio::test]
@@ -442,7 +666,7 @@ X-WP-TotalPages: 1",
             "{text}"
         );
         assert!(
-            text.contains("- ID 2: may or may not have changed to spam"),
+            text.contains("- ID 2: may or may not have changed (spam)"),
             "{text}"
         );
         assert!(!text.contains("not changed"), "{text}");
@@ -469,7 +693,7 @@ X-WP-TotalPages: 1",
             ),
             (
                 serde_json::json!({"comments": [{"comment_id": 1}]}),
-                "comments[0]: Missing status",
+                "comments[0]: Pass status or content to change",
             ),
             (
                 serde_json::json!({"comments": [{"status": "spam"}]}),
@@ -543,6 +767,11 @@ X-WP-TotalPages: 1",
             "{text}"
         );
         assert!(text.contains("held for moderation"), "{text}");
+        // 案内は、update_commentsが受け付ける形で書く（PR #931のレビュー）
+        assert!(
+            text.contains("update_comments (comments: [{comment_id: 5, status: approve}])"),
+            "{text}"
+        );
     }
 
     /// `status: approve`で、すぐに公開する。`post_id`があれば、返信先を読まない
@@ -591,7 +820,7 @@ X-WP-TotalPages: 1",
             assert!(text.contains("Comment ID: 6."), "{text}");
             assert!(
                 text.contains(&format!(
-                    "update_comment (comment_id: 6, status: {requested})"
+                    "update_comments (comments: [{{comment_id: 6, status: {requested}}}])"
                 )),
                 "{text}"
             );
@@ -643,7 +872,11 @@ X-WP-TotalPages: 1",
         let bodies = captured.lock().await;
         let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
         assert_eq!(sent, serde_json::json!({"status": "spam"}));
-        assert!(tool_text(&result).contains("(Status: spam"));
+        assert!(
+            tool_text(&result).contains("- ID 1 on post 7: now spam"),
+            "{}",
+            tool_text(&result)
+        );
     }
 
     #[tokio::test]
@@ -680,16 +913,16 @@ X-WP-TotalPages: 1",
         let handler = handler_for_local_server(base_url);
         let trashed = call_tool_with(
             &handler,
-            "delete_comment",
-            serde_json::json!({"comment_id": 1}),
+            "delete_item",
+            serde_json::json!({"type": "comment", "id": 1}),
         )
         .await
         .unwrap();
         assert_eq!(tool_text(&trashed), "Deleted comment ID 1 (moved to trash)");
         let deleted = call_tool_with(
             &handler,
-            "delete_comment",
-            serde_json::json!({"comment_id": 1, "force": true}),
+            "delete_item",
+            serde_json::json!({"type": "comment", "id": 1, "force": true}),
         )
         .await
         .unwrap();
@@ -706,17 +939,17 @@ X-WP-TotalPages: 1",
         let create = wordpress_tool_annotations("create_comment");
         assert_eq!(create.read_only_hint, Some(false));
         assert_eq!(create.destructive_hint, Some(false));
-        for name in ["update_comment", "delete_comment"] {
+        for name in ["update_comments", "delete_item"] {
             let a = wordpress_tool_annotations(name);
             assert_eq!(a.read_only_hint, Some(false), "{name}");
             assert_eq!(a.destructive_hint, Some(true), "{name}");
         }
-        for name in ["create_comment", "update_comment", "delete_comment"] {
+        for name in ["create_comment", "update_comments", "delete_item"] {
             assert!(is_mutating_tool(name), "{name}");
         }
         let handler = handler_for_local_server("http://127.0.0.1:9".to_string());
         let tools = handler.list_tools().await.unwrap();
-        for name in ["create_comment", "update_comment", "delete_comment"] {
+        for name in ["create_comment", "update_comments", "delete_item"] {
             assert!(tools.iter().any(|t| t.name == name), "{name}");
         }
     }

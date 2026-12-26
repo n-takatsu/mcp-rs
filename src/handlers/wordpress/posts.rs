@@ -507,7 +507,7 @@ impl WordPressHandler {
         }
         if !self.allowed_post_types.iter().any(|t| t == post_type) {
             return Err(McpError::InvalidParams(format!(
-                "post_type '{post_type}' is not allowed: mcp-rs uses only post, page{}. To use it, add it to post_types in [handlers.wordpress] (see get_post_types)",
+                "post_type '{post_type}' is not allowed: mcp-rs uses only post, page{}. To use it, add it to post_types in [handlers.wordpress] (see get_site_info with type 'post_types')",
                 self.allowed_post_types
                     .iter()
                     .map(|t| format!(", {t}"))
@@ -747,31 +747,45 @@ impl WordPressHandler {
         );
         self.execute_request_with_retry(request).await
     }
-
-    /// Set featured image for existing post
-    pub(super) async fn set_featured_image(
-        &self,
-        post_id: u64,
-        media_id: u64,
-    ) -> Result<WordPressPost, McpError> {
-        let url = format!("{}/wp-json/wp/v2/posts/{}", self.base_url, post_id);
-
-        let update_data = serde_json::json!({ "featured_media": media_id });
-
-        let mut request = self.client.put(&url).json(&update_data);
-
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
-        }
-
-        info!("Setting featured image {} for post {}", media_id, post_id);
-        self.execute_request_with_retry(request).await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 応答の知らない表示の設定は、エラー（監査ログに残る）に入れない
+    /// （PR #917のレビュー）
+    #[test]
+    fn test_front_page_error_omits_an_unknown_setting() {
+        for (show, expected) in [("secret", "'unknown'"), ("posts", "'posts'")] {
+            let settings: WordPressSettings =
+                serde_json::from_value(serde_json::json!({"show_on_front": show})).unwrap();
+            let error = dispatch::check_saved_front_page(&settings, "page", None, Some(7))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    /// エラーで、トップページと投稿一覧のページのIDを取り違えない
+    /// （PR #917のレビュー）
+    #[test]
+    fn test_front_page_error_names_each_page_id() {
+        let settings: WordPressSettings = serde_json::from_value(serde_json::json!({
+            "show_on_front": "page", "page_on_front": 9, "page_for_posts": 4
+        }))
+        .unwrap();
+        let error =
+            dispatch::check_saved_front_page(&settings, "posts", settings.page_for_posts, Some(4))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("show_on_front: 'page', page_on_front: 9, page_for_posts: 4."),
+            "{error}"
+        );
+    }
+
     use crate::config::RateLimitConfig;
 
     #[test]
@@ -1267,7 +1281,10 @@ mod tests {
             text.contains("did not set media 42") && text.contains("with ID: 7"),
             "got: {text}"
         );
-        assert!(text.contains("set_featured_image"), "got: {text}");
+        assert!(
+            text.contains("update_post with this ID and featured_media_id"),
+            "got: {text}"
+        );
         assert_eq!(result["isError"], false);
         assert_eq!(captured.lock().await.len(), 1);
 
@@ -1282,120 +1299,6 @@ mod tests {
             text.contains("\nPreview: https://example.com/?p=7&preview=true"),
             "got: {text}"
         );
-    }
-
-    /// 前の版のツールの名前は、今のツールとして動かし、次の版でなくなることと
-    /// 代わりのツールを結果に書き添える。以前の`create_post_with_featured_image`
-    /// は、画像が無ければ送らずに断る（#795）
-    #[tokio::test]
-    async fn test_renamed_tools_still_work() {
-        let (base_url, captured) = spawn_body_capturing_server(post_response_json("t")).await;
-        let handler = handler_for_local_server(base_url);
-        for (old, current, args) in [
-            (
-                "create_advanced_post",
-                "create_post",
-                serde_json::json!({"title": "t", "content": "c", "post_type": "page"}),
-            ),
-            (
-                "create_post_with_categories_tags",
-                "create_post",
-                serde_json::json!({"title": "t", "content": "c"}),
-            ),
-            (
-                "create_post_with_featured_image",
-                "create_post",
-                serde_json::json!({"title": "t", "content": "c", "featured_media_id": 0}),
-            ),
-            (
-                "update_post_categories_tags",
-                "update_post",
-                serde_json::json!({"post_id": 7, "tags": []}),
-            ),
-        ] {
-            let result = call_tool_with(&handler, old, args).await.unwrap();
-            let text = tool_text(&result);
-            assert!(
-                text.ends_with(&format!(
-                    "Note: the tool {old} will be removed in the next version of mcp-rs. Use {current} instead, with the same arguments"
-                )),
-                "{old}: {text}"
-            );
-        }
-        assert_eq!(captured.lock().await.len(), 4);
-        // 一覧には出さない
-        let tools = handler.list_tools().await.unwrap();
-        for old in [
-            "create_advanced_post",
-            "create_post_with_categories_tags",
-            "create_post_with_featured_image",
-            "update_post_categories_tags",
-        ] {
-            assert!(tools.iter().all(|tool| tool.name != old), "{old}");
-        }
-
-        let result = call_tool_with(
-            &handler,
-            "create_post_with_featured_image",
-            serde_json::json!({"title": "t", "content": "c"}),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg == "Missing featured_media_id"),
-            "{result:?}"
-        );
-        assert_eq!(captured.lock().await.len(), 4);
-    }
-
-    /// 前の版の名前で呼ばれたら、前の版のツールに無かった引数は使わない。
-    /// APIキーは前の版の名前で判定するので、そのツールにできなかったことを
-    /// させない（PR #872のレビュー）
-    #[tokio::test]
-    async fn test_renamed_tools_ignore_arguments_they_did_not_take() {
-        let (base_url, captured) = spawn_body_capturing_server(post_response_json("t")).await;
-        let handler = handler_for_local_server(base_url);
-        let result = call_tool_with(
-            &handler,
-            "update_post_categories_tags",
-            serde_json::json!({
-                "post_id": 7,
-                "tags": [],
-                "content": "書き換え",
-                "status": "publish",
-                "title": "x"
-            }),
-        )
-        .await
-        .unwrap();
-        // 以前と同じく、保存されたカテゴリー・タグを結果に出す
-        let text = tool_text(&result);
-        assert!(
-            text.contains(", Categories: ") && text.contains(", Tags: "),
-            "{text}"
-        );
-        call_tool_with(
-            &handler,
-            "create_post_with_categories_tags",
-            serde_json::json!({
-                "title": "t",
-                "content": "c",
-                "date": "2030-01-01T00:00:00",
-                "meta": {"_yoast_wpseo_metadesc": "x"},
-                "excerpt": "e"
-            }),
-        )
-        .await
-        .unwrap();
-        let bodies = captured.lock().await;
-        let sent: Vec<serde_json::Value> = bodies
-            .iter()
-            .map(|body| serde_json::from_str(body).unwrap())
-            .collect();
-        assert_eq!(sent[0], serde_json::json!({"tags": []}));
-        for key in ["date", "meta", "excerpt"] {
-            assert!(sent[1].get(key).is_none(), "{key}: {}", sent[1]);
-        }
-        assert_eq!(sent[1]["title"], "t");
     }
 
     /// 画像を設定できなかった固定ページには、`set_featured_image`（投稿だけを
@@ -1426,15 +1329,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_post_tools_send_slug() {
-        for (tool, extra) in [
-            ("create_post", None),
-            ("create_advanced_post", None),
-            (
-                "create_post_with_featured_image",
-                Some(("featured_media_id", 5)),
-            ),
-            ("create_post_with_categories_tags", None),
-            ("create_post_with_embeds", None),
+        let tool = "create_post";
+        for extra in [
+            None,
+            Some(("featured_media_id", serde_json::json!(5))),
+            Some((
+                "youtube_urls",
+                serde_json::json!(["https://youtu.be/dQw4w9WgXcQ"]),
+            )),
         ] {
             // WordPressが重複を避けて変えた、実際のスラッグを表示すること
             let (base_url, captured) =
@@ -1449,7 +1351,7 @@ mod tests {
             .into_iter()
             .collect();
             if let Some((key, value)) = extra {
-                args.insert(key.to_string(), serde_json::json!(value));
+                args.insert(key.to_string(), value);
             }
 
             let result = handler
@@ -1555,7 +1457,7 @@ mod tests {
         args.insert("status".to_string(), serde_json::json!("future"));
         let result = handler
             .call_tool(ToolCallParams {
-                name: "create_post_with_featured_image".to_string(),
+                name: "create_post".to_string(),
                 arguments: Some(args),
             })
             .await;
@@ -1773,8 +1675,10 @@ mod tests {
         let handler = handler_for_local_server(base);
         let result = handler
             .call_tool(ToolCallParams {
-                name: "get_pages".to_string(),
-                arguments: Some(list_args(serde_json::json!({"search": "about"}))),
+                name: "get_posts".to_string(),
+                arguments: Some(list_args(
+                    serde_json::json!({"post_type": "page", "search": "about"}),
+                )),
             })
             .await
             .unwrap();
@@ -2071,10 +1975,73 @@ mod tests {
             .unwrap();
         assert_eq!(result["isError"], false);
         assert!(
-            tool_text(&result).starts_with("Set featured image 42 for post 7"),
+            tool_text(&result).starts_with("Updated post ID 7"),
             "{}",
             tool_text(&result)
         );
+    }
+
+    /// `update_post`は、アイキャッチ画像が付かなかったら知らせる（#926。以前の
+    /// `set_featured_image`と同じ）。ほかの変更があれば、それは保存済みと伝える
+    #[tokio::test]
+    async fn test_update_post_says_when_featured_image_was_not_set() {
+        let mut post: serde_json::Value = serde_json::from_str(&post_response_json("t")).unwrap();
+        post["featured_media"] = serde_json::json!(0);
+        let (base_url, captured) = spawn_body_capturing_server(post.to_string()).await;
+        let handler = handler_for_local_server(base_url);
+
+        let only_image = call_tool_with(
+            &handler,
+            "update_post",
+            serde_json::json!({"post_id": 7, "featured_media_id": 42}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(only_image["isError"], true);
+        let text = tool_text(&only_image);
+        assert!(
+            text.contains("did not set media 42") && text.contains("No other change was given"),
+            "{text}"
+        );
+
+        let with_title = call_tool_with(
+            &handler,
+            "update_post",
+            serde_json::json!({"post_id": 7, "featured_media_id": 42, "title": "t"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(with_title["isError"], false);
+        let text = tool_text(&with_title);
+        assert!(
+            text.starts_with("Updated post ID 7")
+                && text.contains("did not set media 42")
+                && text.contains("The other changes are saved"),
+            "{text}"
+        );
+        let sent: serde_json::Value =
+            serde_json::from_str(captured.lock().await.last().unwrap()).unwrap();
+        assert_eq!(sent["featured_media"], 42);
+
+        // 読めないIDは、送らずに断る（前の版の名前でも）
+        let sent_before = captured.lock().await.len();
+        for (name, args) in [
+            (
+                "update_post",
+                serde_json::json!({"post_id": 7, "featured_media_id": "x"}),
+            ),
+            (
+                "set_featured_image",
+                serde_json::json!({"post_id": 7, "media_id": false}),
+            ),
+        ] {
+            let result = call_tool_with(&handler, name, args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::InvalidParams(ref text)) if text.contains("featured_media_id must be")),
+                "{name} {args}: {result:?}"
+            );
+        }
+        assert_eq!(captured.lock().await.len(), sent_before);
     }
 
     /// 抜粋に対応しない投稿タイプ（`excerpt`の無い独自の投稿タイプ）では、
@@ -2155,36 +2122,14 @@ mod tests {
             "{}",
             tool_text(&result)
         );
-        // 前の版の名前
-        let result = call_tool_with(
-            &handler,
-            "get_all_content",
-            serde_json::json!({"search": "x"}),
-        )
-        .await
-        .unwrap();
-        assert!(tool_text(&result).starts_with("Found 2 posts and 1 pages"));
-        assert!(tool_text(&result).ends_with("Use get_posts instead, with post_type 'all'"));
-        let result = call_tool_with(&handler, "get_pages", serde_json::json!({"search": "x"}))
-            .await
-            .unwrap();
-        assert!(tool_text(&result).starts_with("Found 1 pages"));
-        // 前の版のget_pagesと同じく、カテゴリー・タグの絞り込みは断る
-        let result = call_tool_with(
-            &handler,
-            "get_pages",
-            serde_json::json!({"categories": [1]}),
-        )
-        .await;
-        assert!(
-            matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains("pages have no")),
-            "{result:?}"
-        );
-
         for (args, message) in [
             (
                 serde_json::json!({"post_type": "all", "search": "x"}),
                 "takes no other arguments (not search)",
+            ),
+            (
+                serde_json::json!({"post_type": "page", "categories": [1]}),
+                "pages have no",
             ),
             (
                 serde_json::json!({"post_type": "page", "tags": [1]}),
@@ -2206,47 +2151,63 @@ mod tests {
     /// `set_front_page`は、固定ページか最新の投稿かを選ぶ
     #[tokio::test]
     async fn test_set_front_page_chooses_page_or_posts() {
-        let settings = serde_json::json!({"show_on_front": "page"}).to_string();
-        let (base, captured) =
-            spawn_routing_capturing_server(vec![("/wp-json/wp/v2/settings", settings)]).await;
-        let handler = handler_for_local_server(base);
         for (tool, args, expected_body, expected_text) in [
             (
                 "set_front_page",
                 serde_json::json!({"page_id": 9}),
                 serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
-                "Front page set to static page ID: 9 (Show on front: page)",
+                "- Show on front: page\n- Front page ID: 9",
+            ),
+            // 今のツール
+            (
+                "update_settings",
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
+                "- Show on front: page\n- Front page ID: 9",
+            ),
+            // 固定ページと、投稿の一覧のページは、いっしょに渡せる
+            (
+                "update_settings",
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9, "page_for_posts": 4}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9, "page_for_posts": 4}),
+                "- Show on front: page\n- Front page ID: 9\n- Posts page ID: 4",
+            ),
+            (
+                "update_settings",
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+                "- Show on front: posts",
             ),
             (
                 "set_front_page",
                 serde_json::json!({"show": "posts", "posts_page_id": 4}),
                 serde_json::json!({"show_on_front": "posts", "page_for_posts": 4}),
-                "Front page set to latest posts (Posts page ID: 4)",
+                "- Show on front: posts\n- Posts page ID: 4",
             ),
             (
-                "set_front_page_to_posts",
-                serde_json::json!({"page_id": 9}),
+                "set_front_page",
+                serde_json::json!({"show": "posts"}),
                 serde_json::json!({"show_on_front": "posts"}),
-                "Front page set to latest posts",
+                "- Show on front: posts",
             ),
-            // 0は、投稿の一覧のページの割り当てを外す（v0.32.0と同じ。#909）
-            (
-                "set_front_page_to_posts",
-                serde_json::json!({"posts_page_id": 0}),
-                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
-                "Front page set to latest posts (no posts page)",
-            ),
+            // 0は、投稿の一覧のページの割り当てを外す（#909）
             (
                 "set_front_page",
                 serde_json::json!({"show": "posts", "posts_page_id": 0}),
                 serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
-                "Front page set to latest posts (no posts page)",
+                "- Show on front: posts",
             ),
         ] {
-            captured.lock().await.clear();
+            // WordPressは、保存した設定を返す
+            let (base, captured) = spawn_routing_capturing_server(vec![(
+                "/wp-json/wp/v2/settings",
+                expected_body.to_string(),
+            )])
+            .await;
+            let handler = handler_for_local_server(base);
             let result = call_tool_with(&handler, tool, args).await.unwrap();
             assert!(
-                tool_text(&result).starts_with(expected_text),
+                tool_text(&result).contains(expected_text),
                 "{}",
                 tool_text(&result)
             );
@@ -2254,6 +2215,35 @@ mod tests {
                 serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
             assert_eq!(sent, expected_body, "{tool}");
         }
+        // 応答が、求めたものと違えば、できたとは言わない（#910）
+        for (args, saved) in [
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
+            ),
+            (
+                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+            ),
+            (
+                serde_json::json!({"page_id": 9}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 3}),
+            ),
+        ] {
+            let (base, _) = spawn_routing_capturing_server(vec![(
+                "/wp-json/wp/v2/settings",
+                saved.to_string(),
+            )])
+            .await;
+            let handler = handler_for_local_server(base);
+            let result = call_tool_with(&handler, "set_front_page", args.clone()).await;
+            assert!(
+                matches!(result, Err(McpError::ExternalApi(ref msg)) if msg.contains("did not save the front page as asked")),
+                "{args}: {result:?}"
+            );
+        }
+        let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
+        let handler = handler_for_local_server(base);
         for (args, message) in [
             (serde_json::json!({}), "Missing page_id"),
             (serde_json::json!({"show": "page"}), "Missing page_id"),
@@ -2326,18 +2316,6 @@ mod tests {
             "{content}"
         );
 
-        // 前の版のcreate_advanced_postは、埋め込みの引数を読まなかった
-        captured.lock().await.clear();
-        call_tool_with(
-            &handler,
-            "create_advanced_post",
-            serde_json::json!({"title": "t", "content": "c", "youtube_urls": ["https://youtu.be/dQw4w9WgXcQ"]}),
-        )
-        .await
-        .unwrap();
-        let sent: serde_json::Value = serde_json::from_str(&captured.lock().await[0]).unwrap();
-        assert_eq!(sent["content"], "c");
-
         let result = call_tool_with(
             &handler,
             "create_post",
@@ -2364,28 +2342,12 @@ mod tests {
         // ブロックパターン（#786）、46〜50個目はメニュー（#786）。51〜55個目は、運用の小さな
         // 道具（コメントの一括処理・サイトヘルス・投稿者・使われていないメディア・
         // Markdownの書き出し。#814）。56個目は、ページの表示の速さを測る
-        // `measure_page_speed`（#838）
-        assert_eq!(tools.len(), 56);
-        for old in [
-            "get_categories",
-            "get_tags",
-            "create_category",
-            "update_category",
-            "delete_category",
-            "create_tag",
-            "update_tag",
-            "delete_tag",
-            "get_pages",
-            "get_all_content",
-            "set_front_page_to_posts",
-            "create_post_with_embeds",
-        ] {
-            assert!(tools.iter().all(|t| t.name != old), "{old}");
-            let current = current_tool_name(old).unwrap();
-            assert!(
-                tools.iter().any(|t| t.name == current),
-                "{old} -> {current}"
-            );
-        }
+        // `measure_page_speed`（#838）。57個目は、外部リンクを確かめる
+        // `check_external_links`（#895）
+        // 読み取りと削除のツールをまとめて、40個にした（#926。21個をなくし、
+        // `check_site`・`get_site_info`・`check_post`・`delete_item`を足した）。
+        // 書き込みのツールもまとめて、37個にした（`set_featured_image`・
+        // `update_comment`・`set_front_page`をなくした）
+        assert_eq!(tools.len(), 37);
     }
 }

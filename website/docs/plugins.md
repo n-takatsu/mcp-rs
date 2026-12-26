@@ -47,9 +47,46 @@ So:
 - In HTTP mode, give each API key only the tools it needs; a key limited to `@read_only` does not get plugin tools unless you allow them ([`trust_annotations`](#what-mcp-rs-enforces))
 - Read its tool descriptions after adding it (the MCP client shows them, or ask it to list the tools)
 
+### Trust levels
+
+From v0.34.0, mcp-rs shows each plugin's trust level: in `mcp-rs plugin list`, on the `mcp-rs plugin ui` page, in `mcp-rs check`, in the log line when the plugin starts, and in `mcp_rs_status`.
+
+| Level | Meaning |
+|---|---|
+| `official` | Made by mcp-rs |
+| `community` | Reviewed |
+| `unverified` | Neither: mcp-rs has not checked who made the plugin or what it does |
+
+The level is not something a config file can claim: mcp-rs decides it from a trust list signed with the mcp-rs key, `plugin-trust.json` and its signature `plugin-trust.json.sig` in `~/.config/mcp-rs` (v0.34.0 and later). The list holds the sha256 digests of the official and reviewed plugins, and a plugin gets a level from the list only when what it runs has one of them:
+
+- In a container or on Kubernetes: an image pinned by digest (`...@sha256:<64 hex digits>`). An image with only a tag is `unverified`, because what the tag points to can change. So is one whose `docker_command` is not `docker` or `podman`, or whose `kubectl_command` is not `kubectl` (a path, or the name of another program), because that program could run something other than the image
+- As a child process: a `command` that is the path of the program file (a relative path is from the folder of the config file). A name looked up in `PATH`, such as `npx`, is `unverified`, because what it runs is not fixed. So is a plugin whose `env` sets a variable that makes the program load other code (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT` or the `DYLD_*` ones). Such a variable cannot be stored with `mcp-rs plugin keyring` for a child process: write it in `env`
+
+mcp-rs reads the list once when it starts (after replacing it, start mcp-rs again). If the list is missing, every plugin is `unverified`. If it cannot be used (its signature does not match, it was changed after signing, or this version of mcp-rs cannot read it), every plugin is `unverified` too, and `mcp-rs check` and the log say why. Without the list, **every plugin is `unverified`**, whatever its `[[plugins]]` says.
+
+From v0.34.0, each [release](https://github.com/n-takatsu/mcp-rs/releases) has the plugins in this repository (`mcp-rs-microcms`, `mcp-rs-mastodon`, `mcp-rs-redirection`, `mcp-rs-acf` and `mcp-rs-woocommerce`, for Windows, macOS (Apple silicon) and Linux) and the trust list for them, signed by the release workflow. To use them as `official`:
+
+1. Download `plugin-trust.json` and `plugin-trust.json.sig` from the release into `.config/mcp-rs` in your home folder, next to `config.toml`. The home folder is `HOME` if it is set and not empty, otherwise `USERPROFILE` (so on Windows it is usually `%USERPROFILE%\.config\mcp-rs`)
+2. Download the plugin's file for your OS from the same release (such as `mcp-rs-woocommerce-v0.34.0-x86_64-pc-windows-msvc.zip`), and unpack it
+3. In its `[[plugins]]`, write the path of the program as `command`, such as `command = 'C:\Users\you\mcp-rs-plugins\mcp-rs-woocommerce.exe'`
+4. Run `mcp-rs check`: it shows the list (`plugin trust list`), and `mcp-rs plugin list` shows the plugin as `official`
+
+The list holds the plugins of its own release. When you update the plugins, download the list of the same release. A program you build yourself from the source is not in the list (its digest differs), so it is `unverified`.
+
+For an unverified plugin:
+
+- `mcp-rs plugin add` (and the page) says so and what it means before adding it, and adds it only if you answer `y` (the default is not to add it)
+- `mcp-rs plugin keyring set` asks whether to give the plugin environment variables before asking for any, and stores nothing unless you answer `y`
+- When it runs as a child process (not in a container or on Kubernetes), `mcp-rs check` warns, and so does the log each time mcp-rs starts it
+- From v0.34.0, it can only read the sites in its `wordpress_sites` and `api_sites`: mcp-rs sends only its `GET` requests to them, unless you write `allow_site_writes = true` in its `[[plugins]]`. With that setting, `mcp-rs check` and the log each time mcp-rs starts it warn that the plugin can create, change and delete what the site's account can (see [Using a WordPress site registered in mcp-rs](#using-a-wordpress-site-registered-in-mcp-rs))
+
+An `official` plugin may send requests other than `GET` without `allow_site_writes`. A `community` plugin may do so only if the list says its review allowed it; otherwise it is treated like an unverified plugin here, and needs `allow_site_writes = true` (with the same warnings).
+
+The log line and `mcp_rs_status` also show the name, version and website the plugin gives for itself (`serverInfo` in its `initialize` answer), such as `it calls itself 'GitHub MCP Server' 1.2.0 (https://github.com/github/github-mcp-server)`. The plugin chooses these, so they help you recognize it but prove nothing: the trust level never comes from them. Control characters are removed, values you gave the plugin (its `env` values, keyring values and `args`, as on its standard error) are shown as `***`, long values are cut, and only `http` and `https` addresses are shown.
+
 ## Before you add a plugin
 
-- **Edit the config file your MCP client actually uses.** That is the file passed with `--config` in your client's MCP settings (for Claude Desktop, the `args` of the mcp-rs entry in `claude_desktop_config.json`). If you keep more than one mcp-rs config file, changes to the others have no effect. When a plugin is configured and `[server] log_level` is `info` (the default) or more detailed, the mcp-rs log has one line for each `[[plugins]]` entry: `Plugin '<name>' started with N tools`, `Plugin '<name>' is not available: ...` (it failed to start), `Plugin '<name>' is disabled` (`enabled = false`), or `Plugin '<name>' is not started: another plugin has the same name`. With `warn`, only the second and the last appear, and with `error`, none do, so check `log_level` first. If none of them appears at `info`, mcp-rs did not read your `[[plugins]]`
+- **Edit the config file your MCP client actually uses.** That is the file passed with `--config` in your client's MCP settings (for Claude Desktop, the `args` of the mcp-rs entry in `claude_desktop_config.json`). If you keep more than one mcp-rs config file, changes to the others have no effect. When a plugin is configured and `[server] log_level` is `info` (the default) or more detailed, the mcp-rs log has one line for each `[[plugins]]` entry: `Plugin '<name>' started with N tools` (from v0.34.0 followed by how it runs, its [trust level](#trust-levels) and the name it gives for itself), `Plugin '<name>' is not available: ...` (it failed to start), `Plugin '<name>' is disabled` (`enabled = false`), or `Plugin '<name>' is not started: another plugin has the same name`. With `warn`, only the second and the last appear, and with `error`, none do, so check `log_level` first. If none of them appears at `info`, mcp-rs did not read your `[[plugins]]`
 - **If a plugin stops, read the reason in `mcp_rs_status`.** From v0.33.0, when a plugin's process exits (for example, because a folder or command in its `args` does not exist), mcp-rs adds the exit code and the last 5 lines of the plugin's standard error (with the values described under [Output separation](#what-mcp-rs-enforces) hidden, each line cut at 300 characters) to the warning in its log and to `mcp_rs_status` ("Handlers and plugins that failed to start" if it stopped while starting, or `stopped (...)` in the plugin's state under "Handlers" if it stopped later, whether during a tool call or between calls), so you can see why even with `log_level = "warn"`. `mcp_rs_status` shows these only to callers that may use every tool. The `initialize` response also tells the MCP client which plugins failed to start, in its `instructions` (names only; not to an unauthenticated HTTP caller, and not to a caller limited to some tools), so the client can tell you why their tools are missing. A plugin that stopped is not started again by itself. After fixing the cause: if it failed to start, save the config file again (see [Changing plugins while mcp-rs runs](#changing-plugins-while-mcp-rs-runs)); if it stopped after it started, saving the file unchanged does not restart it, so restart mcp-rs or change the plugin's `[[plugins]]` entry
 - **Delete the old `[plugins]` section first.** Config files made from the templates of v0.18.1 and earlier may contain a `[plugins]` section (with keys such as `search_paths`, `auto_load`, and `max_plugins`) and `[plugins.*]` subsections. mcp-rs never used them, and ignores them on their own. But a file cannot contain both `[plugins]` and `[[plugins]]`: mcp-rs fails to start with a `duplicate key` error. Delete the old section, including its subsections, before adding `[[plugins]]`
 
@@ -92,7 +129,7 @@ mcp-rs plugin keyring show example  # what the entry is for and the variable nam
 mcp-rs plugin keyring delete example
 ```
 
-`set` takes the plugin name. It stores the variables in the entry named by `keyring` in the plugin's `[[plugins]]`; without `keyring`, the entry is named after the plugin, and `set` offers to add `keyring = "example"` (keeping a backup copy and the comments). Running `set` again keeps the stored variables and adds or replaces the ones you enter. `show` and `delete` take the entry name. `--config <path>` works as for the other `mcp-rs plugin` commands.
+`set` takes the plugin name. For an `unverified` plugin (see [Trust levels](#trust-levels)), it first asks whether to give the plugin environment variables at all, and stores nothing unless you answer `y` (v0.34.0 and later). It stores the variables in the entry named by `keyring` in the plugin's `[[plugins]]`; without `keyring`, the entry is named after the plugin, and `set` offers to add `keyring = "example"` (keeping a backup copy and the comments). Running `set` again keeps the stored variables and adds or replaces the ones you enter. `show` and `delete` take the entry name. `--config <path>` works as for the other `mcp-rs plugin` commands.
 
 ```toml
 [[plugins]]
@@ -102,7 +139,7 @@ env = { EXAMPLE_REGION = "eu" }   # variables in env and in the entry are both p
 ```
 
 - The entry is tied to the plugin's settings as they were when you ran `set`: everything in its `[[plugins]]` that decides what runs, where, and with what (`command`, `args`, `env`, `working_dir`, and all of `[plugins.container]` or `[plugins.kubernetes]`, such as `mounts`, `network`, `docker_command`, `context` and `namespace`), compared exactly as written. mcp-rs passes the variables only to a plugin whose settings still match, so a config file someone else wrote cannot hand them to another program
-- Not tied: `name`, `enabled`, `keyring`, `call_timeout_seconds`, `max_response_bytes`, `rate_limit`, `trust_annotations`, `wordpress_sites`, the resource limits (`memory`, `cpus`, `cpu`, `pids_limit`), `start_timeout_seconds`, `image_pull_policy`, and the image's tag and digest (so updating the image needs nothing). After changing anything else, run `set` again
+- Not tied: `name`, `enabled`, `keyring`, `call_timeout_seconds`, `max_response_bytes`, `rate_limit`, `trust_annotations`, `wordpress_sites`, `api_sites`, `allow_site_writes`, the resource limits (`memory`, `cpus`, `cpu`, `pids_limit`), `start_timeout_seconds`, `image_pull_policy`, and the image's tag and digest (so updating the image needs nothing). After changing anything else, run `set` again
 - Without `working_dir`, a child-process plugin with `keyring` runs in the folder of the config file (not the folder mcp-rs was started in, so a relative path in the arguments always means the same file). A plugin on Kubernetes with `keyring` must set both `context` and `namespace`
 - `show` and the error messages show the image or the command and the number of arguments, not the arguments or the values of `env`
 - A variable may be either in `env` or in the entry, not in both: if both have it, the plugin does not start (on Windows, names that differ only in case are the same variable). In a container or on Kubernetes, the names in the entry follow the same rules as `env` there: in a container, not `PATH` or `DOCKER_*`; on Kubernetes, only letters, digits, `-`, `.` and `_`, and not the proxy variables with `network = "allowlist"`. `set` refuses such a name before asking for its value
@@ -118,6 +155,7 @@ From v0.32.0, a plugin can use the WordPress sites that mcp-rs itself uses ([han
 [[plugins]]
 name = "shop"
 wordpress_sites = ["shop"]   # the <name> of [handlers.wordpress.sites.<name>] (even with one site there); when url is written directly in [handlers.wordpress], the name is "default"
+# allow_site_writes = true   # let this unverified plugin create, change and delete (v0.34.0 and later; default: only GET)
 
 [plugins.container]
 image = "ghcr.io/example/woocommerce-mcp@sha256:..."
@@ -143,6 +181,7 @@ What mcp-rs enforces:
 - **Only the REST API of that site**, over HTTPS. mcp-rs does not follow redirects, so the credentials are never sent to another address
 - **Only during the tool call it belongs to**: a request sent at any other time (for example while the plugin starts), or whose `requestId` is another call (for example one that was cancelled or answered already), is refused. The request belongs to the call: when the call is cancelled or reaches `call_timeout_seconds`, mcp-rs stops waiting for the site, but a request already sent to the site runs to the end and is recorded in the audit log. If the call ends before the plugin gets the answer, mcp-rs stops the plugin, because it would keep waiting for that answer. When the plugin stops (mcp-rs ends, or the plugin is removed or changed), mcp-rs waits up to 10 seconds for requests still being sent, so that they are recorded. A request that takes longer (a site's `timeout_seconds` is 30 seconds by default) may not be recorded; the log then says so
 - **Audit log and rate limit**: each request that passes the checks above is recorded in the audit log (plugin, site, method, the status, and who called the tool). A request refused by the checks (for example, a path outside `/wp-json/`) is not sent and not recorded; the plugin gets an error. Of the path, the first three parts after `/wp-json/` (the namespace and the first part of the route, such as `wc/v3/products`) are recorded as they are, and of the parts after them, only the ones that are digits only (such as IDs, for example `123456` in `/wp-json/wc/v3/products/123456`); other parts become `*`. So do not use a plugin that passes a secret value in the first three parts, or a secret number in any part, of the path. When the site answered but its body could not be read (for example, larger than 8 MB), the status is recorded too, and limited by the site's `rate_limit` (counted for each plugin, apart from the WordPress tools of mcp-rs)
+- **Only `GET` from an unverified plugin, unless you allow more** (v0.34.0 and later): a plugin that creates, changes or deletes needs `allow_site_writes = true` in its `[[plugins]]` when it is [unverified](#trust-levels) (for example, without the trust list, or when you built it yourself), or `community` without the review's permission to write. Without it, mcp-rs refuses its other requests without sending them, and the plugin gets an error that names the setting. Write it only for a plugin you trust: with it, the next point applies in full
 - **Otherwise, what the plugin can do with the site is limited only by the WordPress user**: it can do anything the WordPress user can do through the REST API, including changing and deleting content. Name a site only for a plugin you trust, and use a WordPress user with only the roles the plugin needs. With an API key or token limited to `@read_only` in HTTP mode, a plugin's tools are left out unless you set `trust_annotations = true`; a tool that the plugin marks read-only (`readOnlyHint`) can send only `GET` requests to the site (whether or not `trust_annotations` is set), so a plugin cannot use such a tool to change the site; still check the plugin before setting it, because a `GET` can also read anything the WordPress user can read
 - Changes to `[handlers.wordpress]` take effect when mcp-rs restarts, also for plugins
 
@@ -196,6 +235,7 @@ What mcp-rs enforces is the same as for WordPress sites:
 
 - **Only the sites you name**, from `[api_sites]` of the config file, over HTTPS, and only under `path_prefix` of `url`. mcp-rs does not follow redirects. The stored key is tied to the scheme, host and port of the URL given to `api-site-keyring set`: when `url` in the config file has another one, mcp-rs does not send the key, and the plugin does not start. `mcp-rs check` reports a missing or mismatched key, also with `--offline`
 - **Only during the tool call it belongs to**, and only `GET` from a tool that the plugin marks read-only
+- **Only `GET` from an unverified plugin**, unless its `[[plugins]]` has `allow_site_writes = true`
 - **Audit log and rate limit**: each request is recorded in the audit log (plugin, site, method, the status, and who called the tool) and limited by the site's `rate_limit`, counted for each plugin. Of the path, the part after `path_prefix` is recorded with its first three parts as they are (such as `api/v1/blogs` when `path_prefix` is `/`), and of the parts after them, only the ones that are digits only; other parts become `*`
 - **Otherwise, what the plugin can do is limited only by the key**: it can do anything the key allows, including changing and deleting content. Use a key with only the permissions the plugin needs (microCMS lets you choose the methods and the APIs for each key)
 - Changes to `[api_sites]` and to the stored key take effect when mcp-rs restarts
@@ -236,6 +276,7 @@ timeout_seconds = 20     # shorter than the plugin's call_timeout_seconds (30 by
 name = "microcms"
 command = "C:/tools/mcp-rs-microcms.exe"   # where you put the program
 api_sites = ["blog"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
 # Optional; the defaults match microCMS's blog template:
 # env = { MICROCMS_ENDPOINT = "blogs", MICROCMS_TITLE_FIELD = "title", MICROCMS_CONTENT_FIELD = "content" }
 ```
@@ -248,12 +289,196 @@ api_sites = ["blog"]
 - When a request that changes content fails after it may have reached microCMS (microCMS answered with success but the rest of the answer could not be read, microCMS answered with a server error (5xx), or the request failed while waiting for the answer), the plugin's error says so: check in microCMS's admin screen before trying again, so that the draft is not created twice. When the tool call itself reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`) and does not say so: check in the admin screen then too
 - The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
 
+### The Mastodon plugin
+
+From v0.34.0, the mcp-rs repository also has a plugin that announces your articles on [Mastodon](https://joinmastodon.org/): [`plugins/mastodon`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/mastodon). It uses `api_sites` like the microCMS plugin, so the plugin never holds your access token. With the config below, mcp-rs offers its tools as `mastodon__<tool>`.
+
+| Tool (offered as `mastodon__<tool>`) | What it does | Request to Mastodon |
+|---|---|---|
+| `draft_post` | Posts nothing. Shows what `post_status` would send (the text, visibility, and the time in UTC if scheduled), its length as Mastodon counts it (estimated) against the server's limit, and problems to fix (too long, no URL) | `GET /api/v2/instance` (the limit only) |
+| `post_status` | Posts the announcement, or schedules it with `scheduled_at` (with the time zone, at least 5 minutes ahead). `visibility` is `public` (default), `unlisted` or `private`; also `spoiler_text` (a content warning) and `language` | `POST /api/v1/statuses` |
+| `get_scheduled_posts` | Lists the scheduled posts, with their IDs, times (UTC), visibility and text | `GET /api/v1/scheduled_statuses` |
+| `cancel_scheduled_post` | Cancels a scheduled post (`scheduled_id`), so it is never posted | `DELETE /api/v1/scheduled_statuses/<id>` |
+| `get_post_reactions` | Reads the favourites, boosts, replies and quotes of posts, with their totals: give the posts' IDs (`status_ids`, up to 20), or an article's URL (`url`) to find your own recent posts that contain it (40 posts a page, `pages` up to 5; replies and boosts are not searched; a post counts when one of its links is the URL, ignoring a `/` at the end). When the call has spent 40 seconds on requests, it sends no more and returns what it read, with `incomplete` (and the IDs not read in `not_read`) | `GET /api/v1/statuses/<id>`, or `GET /api/v1/accounts/verify_credentials` and `GET /api/v1/accounts/<id>/statuses` |
+
+A post is public at once and is hard to take back, so the plugin keeps checking and posting apart:
+
+- `draft_post` is marked read-only, so mcp-rs lets it send only `GET`: it cannot post. Its result tells the AI to show the draft to you and to call `post_status` only after you approve it
+- `post_status` is not read-only, so MCP clients that ask before running such tools ask you first. Check that the text is the one you approved before you allow it. The plugin cannot tell whether you saw the draft: keep your MCP client asking before tools that are not read-only, at least for this one
+- To announce an article that is scheduled to be published, give `post_status` the article's publication time as `scheduled_at`, so the announcement does not come before the article. Mastodon keeps the scheduled post and posts it at that time, even when mcp-rs is not running. If the article's time changes, cancel the scheduled post and schedule it again
+- `direct` (a private message to the people mentioned) is not offered, nor are media and polls
+- Mastodon does not tell how many people saw a post or clicked its link, so `get_post_reactions` returns the reactions only. Use them to find which articles people responded to, for example when choosing old articles to update
+- The length from `draft_post` follows Mastodon's rules as far as the plugin can tell (each URL counts as the server's `characters_reserved_per_url`, 23 by default; a mention of an account on another server, such as `@name@example.social`, as `@name`; the rest is counted by what is seen as one character, so an emoji with a skin tone is one; the content warning counts too). Mastodon decides: a post that is too long is refused, and nothing is posted
+
+Build it from a clone of the repository:
+
+```bash
+cargo build --release --manifest-path plugins/mastodon/Cargo.toml
+# the program: plugins/mastodon/target/release/mcp-rs-mastodon (.exe on Windows)
+```
+
+Make an access token on your Mastodon server: **Preferences** → **Development** → **New application**. Give it a name (such as `mcp-rs`), and in **Scopes** choose only `write:statuses`, `read:statuses` and `profile` (`profile` is used only to find your posts by URL; on servers older than Mastodon 4.3, choose `read:accounts` instead). Submit, open the application, and copy **Your access token**. Store it with `mcp-rs api-site-keyring set social`: the URL is your server's (such as `https://mastodon.social`), the header `Authorization`, and the value `Bearer <your access token>`. Then:
+
+```toml
+[api_sites.social]
+url = "https://mastodon.social"   # your server
+keyring = "social"
+path_prefix = "/api/"
+timeout_seconds = 10
+
+[[plugins]]
+name = "mastodon"
+command = "C:/tools/mcp-rs-mastodon.exe"   # where you put the program
+api_sites = ["social"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
+call_timeout_seconds = 60
+```
+
+- The token can post as you. Give it only the scopes above: without `write:accounts` or `write:follows`, a plugin cannot change your profile or whom you follow
+- Keep `timeout_seconds` and `call_timeout_seconds` as above. `get_post_reactions` may send several requests in one call: it starts no new request after 40 seconds, so with `timeout_seconds = 10` the call ends within about 50 seconds of starting, inside `call_timeout_seconds = 60`. The 50 seconds do not include waiting for an earlier call to the same plugin to finish, which `call_timeout_seconds` counts too: call the tools one at a time. If a tool call reaches `call_timeout_seconds`, mcp-rs stops the plugin, as for microCMS, and its tools fail until mcp-rs restarts
+- When posting fails after the request may have reached Mastodon (Mastodon answered with success but the rest of the answer could not be read, answered with a server error (5xx), answered a scheduled post without its time, or the request failed while waiting for the answer), the error says so: check your profile and `get_scheduled_posts` before trying again, so that the announcement is not posted twice. When the tool call itself reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`) and does not say so, but the post may still have been made. mcp-rs has stopped the plugin then, so `get_scheduled_posts` fails until mcp-rs restarts: check your profile and scheduled posts on Mastodon itself, or restart mcp-rs and call `get_scheduled_posts`. A failed call is not a sign that nothing was posted or scheduled
+- The plugin does not connect to the internet itself, so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
+### The Redirection plugin
+
+From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [Redirection](https://redirection.me/): [`plugins/redirection`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/redirection). It uses [`wordpress_sites`](#using-a-wordpress-site-registered-in-mcp-rs), so it uses a site registered in mcp-rs without being given its password. Use it, for example, after changing an article's slug with `update_post`: add a 301 from the old URL, so that visitors and search engines reach the new one. With the config below, mcp-rs offers its tools as `redirection__<tool>`.
+
+| Tool (offered as `redirection__<tool>`) | What it does | Request to the site |
+|---|---|---|
+| `get_redirects` | Lists the redirects, one page at a time (`per_page` from 5 to 200, `page` from 1), with the total. `search` (in the source), `target`, `group_id` and `enabled` narrow it. Each redirect has its ID, source, target, HTTP code, whether it is enabled, hits and last access | `GET /wp-json/redirection/v1/redirect` |
+| `get_redirect_groups` | Lists the groups (Redirection keeps each redirect in a group), with their IDs, names and how many redirects they have: all of them, up to 1000 by ID. With more, the result says so; see the rest in Redirection's admin screen | `GET /wp-json/redirection/v1/group`, a page of 200 at a time |
+| `create_redirect` | Adds a redirect from `source` (a path on the site, such as `/2024/05/old-slug/`) to `target` (a path on the site, or a URL starting with `https://` or `http://`), with `code` 301 (default), 302, 307 or 308, and an optional `title` (a note, at most 500 bytes in UTF-8: about 160 Japanese characters). It goes in `group_id`, or in the first enabled group of WordPress redirects (usually "Redirections") | `GET` the groups and the redirects of the source and target (and, for a full-URL target, `GET /wp-json/wp/v2/settings` for the site's address), then `POST /wp-json/redirection/v1/redirect` |
+| `update_redirect` | Changes a redirect (`redirect_id`): its `target`, `code` or `title` (an empty `title` removes it), or turns it off (`enabled: false`) or on again. Only redirects to a URL, and the target only of redirects matched by URL alone (not, for example, by login status); the source cannot be changed | `GET` the redirect, then `POST /wp-json/redirection/v1/redirect/<id>` for the target, code and title, and `POST /wp-json/redirection/v1/bulk/redirect/disable` (or `enable`) to turn it off or on |
+
+- **Checks before adding**: `create_redirect` refuses a source that already has a redirect (it names the redirect, to change with `update_redirect`), a redirect to itself, and a redirect whose target already sends visitors back to the source (they would be sent back and forth). Sources and targets are compared ignoring case, a `/` at the end and %-encoding (`/%E7%8C%AB/` is the same as `/猫/`, which is how Redirection keeps it), and a full URL of the site itself (such as `https://example.com/new/`) counts as its path; the site's address comes from WordPress's settings, and when it cannot be read, the result says that full-URL targets were not checked. Redirection finds sources by the text they contain, so the plugin reads all the redirects whose source contains the new one, up to 1000; with more, it adds nothing and says so. Redirects with regular expressions are not compared, and the plugin does not add them
+- **No deleting**: the plugin does not delete redirects. Turn one off with `update_redirect` (`enabled: false`), and delete it in Redirection's admin screen (**Tools** → **Redirection**) if needed. Redirects added and changed by the plugin work at once on the site
+- **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to manage Redirection, which usually means an administrator. If the user is not, the tools fail with 401 or 403. If Redirection is not active on the site, they fail with 404
+- `get_redirects` and `get_redirect_groups` are marked read-only, so mcp-rs lets them send only `GET`. `create_redirect` and `update_redirect` are not, so MCP clients that ask before running such tools ask you first
+- When adding or changing fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_redirects` before trying again. When the change was made but reading it back failed, or (with `update_redirect`) the target, code or title was changed but turning the redirect off or on failed, the error says that too
+- A tool sends several requests in one call (`create_redirect` more than 20 when many redirects contain the source or the target). It starts no new request after 40 seconds and then fails; when it stops before adding, nothing has been changed. Keep the site's `timeout_seconds` (in `[handlers.wordpress.sites.<name>]`, 30 seconds by default) short and the plugin's `call_timeout_seconds` long enough, for example `timeout_seconds = 10` and `call_timeout_seconds = 60` (as below), so that the call ends within about 50 seconds of starting. The 50 seconds do not include waiting for an earlier call to the same plugin to finish, which `call_timeout_seconds` counts too: call the tools one at a time. If a call still reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`), and mcp-rs stops the plugin, so its tools fail until mcp-rs restarts: a redirect may have been added or changed anyway, so check in Redirection's admin screen (or with `get_redirects` after restarting mcp-rs) before trying again
+
+Build it from a clone of the repository:
+
+```bash
+cargo build --release --manifest-path plugins/redirection/Cargo.toml
+# the program: plugins/redirection/target/release/mcp-rs-redirection (.exe on Windows)
+```
+
+Then name the site (`blog` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
+
+```toml
+[handlers.wordpress.sites.blog]
+# url and the credentials, as they are
+timeout_seconds = 10
+
+[[plugins]]
+name = "redirection"
+command = "C:/tools/mcp-rs-redirection.exe"   # where you put the program
+wordpress_sites = ["blog"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
+call_timeout_seconds = 60
+```
+
+- With more than one site in `wordpress_sites`, every tool takes `site`
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
+### The ACF plugin
+
+From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [Advanced Custom Fields](https://www.advancedcustomfields.com/) (ACF): [`plugins/acf`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/acf). Like the Redirection plugin, it uses [`wordpress_sites`](#using-a-wordpress-site-registered-in-mcp-rs), so it uses a site registered in mcp-rs without being given its password. Use it to read and fill in the custom fields of an article, such as a subtitle, a rating or a hero image, which `create_post` and `update_post` cannot set (ACF's fields are not WordPress meta registered in the REST API). With the config below, mcp-rs offers its tools as `acf__<tool>`.
+
+| Tool (offered as `acf__<tool>`) | What it does | Request to the site |
+|---|---|---|
+| `get_fields` | Reads the fields of an item: `id`, and `type`, the REST base of what the ID is of (`posts`, the default; `pages`, `categories`, `tags`, or a custom post type or taxonomy such as `book`). `fields` narrows it to some field names. `format` is `light` (the default: the values as saved, such as an image's attachment ID, in the form `update_fields` takes) or `standard` (as the theme gets them, such as an image with its URL and sizes) | `GET /wp-json/wp/v2/<type>/<id>?context=edit&_fields=id,acf` |
+| `update_fields` | Changes some fields of an item: `fields` is an object of field names and their new values, up to 50 fields and 100,000 bytes of JSON. The other fields are left as they are. The result has the values before and after, so a change can be put back (`before` is read just before the change; if someone else changes the same fields in between, it is not what was overwritten) | `GET` the fields, then `POST /wp-json/wp/v2/<type>/<id>` with `{"acf": {...}}` |
+
+- **Set up ACF first**: ACF 5.11 or later is needed. ACF shows a field group in the REST API only when **Show in REST API** is turned on in the field group's settings (it is off by default), and only on the items its location rules include. In ACF 6.8.12 and later, the REST API can also be turned off for the whole site (**ACF** → **Settings**). Fields that are not shown cannot be read or changed. When an item has no fields, or a name is not one of them, the tools say so and list the item's fields
+- **Values**: `update_fields` takes the values in the form `get_fields` returns with `format: light`. For example: text and numbers as they are; an image or file as its attachment ID (upload it first with `upload_media`); a gallery or relationship as an array of IDs; true/false as a boolean; a date as `Ymd` (such as `20261220`); a link as an object with `title`, `url` and `target`; a group as an object of its sub fields; a repeater as an array of rows. A group, repeater or flexible content field is replaced as a whole, so give all of it (each row of flexible content needs `acf_fc_layout`). `null` empties a field (for an image or file field, ACF 6.0.4 or later: older versions may not accept it). ACF checks some values (for example an e-mail field) and the site answers 400; the error says which value and why
+- **Only known names**: ACF ignores names that are not its fields, so `update_fields` first reads the item's fields and refuses names that are not among them, sending nothing
+- **The change is live**: on a published post, a changed field shows on the site at once. WordPress also counts it as an update of the post (its modified date changes)
+- **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to edit the item (for example, an Editor for others' posts). The tools read with `context=edit`, so reading needs that too. Users' fields are not read or changed (users are personal data, and mcp-rs does not let plugins change users). ACF's options pages are not in the REST API, so the plugin cannot use them
+- `get_fields` is marked read-only, so mcp-rs lets it send only `GET`. `update_fields` is not, so MCP clients that ask before running such tools ask you first
+- When changing fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_fields` before trying again. If the site's answer to the change lacks a field that was changed, or has no fields at all (for example, Show in REST API was turned off in between), the result does not guess their values: they are left out of `after` and listed in `unconfirmed`, and the note asks you to check with `get_fields`
+- `update_fields` sends two requests in one call (it reads the fields, then changes them). Keep the site's `timeout_seconds` (in `[handlers.wordpress.sites.<name>]`, 30 seconds by default) short and the plugin's `call_timeout_seconds` long enough, for example `timeout_seconds = 10` and `call_timeout_seconds = 60` (as below). The time also counts waiting for an earlier call to the same plugin to finish: call the tools one at a time. If a call still reaches `call_timeout_seconds`, the error comes from mcp-rs (`did not respond within ... seconds`) and does not say whether the fields were changed, and the change may still be made: check the item in WordPress's editor, or with `get_fields`, before trying again. The request that was sent may still be under way for a while (mcp-rs can also be waiting on its rate limit), so an old value seen soon after does not prove that nothing was changed, and the change may still be saved later, over an edit made in between. Until you see the new values, treat the result as unknown: check again a little later before trying again or editing those fields. When the call ran out while a request to the site was under way, mcp-rs also stops the plugin (see [What mcp-rs enforces](#what-mcp-rs-enforces)), so its tools (`get_fields` too) fail until mcp-rs restarts; check in the editor then, or restart mcp-rs first. A call that ran out while waiting for an earlier call has sent nothing, and the plugin keeps running
+
+Build it from a clone of the repository:
+
+```bash
+cargo build --release --manifest-path plugins/acf/Cargo.toml
+# the program: plugins/acf/target/release/mcp-rs-acf (.exe on Windows)
+```
+
+Then name the site (`blog` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
+
+```toml
+[handlers.wordpress.sites.blog]
+# url and the credentials, as they are
+timeout_seconds = 10
+
+[[plugins]]
+name = "acf"
+command = "C:/tools/mcp-rs-acf.exe"   # where you put the program
+wordpress_sites = ["blog"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
+call_timeout_seconds = 60
+```
+
+- With more than one site in `wordpress_sites`, every tool takes `site`
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
+### The WooCommerce plugin
+
+From v0.34.0, the mcp-rs repository also has a plugin for the WordPress plugin [WooCommerce](https://woocommerce.com/): [`plugins/woocommerce`](https://github.com/n-takatsu/mcp-rs/tree/develop/plugins/woocommerce). Like the Redirection plugin, it uses [`wordpress_sites`](#using-a-wordpress-site-registered-in-mcp-rs), so it uses a site registered in mcp-rs without being given its password, and WooCommerce's REST API keys (consumer key and secret) are not needed. Use it to read and change the shop's products: their prices, sales and stock. It does not read or change orders or customers (they are personal data). With the config below, mcp-rs offers its tools as `woocommerce__<tool>`.
+
+| Tool (offered as `woocommerce__<tool>`) | What it does | Request to the site |
+|---|---|---|
+| `get_products` | Lists products with their ID, name, SKU, type, status, prices, stock and categories. Narrow it with `search`, `sku`, `category` (an ID), `status`, `stock_status`, `type` or `on_sale`; sort with `orderby` and `order`. `per_page` is 1 to 100 (20 by default); the result has `total` and `total_pages` | `GET /wp-json/wc/v3/products` |
+| `get_product` | Reads one product: also its sale dates, descriptions, attributes, images and, for a variable product, the IDs of its variations | `GET /wp-json/wc/v3/products/<id>?context=edit` |
+| `get_variations` | Lists the variations of a variable product (such as sizes or colours), with their attributes, prices and stock | `GET /wp-json/wc/v3/products/<product_id>/variations?context=edit` |
+| `get_product_categories` | Lists the product categories (ID, name, slug, parent, number of products), for `category` and `categories` | `GET /wp-json/wc/v3/products/categories` |
+| `create_product` | Adds a simple product. It is a **draft** unless `status` is given, so it does not show in the shop until you publish it | `POST /wp-json/wc/v3/products` |
+| `update_product` | Changes some fields of a product; the others are left as they are. The result has the values before and after, so a change can be put back | `GET` the product, then `PUT /wp-json/wc/v3/products/<id>` |
+| `update_variation` | Changes some fields of a variation, in the same way | `GET` the variation, then `PUT /wp-json/wc/v3/products/<product_id>/variations/<id>` |
+
+- **What can be changed**: `name`, `sku`, `status`, `regular_price`, `sale_price`, `date_on_sale_from`, `date_on_sale_to`, `manage_stock`, `stock_quantity`, `stock_status`, `backorders`, `short_description`, `description` and `categories` (a variation: the same without `name`, the descriptions and `categories`, and its `status` is `publish` or `private`, which turns it off). `categories` is a list of category IDs and replaces the product's categories. Images, attributes, shipping and tax settings are not changed by the plugin
+- **Values**: prices are text or numbers in the shop's currency without its symbol, such as `"1980"` or `"19.99"`; `sale_price: ""` ends a sale. Sale dates are in the site's time zone: `2026-12-24` (a date that exists, written `YYYY-MM-DD`) is the start of that day for `date_on_sale_from` and the end of that day for `date_on_sale_to`, and a time can be given as `2026-12-24T09:00:00`; `""` or `null` removes the date. `stock_quantity` sets the number in stock (it is not added to the current number)
+- **Checked before sending**: the tools read the product first and refuse, sending nothing, a sale price that is not lower than the regular price (or that has no regular price), a sale that ends before it starts, `stock_quantity` or `backorders` while WooCommerce does not count the stock (give `manage_stock: true` too) or while a variation's stock is counted on its product (`manage_stock` is `"parent"`: change the product with `update_product`), `stock_status` while it does (WooCommerce sets it from `stock_quantity`), and prices of a variable or grouped product, which WooCommerce does not keep (change the variations with `update_variation`)
+- **The change is live**: a change to a published product shows in the shop at once, and `status: "publish"` publishes a product. Orders change the stock too: `before` is read just before the change, so if an order (or someone else) changes the same fields in between, it is not what was overwritten. When the answer to a change lacks a changed field, the result does not guess its value: the field is listed in `unconfirmed`
+- **Who can use it**: the WordPress user of the site in mcp-rs needs to be allowed to manage products, for example an Administrator or a Shop manager. Reading products with `context=edit` needs that too
+- `get_products`, `get_product`, `get_variations` and `get_product_categories` are marked read-only, so mcp-rs lets them send only `GET`. The others are not, so MCP clients that ask before running such tools ask you first
+- When a change fails after the request may have reached the site (the site answered with success but the rest of the answer could not be read, it answered with a server error (5xx), or the request failed while waiting for the answer), the error says so: check with `get_product` or `get_variations` before trying again, and for `create_product`, check with `get_products` (search for its name), so that the product is not added twice
+- The change tools send two requests in one call (`update_product` and `update_variation` read the item, then change it). Keep the site's `timeout_seconds` short and the plugin's `call_timeout_seconds` long enough, as for [the ACF plugin](#the-acf-plugin) (`timeout_seconds = 10` and `call_timeout_seconds = 60` below); what to check when a call still reaches `call_timeout_seconds` is the same
+
+Build it from a clone of the repository:
+
+```bash
+cargo build --release --manifest-path plugins/woocommerce/Cargo.toml
+# the program: plugins/woocommerce/target/release/mcp-rs-woocommerce (.exe on Windows)
+```
+
+Then name the site (`shop` below is the `<name>` of `[handlers.wordpress.sites.<name>]`; `default` when `url` is written directly in `[handlers.wordpress]`):
+
+```toml
+[handlers.wordpress.sites.shop]
+# url and the credentials, as they are
+timeout_seconds = 10
+
+[[plugins]]
+name = "woocommerce"
+command = "C:/tools/mcp-rs-woocommerce.exe"   # where you put the program
+wordpress_sites = ["shop"]
+allow_site_writes = true   # it changes the site; needed while the plugin is unverified (v0.34.0 and later)
+call_timeout_seconds = 60
+```
+
+- With more than one site in `wordpress_sites`, every tool takes `site`
+- The plugin does not connect to the internet itself (mcp-rs sends its requests), so it can also run in a container with `network = "none"`; the repository does not publish an image for it
+
 ## Managing plugins from the command line
 
 From v0.32.0, `mcp-rs plugin` lists, disables, enables and removes the plugins in the config file, searches the [MCP Registry](https://registry.modelcontextprotocol.io) for servers to use as plugins, and adds them:
 
 ```sh
-mcp-rs plugin list                 # name, enabled or not, how it runs, image or command
+mcp-rs plugin list                 # name, enabled or not, trust level, how it runs, image or command
 mcp-rs plugin disable example      # enabled = false
 mcp-rs plugin enable example       # enabled = true
 mcp-rs plugin remove example       # removes the [[plugins]] entry, with [plugins.container] and the other tables under it
@@ -291,6 +516,7 @@ The page can change the config file, so mcp-rs keeps other sites from using it:
 - Of the arguments the registry gives for `docker run`, only environment variables (`-e NAME=value`) are used. The others (such as `-p` or `-v`) are not, and `add` tells you which: they could weaken the isolation. Add [`mounts`](#running-a-plugin-in-a-container) yourself if the server needs files
 - A server with only an npm or PyPI package runs as a process with `npx` or `uvx`, with your permissions and without isolation. `add` says so and adds it only if you answer `y`. The package's version is pinned (`pkg@1.2.3`, `pkg==1.2.3`): a package without an exact version in the registry (none, `latest`, `^1.2`) is refused. So is a package name that is not a plain npm or PyPI name (such as a URL or a git reference), and a package from another package registry than npmjs.org or pypi.org (`npx` and `uvx` would run a package with the same name from the default one). The arguments the registry gives for `npx` or `uvx` themselves are not used (they could make it fetch the package from somewhere else); `add` tells you which. Node.js (`npx`) or uv (`uvx`) must be installed and in `PATH` when you run `add`. Since mcp-rs does not pass its own environment variables to plugins, `add` writes the full path of `npx` or `uvx` as `command`, and in `env` the variables they need, taken from the environment you run `add` in: `PATH` (only the folders of `npx` or `uvx` and, for `npx`, of `node`, which `npx` runs on, and the system folders) and your home folder (`HOME`; on Windows `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and `TMP`). The registry cannot set these, nor `PATH`-like variables
 - `add` asks for the environment variables and arguments the registry lists. Secret values (marked `isSecret` in the registry) are not written in the config file: they are stored in the OS credential store and passed with `keyring` (see [Keeping API keys in the OS credential store](#keeping-api-keys-in-the-os-credential-store)). An argument that needs a secret value is not added; `add` tells you which. A value from the registry that contains `${...}` is not written either, since a plugin with `${...}` in `env` is not started (v0.33.0 and later; up to v0.32.0, mcp-rs would have replaced it with its own environment variable). Neither is a variable that changes how the program that starts the plugin runs (such as `LD_PRELOAD`, `HTTPS_PROXY`, `NODE_OPTIONS` or `npm_config_registry`): a container plugin's variables pass through the `docker` process too
+- Before asking whether to add the entry, `add` shows the plugin's [trust level](#trust-levels). For an `unverified` plugin, it also says what that means, and the default answer is not to add it (from v0.34.0; before, the default was to add it)
 - If the config file writes the plugins as `plugins = [...]`, the new plugin is added to that list
 - The plugin is named after the last part of the server name (`github-mcp-server`); use `--name <name>` for another name. If the config file already has a plugin with the name, nothing is written
 - `add` checks the new entry as mcp-rs does when it starts before writing it. It writes the config file first, then the credential store, so `mcp-rs uninstall` finds the entry even if storing failed (run `mcp-rs plugin keyring set <name> --config <path>` then, with the same config file)
@@ -350,7 +576,7 @@ A plugin that calls an outside API needs the network, but with `network = "bridg
 image = "example/search-mcp@sha256:..."   # pin the image by digest
 network = "allowlist"
 allowed_hosts = ["api.example.com:443"]   # host:port; "*.example.com:443" also allows its subdomains
-# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.33.0"   # default: the image of this mcp-rs version
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.34.0"   # default: the image of this mcp-rs version
 # allow_unisolated_gateway = true   # only for Docker older than 28 or Podman; see below
 ```
 
@@ -490,7 +716,7 @@ From v0.32.0, `network = "allowlist"` works on Kubernetes as well, with the same
 image = "registry.example.com/search-mcp@sha256:..."   # pin the image by digest
 network = "allowlist"
 allowed_hosts = ["api.example.com:443"]
-# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.33.0"   # default: the image of this mcp-rs version
+# egress_proxy_image = "ghcr.io/n-takatsu/mcp-rs:0.34.0"   # default: the image of this mcp-rs version
 ```
 
 mcp-rs then, before the plugin's pod starts (the Job is created suspended):

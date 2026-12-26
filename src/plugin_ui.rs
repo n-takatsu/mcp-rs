@@ -692,7 +692,7 @@ fn revision(content: &str) -> String {
 /// 一覧
 fn list(state: &UiState) -> Response {
     let result = read_config(&state.path)
-        .and_then(|content| Ok((revision(&content), plugin_summaries(&content)?)));
+        .and_then(|content| Ok((revision(&content), plugin_summaries(&content, &state.path)?)));
     match result {
         Ok((revision, plugins)) => json(
             StatusCode::OK,
@@ -952,6 +952,8 @@ image = "example/search"
         assert_eq!(answer["plugins"][0]["named"], true);
         assert_eq!(answer["plugins"][1]["enabled"], false);
         assert_eq!(answer["plugins"][1]["runs_in"], "container");
+        // 信頼度（#844）。今はすべて未検証
+        assert_eq!(answer["plugins"][1]["trust"], "unverified");
         // 引数は数だけ（`list`と同じ）
         assert!(!body.contains("server.js"), "{body}");
 
@@ -1034,6 +1036,7 @@ image = "example/search"
             "[[plugins]]
 command = \"x\"
 ",
+            std::path::Path::new("config.toml"),
         )
         .unwrap();
         let value = serde_json::to_value(&plugins).unwrap();
@@ -1124,7 +1127,13 @@ command = \"x\"
             .contains("API_KEY"));
         let third = answer(&state, "s3cret-value", &second).await;
         assert!(!third.to_string().contains("s3cret-value"), "{third}");
-        assert_eq!(third["question"]["yes_no"], true, "{third}");
+        // 未検証のプラグインは、既定が「いいえ」（#844）
+        assert_eq!(third["question"]["yes_no"], false, "{third}");
+        assert!(third["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().unwrap().contains("Trust level: unverified.")));
         assert!(third["messages"]
             .as_array()
             .unwrap()

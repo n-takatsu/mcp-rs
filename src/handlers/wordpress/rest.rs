@@ -205,21 +205,21 @@ fn is_nested_query_key(key: &str) -> bool {
 
 /// ツールの`query`を、問い合わせの組にする
 fn rest_query(query: Option<&serde_json::Value>) -> Result<Vec<(String, String)>, String> {
-    fn check_nested(key: &str, value: &serde_json::Value) -> Result<(), String> {
+    // 断った名前だけでなく、その親の名前もエラーに入れない（PR #917の
+    // レビュー）
+    fn check_nested(value: &serde_json::Value) -> Result<(), String> {
         match value {
             serde_json::Value::Object(map) => {
                 for (k, v) in map {
                     if !is_nested_query_key(k) {
-                        return Err(format!(
-                            "query key '{key}[{k}]' may contain only letters, digits, '_' and '-'"
-                        ));
+                        return Err("a name inside a query parameter is not allowed: use only letters, digits, '_' and '-'".to_string());
                     }
-                    check_nested(&format!("{key}[{k}]"), v)?;
+                    check_nested(v)?;
                 }
             }
             serde_json::Value::Array(items) => {
-                for (i, item) in items.iter().enumerate() {
-                    check_nested(&format!("{key}[{i}]"), item)?;
+                for item in items {
+                    check_nested(item)?;
                 }
             }
             _ => {}
@@ -236,13 +236,12 @@ fn rest_query(query: Option<&serde_json::Value>) -> Result<Vec<(String, String)>
     };
     for (key, value) in map {
         if !is_query_key(key) {
-            return Err(format!(
-                "query key '{key}' is not allowed: use letters, digits, '_' and '-'; names starting with '_' (except _fields) and rest_route change how WordPress handles the request"
-            ));
+            // 確かめていない名前は、エラー（監査ログに残る）に入れない（#910）
+            return Err("a query parameter name is not allowed: use letters, digits, '_' and '-'; names starting with '_' (except _fields) and rest_route change how WordPress handles the request".to_string());
         }
-        check_nested(key, value)?;
+        check_nested(value)?;
         php_query_pairs(key.clone(), value, &mut pairs).map_err(|reason| {
-            format!("{reason}: the URL query cannot carry null or empty arrays and objects; leave the parameter out")
+            format!("{reason} in query: the URL query cannot carry null or empty arrays and objects; leave the parameter out")
         })?;
     }
     Ok(pairs)
@@ -490,12 +489,26 @@ mod tests {
             (serde_json::json!({"_embed": "1"}), "is not allowed"),
             (serde_json::json!({".method": "DELETE"}), "is not allowed"),
             (serde_json::json!({"a b": 1}), "is not allowed"),
-            (serde_json::json!({"a": {"b]": 1}}), "may contain only"),
+            (
+                serde_json::json!({"a": {"b]": 1}}),
+                "a name inside a query parameter is not allowed",
+            ),
             (serde_json::json!({"ids": []}), "empty array"),
             (serde_json::json!(["x"]), "must be an object"),
         ] {
             let error = rest_query(Some(&query)).unwrap_err();
             assert!(error.contains(why), "{query}: {error}");
+        }
+        // 断った名前は、エラー（監査ログに残る）に入れない（#910）
+        for query in [
+            serde_json::json!({"https://user:secret@example.com": 1}),
+            serde_json::json!({"a": {"https://user:secret@example.com": 1}}),
+            serde_json::json!({"a": {"secret": {"b]": 1}}}),
+            serde_json::json!({"a": {"secret": null}}),
+            serde_json::json!({"a": {"secret": []}}),
+        ] {
+            let error = rest_query(Some(&query)).unwrap_err();
+            assert!(!error.contains("secret"), "{error}");
         }
     }
 

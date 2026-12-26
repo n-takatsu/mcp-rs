@@ -25,6 +25,7 @@ pub mod plugin_command;
 pub mod plugin_keyring;
 pub mod plugin_proxy;
 pub mod plugin_reload;
+pub(crate) mod plugin_trust;
 pub mod plugin_ui;
 pub(crate) mod private_file;
 pub mod security;

@@ -142,7 +142,7 @@ function Test-WordPressTools {
                 "get_terms",
                 "get_posts",
                 "create_post",
-                "wordpress_health_check"
+                "check_site"
             )
 
             $foundTools = @()

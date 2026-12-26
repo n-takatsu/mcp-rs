@@ -62,6 +62,39 @@ fn limited_content(content: &str) -> String {
     }
 }
 
+/// `max_chars`文字に収まるだけの項目を、途中で切らずにJSONの配列にする
+/// （#910）。1つだけで上限を超える項目は、名前だけにする（PR #917の
+/// レビュー）。返すのは、入れた項目の数とJSON
+fn whole_items(items: &[serde_json::Value], max_chars: usize) -> (usize, String) {
+    // 字下げ・区切りの分も数えるため、1つの項目の配列として数える
+    let size = |item: &serde_json::Value| {
+        serde_json::to_string_pretty(std::slice::from_ref(item))
+            .unwrap_or_default()
+            .chars()
+            .count()
+    };
+    let mut listed = Vec::new();
+    let mut chars = 0;
+    for item in items {
+        let mut item = item.clone();
+        if size(&item) > max_chars {
+            item = serde_json::json!({
+                "name": item.get("name"),
+                "note": "too long to list: read it with name"
+            });
+        }
+        chars += size(&item);
+        if chars > max_chars {
+            break;
+        }
+        listed.push(item);
+    }
+    (
+        listed.len(),
+        serde_json::to_string_pretty(&listed).unwrap_or_default(),
+    )
+}
+
 /// 再利用ブロックの`{raw, rendered}`の値の、原文
 fn raw_field(block: &serde_json::Value, key: &str) -> String {
     block
@@ -284,9 +317,12 @@ impl WordPressHandler {
                 .iter()
                 .find(|pattern| pattern.get("name").and_then(|v| v.as_str()) == Some(name))
                 .ok_or_else(|| {
-                    McpError::InvalidParams(format!(
-                        "No block pattern is named '{name}' (see get_block_patterns without name)"
-                    ))
+                    // 確かめていない名前は入れない（監査ログに残る。PR #917の
+                    // レビュー）
+                    McpError::InvalidParams(
+                        "No block pattern has the given name (see get_block_patterns without name)"
+                            .to_string(),
+                    )
                 })?;
             return Ok(format!(
                 "Block pattern {name} - Title: '{}', Categories: {}\nDescription: {}\nTo use it, copy its content into a post:\n{}",
@@ -315,12 +351,18 @@ impl WordPressHandler {
                 })
             })
             .collect();
-        let listing = serde_json::to_string_pretty(&summary).unwrap_or_default();
+        let (listed, listing) = whole_items(&summary, MAX_PATTERN_CONTENT_CHARS);
+        let more = if listed < summary.len() {
+            format!(
+                " Only the first {listed} are listed here: narrow them with category or search."
+            )
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "Found {} block patterns (of {}). Use get_block_patterns with name for one pattern's content:\n{}",
+            "Found {} block patterns (of {}).{more} Use get_block_patterns with name for one pattern's content:\n{listing}",
             summary.len(),
             patterns.len(),
-            limited_content(&listing)
         ))
     }
 }
@@ -328,6 +370,33 @@ impl WordPressHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一覧は、項目の途中で切らない（#910）
+    #[test]
+    fn test_whole_items() {
+        let items: Vec<serde_json::Value> = (0..10)
+            .map(|n| serde_json::json!({"name": format!("theme/pattern-{n}")}))
+            .collect();
+        let read = |json: &str| serde_json::from_str::<Vec<serde_json::Value>>(json).unwrap();
+        let (listed, json) = whole_items(&items, 100_000);
+        assert_eq!(listed, 10);
+        assert_eq!(read(&json), items);
+        let (listed, json) = whole_items(&items, 150);
+        assert!((1..10).contains(&listed), "{listed}");
+        assert!(json.chars().count() <= 150);
+        assert_eq!(read(&json), items[..listed]);
+        // 1つだけで上限を超える項目は、名前だけにして、後の項目も並べる
+        // （PR #917のレビュー）
+        let items = [
+            serde_json::json!({"name": "theme/large", "title": "x".repeat(500)}),
+            serde_json::json!({"name": "theme/small"}),
+        ];
+        let (listed, json) = whole_items(&items, 300);
+        assert_eq!(listed, 2);
+        assert!(json.chars().count() <= 300);
+        assert_eq!(read(&json)[0]["name"], "theme/large");
+        assert_eq!(read(&json)[1], items[1]);
+    }
 
     #[test]
     fn test_pattern_matches() {
