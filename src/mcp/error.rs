@@ -66,15 +66,20 @@ impl McpError {
             );
         }
         let text = self.to_string();
-        let at = [RAW_BODY_NOTE, PARSE_ERROR_NOTE]
-            .iter()
-            .filter_map(|note| text.find(note))
-            .min();
-        match at {
+        match response_note_at(&text) {
             Some(at) => format!("{} (response body not recorded)", &text[..at]),
             None => text,
         }
     }
+}
+
+/// エラーの文の中で、外部のサービスの応答の値が始まる位置。監査ログに残す
+/// 文を足すときは、ここより前に入れる（PR #946のレビュー）
+pub(crate) fn response_note_at(text: &str) -> Option<usize> {
+    [RAW_BODY_NOTE, PARSE_ERROR_NOTE]
+        .iter()
+        .filter_map(|note| text.find(note))
+        .min()
 }
 
 impl From<McpError> for crate::mcp::JsonRpcError {

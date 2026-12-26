@@ -359,15 +359,35 @@ pub(super) fn secrets_to_redact(
 }
 
 /// `line`の中の`secrets`を`***`にする（#861。プラグインが、渡された値を
-/// エラー等で標準エラーに書いても、mcp-rsのログに残さない）
+/// エラー等で標準エラーに書いても、mcp-rsのログに残さない）。1つずつ置き換えると、
+/// 値どうしが重なるときに残りが出て、`*`を含む値では`***`をまた置き換えて
+/// 長くなる。元の`line`で範囲をすべて求め、重なりをまとめてから、1度だけ伏せる
+/// （PR #946のレビュー）
 pub(super) fn redact_secrets(line: &str, secrets: &[String]) -> String {
-    let mut line = line.to_string();
-    for secret in secrets {
-        if line.contains(secret.as_str()) {
-            line = line.replace(secret.as_str(), "***");
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        // 同じ値どうしの重なり（`aXaXa`の中の`aXa`）も見つけるため、1文字ずつ進める
+        let step = secret.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0;
+        while let Some(at) = line[from..].find(secret.as_str()) {
+            let start = from + at;
+            ranges.push((start, start + secret.len()));
+            from = start + step;
         }
     }
-    line
+    ranges.sort_unstable();
+    let mut redacted = String::with_capacity(line.len());
+    let mut end = 0;
+    for (start, stop) in ranges {
+        // 前の範囲と重ならなければ、新しく伏せる（隣り合うだけなら、分けて伏せる）
+        if start >= end {
+            redacted.push_str(&line[end..start]);
+            redacted.push_str("***");
+        }
+        end = end.max(stop);
+    }
+    redacted.push_str(&line[end..]);
+    redacted
 }
 
 /// ログで伏せる値の、最も短い長さ（文字数）
@@ -378,6 +398,29 @@ mod tests {
     use super::*;
     use crate::config::PluginMountConfig;
     use crate::plugin_proxy::tests::*;
+
+    /// 重なる値は、まとめて1度だけ伏せる。伏せた`***`は、また伏せない
+    /// （PR #946のレビュー）
+    #[test]
+    fn test_redact_secrets_overlapping() {
+        let redact = |line: &str, secrets: &[&str]| {
+            let secrets: Vec<String> = secrets.iter().map(|s| s.to_string()).collect();
+            redact_secrets(line, &secrets)
+        };
+        assert_eq!(
+            redact("a prefixXlonger b", &["prefixX", "Xlonger"]),
+            "a *** b"
+        );
+        assert_eq!(redact("[abcdefg]", &["abc", "abcdefg"]), "[***]");
+        assert_eq!(redact("aXaXa.", &["aXa"]), "***.");
+        assert_eq!(
+            redact("秘密の値と値です", &["秘密の値", "値と値"]),
+            "***です"
+        );
+        assert_eq!(redact("onetwo", &["one", "two"]), "******");
+        assert_eq!(redact("*", &["*"; 20]), "***");
+        assert_eq!(redact("nothing", &["", "secret"]), "nothing");
+    }
 
     /// `env`の`${VAR}`と、直接書いたAPIキーらしい値を警告する。値は出さない（#866）
     #[test]

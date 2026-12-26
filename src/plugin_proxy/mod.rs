@@ -371,14 +371,11 @@ fn server_info_text(initialized: &Value, secrets: &[String]) -> Option<String> {
     // 秘密の値も、制御文字を除いた形で照合する。除いた文字列だけを伏せると、
     // 値に制御文字があるとき（`"begin\tvalue"`）に一致しない（PR #944のレビュー）。
     // URLは、解析の前に元の形でも伏せる
-    let mut secrets: Vec<String> = secrets
+    let secrets: Vec<String> = secrets
         .iter()
         .flat_map(|secret| [secret.clone(), printable(secret)])
         .filter(|secret| !secret.is_empty())
         .collect();
-    // 長い値から伏せる（`secrets_to_redact`と同じ）。短い値が長い値の一部だと、
-    // 残りが出るため（PR #946のレビュー）
-    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     let field = |key: &str, max: usize| {
         info.get(key)
             .and_then(Value::as_str)
@@ -2483,6 +2480,16 @@ password = \"secret\"
             &["abc\t\tdef".to_string(), "abcdefg".to_string()],
         )
         .unwrap();
+        assert_eq!(text, "'***'");
+        // 一部だけが重なる値も、`*`だけの値がいくつあっても、1度だけ伏せる
+        let text = server_info_text(
+            &json!({ "serverInfo": { "name": "prefixXlonger" } }),
+            &["prefix\tX".to_string(), "Xlonger".to_string()],
+        )
+        .unwrap();
+        assert_eq!(text, "'***'");
+        let stars: Vec<String> = (0..20).map(|n| format!("*{}", "\t".repeat(n))).collect();
+        let text = server_info_text(&json!({ "serverInfo": { "name": "*" } }), &stars).unwrap();
         assert_eq!(text, "'***'");
     }
 
