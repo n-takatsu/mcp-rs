@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **zbusを6.9.0に上げる**（RUSTSEC-2026-0724、#959）。Linuxで、OSの資格情報ストア
+  （Secret Service）を使うとき、同じPCの別のプログラムが送ったメッセージで、
+  D-Busの接続が切れることがあった。WindowsとmacOSのmcp-rsには入っていない。
+  `keyring`の正式版がzbus 6に対応していないので、`keyring`を外し、同じ保存先を
+  使う部品（`keyring-core`と、OSごとのストア）を直接使う。保存してある
+  資格情報は、そのまま使える
+
 ### Fixed
 
 - 新しい版が出た直後に、`install/install.sh`・`install/install.ps1`で最新版を
