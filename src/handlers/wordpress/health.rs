@@ -1,4 +1,4 @@
-//! 接続の確かめ（wordpress_health_check）
+//! 接続の確かめ（`check_site`の`connection`）
 
 use super::*;
 
@@ -431,8 +431,11 @@ mod tests {
                 let result = crate::mcp::with_caller(
                     caller,
                     handler.call_tool(ToolCallParams {
-                        name: "wordpress_health_check".to_string(),
-                        arguments: None,
+                        name: "check_site".to_string(),
+                        arguments: Some(HashMap::from([(
+                            "check".to_string(),
+                            serde_json::json!("connection"),
+                        )])),
                     }),
                 )
                 .await

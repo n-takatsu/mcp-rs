@@ -479,6 +479,10 @@ async fn check_wordpress(
                 continue;
             }
         };
+        // 一覧に出していないツール（#949）。設定の誤りではないので、OKで知らせる
+        if let Some(hidden) = hidden_tool_groups(site) {
+            report.push(Status::Ok, &site_item("WordPress tools", label), hidden);
+        }
         if offline {
             report.push(
                 Status::Skip,
@@ -490,6 +494,47 @@ async fn check_wordpress(
         let health = handler.health_check().await;
         report_health(&site.url, label, &health, report);
     }
+}
+
+/// 一覧に出していないツールのまとまりと、出すための設定（#949）。すべて出して
+/// いれば`None`
+fn hidden_tool_groups(site: &crate::config::WordPressConfig) -> Option<String> {
+    let offered = crate::handlers::wordpress::OfferedTools::from_config(site).ok()?;
+    let hidden = offered.hidden_groups();
+    (!hidden.is_empty()).then(|| {
+        format!(
+            "tool groups not offered: {}. To use one, add it to tool_groups in {}, e.g. tool_groups = [\"{}\"]",
+            hidden.join(", "),
+            crate::handlers::wordpress::WHERE_TO_SET,
+            hidden[0]
+        )
+    })
+}
+
+/// `tools`の項目のうち、どのサイトも一覧に出していないツール（#949）の名前。
+/// 名前をそのまま書いた項目だけを見る。WordPressを使わなければ空
+fn hidden_tools_in(config: &McpConfig, tools: &[String]) -> Vec<String> {
+    let Some(wordpress) = &config.handlers.wordpress else {
+        return Vec::new();
+    };
+    if wordpress.enabled != Some(true) {
+        return Vec::new();
+    }
+    let sites: Vec<_> = wordpress
+        .site_list()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(_, site)| crate::handlers::wordpress::OfferedTools::from_config(site).ok())
+        .collect();
+    if sites.is_empty() {
+        return Vec::new();
+    }
+    tools
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| sites.iter().all(|site| site.why_hidden(item).is_some()))
+        .map(|item| format!("'{item}'"))
+        .collect()
 }
 
 /// `health_check`の結果を、確かめた順に1項目ずつ表示する。失敗した項目は、
@@ -859,20 +904,24 @@ fn check_tool_limits(config: &McpConfig, report: &mut Report) {
     for (place, tools) in keys.chain(scopes) {
         let removed: Vec<String> = crate::handlers::wordpress::removed_tools_in(tools)
             .into_iter()
-            .map(|(item, currents)| format!("'{item}' (now {})", currents.join(", ")))
+            .map(|found| {
+                format!(
+                    "'{}' (removed in {}; now {})",
+                    found.item,
+                    found.versions.join(" and "),
+                    found.currents.join(", ")
+                )
+            })
             .collect();
-        // 一覧に出さなくなった名前（#926）。この版では、その名前で動く
-        let deprecated: Vec<String> = crate::handlers::wordpress::deprecated_tools_in(tools)
-            .into_iter()
-            .map(|(item, current)| format!("'{item}' (now {current})"))
-            .collect();
-        if !deprecated.is_empty() {
+        let hidden = hidden_tools_in(config, tools);
+        if !hidden.is_empty() {
             report.push(
                 Status::Warn,
                 "HTTP tool limits",
                 format!(
-                    "{place} names WordPress tools that are no longer listed and will be removed in the next version of mcp-rs: {}. They still work under these names in this version, but clients do not see them in the list. Replace them with the new names. A new tool can do more than the old one (for example, delete_item deletes posts, comments, media, terms and menu items), so check that this is what you want to allow",
-                    deprecated.join(", ")
+                    "{place} names WordPress tools that mcp-rs does not offer with this config: {}. To offer them, add their group to tool_groups (for run_ability, get_rest_data and run_rest_request, set abilities or rest_namespaces) in {}",
+                    hidden.join(", "),
+                    crate::handlers::wordpress::WHERE_TO_SET
                 ),
             );
         }
@@ -881,7 +930,7 @@ fn check_tool_limits(config: &McpConfig, report: &mut Report) {
                 Status::Warn,
                 "HTTP tool limits",
                 format!(
-                    "{place} names WordPress tools that were removed in mcp-rs v0.34.0: {}. Replace them with the new names. A new tool can do more than the old one (for example, update_post also changes the content and the status), so check that this is what you want to allow",
+                    "{place} names WordPress tools that mcp-rs no longer has: {}. Replace them with the new names. A new tool can do more than the old one (for example, update_post also changes the content and the status, and delete_item deletes posts, comments, media, terms and menu items), so check that this is what you want to allow",
                     removed.join(", ")
                 ),
             );
@@ -1317,7 +1366,7 @@ mod tests {
                 key("new", "tools = [\"@read_only\", \"create_*\"]"),
                 key(
                     "old",
-                    "tools = [\"get_posts\", \"update_post_categories_tags\"]"
+                    "tools = [\"get_posts\", \"update_post_categories_tags\", \"delete_post\"]"
                 ),
             )),
             &mut report,
@@ -1326,7 +1375,7 @@ mod tests {
         let (_, detail) = report.find("HTTP tool limits").unwrap();
         assert!(
             detail.starts_with("tools of the API key 'old' names")
-                && detail.contains("'update_post_categories_tags' (now update_post)"),
+                && detail.contains("'update_post_categories_tags' (removed in v0.34.0; now update_post), 'delete_post' (removed in v0.35.0; now delete_item)"),
             "{detail}"
         );
         assert!(!report.render().contains("secret-key-value"));
@@ -1339,13 +1388,45 @@ mod tests {
         let (_, detail) = report.find("HTTP tool limits").unwrap();
         assert!(
             detail.starts_with("scope_tools of the scope 'mcp:read' names")
-                && detail.contains("'get_tags' (now get_terms)"),
+                && detail.contains("'get_tags' (removed in v0.34.0; now get_terms)"),
             "{detail}"
         );
 
         let mut report = Report::default();
         check_tool_limits(&config_with(""), &mut report);
         assert!(report.find("HTTP tool limits").is_none());
+    }
+
+    /// どのサイトも一覧に出していないツールを、APIキーの`tools`に書いていれば
+    /// 警告する。1つでも出しているサイトがあれば警告しない（#949）
+    #[test]
+    fn test_check_tool_limits_of_hidden_tools() {
+        let config = |groups: &str| -> McpConfig {
+            toml::from_str(&format!(
+                "[server]\n[transport]\ntype = \"http\"\n[handlers.wordpress]\nenabled = true\ndefault_site = \"a\"\n[handlers.wordpress.sites.a]\nurl = \"https://a.example.com\"\nusername = \"u\"\npassword = \"p\"\n[handlers.wordpress.sites.b]\nurl = \"https://b.example.com\"\nusername = \"u\"\npassword = \"p\"\n{groups}\n"
+            ))
+            .unwrap()
+        };
+        let tools: Vec<String> = ["get_posts", "get_menus", "run_ability", "get_*", "fs__read"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            hidden_tools_in(&config(""), &tools),
+            ["'get_menus'", "'run_ability'"]
+        );
+        assert_eq!(
+            hidden_tools_in(&config("tool_groups = [\"menus\"]"), &tools),
+            ["'run_ability'"]
+        );
+        assert!(hidden_tools_in(&config_with(""), &tools).is_empty());
+
+        let site = |groups: &str| config(groups).handlers.wordpress.unwrap().sites["b"].clone();
+        let text = hidden_tool_groups(&site("tool_groups = [\"abilities\"]")).unwrap();
+        assert!(
+            text.contains("not offered: menus, blocks, links_and_speed, settings."),
+            "{text}"
+        );
+        assert!(hidden_tool_groups(&site("tool_groups = [\"all\"]")).is_none());
     }
 
     /// `[database]`・`[[plugins]]`を足した設定を読む（#589）

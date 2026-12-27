@@ -1,7 +1,8 @@
 //! WordPressのハンドラー（`WordPressHandler`）。このファイルには、ハンドラーの
 //! 型・作り方・監査ログと、`McpHandler`の実装を置く。ほかは役割ごとのファイルに
 //! 分けている（#858）:
-//! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧
+//! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧。
+//!   `tool_groups`: そのうち、設定に合わせて一覧に出すもの
 //! - `client`: REST APIとのやりとり。`types`: REST APIの型とツールの引数の型
 //! - `posts`・`blocks`・`terms`・`comments`・`media`・`revisions`・`settings`・
 //!   `embeds`・`health`・`social_preview`・`page_speed`: 機能ごとのツールの処理
@@ -49,6 +50,7 @@ mod page_speed;
 mod patterns;
 mod post_structure;
 mod posts;
+mod removed_tools;
 mod replace;
 mod resources;
 mod rest;
@@ -61,6 +63,7 @@ mod terms;
 #[cfg(test)]
 mod test_support;
 mod tool_definitions;
+mod tool_groups;
 mod types;
 mod upload;
 
@@ -68,7 +71,6 @@ use self::abilities::*;
 use self::blocks::*;
 use self::client::*;
 use self::comments::*;
-pub(crate) use self::consolidated::deprecated_tools_in;
 use self::consolidated::*;
 pub(crate) use self::copy::CopyOptions;
 pub use self::copy::{copy_tool_definition, COPY_TOOL_NAME};
@@ -83,6 +85,8 @@ use self::menus::*;
 pub use self::page_speed::{load_page_speed_key, PageSpeed};
 pub(crate) use self::posts::CUSTOM_POST_TYPES_NOTE;
 use self::posts::*;
+pub(crate) use self::removed_tools::removed_tools_in;
+use self::removed_tools::*;
 use self::replace::*;
 use self::resources::*;
 pub(crate) use self::rest::REST_NAMESPACES_NOTE;
@@ -94,6 +98,7 @@ use self::terms::*;
 #[cfg(test)]
 use self::test_support::*;
 use self::tool_definitions::*;
+pub(crate) use self::tool_groups::{OfferedTools, WHERE_TO_SET};
 pub use self::types::*;
 use self::upload::*;
 
@@ -166,100 +171,6 @@ fn is_mutating_tool(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// v0.33.0で一覧から外し、v0.34.0でなくしたツール（#795・#876・#914）の、
-/// 名前・代わりのツール・使い方の違い。呼ばれたときのエラーと`mcp-rs check`で、
-/// 代わりのツールを知らせるためだけに残す（読み替えては動かさない）
-const REMOVED_TOOLS: &[(&str, &str, &str)] = &[
-    ("create_advanced_post", "create_post", ""),
-    ("create_post_with_categories_tags", "create_post", ""),
-    (
-        "create_post_with_featured_image",
-        "create_post",
-        "featured_media_id",
-    ),
-    (
-        "create_post_with_embeds",
-        "create_post",
-        "youtube_urls and social_urls",
-    ),
-    ("update_post_categories_tags", "update_post", ""),
-    ("get_categories", "get_terms", "taxonomy 'category'"),
-    ("get_tags", "get_terms", "taxonomy 'post_tag'"),
-    ("create_category", "create_term", "taxonomy 'category'"),
-    ("create_tag", "create_term", "taxonomy 'post_tag'"),
-    (
-        "update_category",
-        "update_term",
-        "taxonomy 'category' and term_id in place of category_id",
-    ),
-    (
-        "update_tag",
-        "update_term",
-        "taxonomy 'post_tag' and term_id in place of tag_id",
-    ),
-    (
-        "delete_category",
-        "delete_item",
-        "type 'term', taxonomy 'category' and id in place of category_id",
-    ),
-    (
-        "delete_tag",
-        "delete_item",
-        "type 'term', taxonomy 'post_tag' and id in place of tag_id",
-    ),
-    ("get_pages", "get_posts", "post_type 'page'"),
-    ("get_all_content", "get_posts", "post_type 'all'"),
-    (
-        "set_front_page_to_posts",
-        "update_settings",
-        "show_on_front 'posts' and page_for_posts in place of posts_page_id",
-    ),
-];
-
-/// なくしたツールの名前なら、代わりのツールの使い方（#914）
-pub(super) fn removed_tool_usage(name: &str) -> Option<String> {
-    REMOVED_TOOLS
-        .iter()
-        .find(|(old, _, _)| *old == name)
-        .map(|(_, current, with)| {
-            let with = if with.is_empty() {
-                String::new()
-            } else {
-                format!(", with {with}")
-            };
-            format!("It was removed in mcp-rs v0.34.0. Use {current} instead{with}")
-        })
-}
-
-/// APIキー・トークンの`tools`の項目のうち、なくしたツール（#914）を指すものと、
-/// 代わりのツール。`*`のある項目は、代わりのツールをその`tools`のどの項目も
-/// 許していないときだけ返す（`get_*`等は、今のツールにも合うので直さなくてよい）
-pub(crate) fn removed_tools_in(items: &[String]) -> Vec<(String, Vec<&'static str>)> {
-    use crate::mcp::{glob_match, READ_ONLY_PRESET};
-    let allowed = |current: &str| {
-        items.iter().map(|item| item.trim()).any(|item| {
-            (item == READ_ONLY_PRESET && !is_mutating_tool(current)) || glob_match(item, current)
-        })
-    };
-    items
-        .iter()
-        .map(|item| item.trim())
-        .filter_map(|item| {
-            let mut currents: Vec<&'static str> = REMOVED_TOOLS
-                .iter()
-                .filter(|(old, current, _)| {
-                    *old == item
-                        || (item.contains('*') && glob_match(item, old) && !allowed(current))
-                })
-                .map(|(_, current, _)| *current)
-                .collect();
-            currents.sort_unstable();
-            currents.dedup();
-            (!currents.is_empty()).then(|| (item.to_string(), currents))
-        })
-        .collect()
-}
-
 /// ツールが操作の対象のIDに使う引数のキー（監査ログ用。#755）。対象の
 /// IDを持たないツール（作成・一覧等）は`None`。`get_comments`の`post_id`は
 /// 絞り込み、`create_comment`の`post_id`は作るコメントの関連先で、操作の
@@ -268,23 +179,14 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
     Some(match tool_name {
         "get_post"
         | "update_post"
-        | "delete_post"
-        | "set_featured_image"
         | "get_revisions"
-        | "get_revision"
-        | "compare_revisions"
-        | "get_post_blocks"
         | "update_post_block"
         | "restore_revision"
-        | "check_social_preview"
-        | "check_post_structure"
         // 外部リンクの確かめ（#895）。記事を1つ選んだときだけ
         | "check_external_links"
-        // Markdownの書き出し（#814）
-        | "get_post_markdown"
         // まとめたツール（#926）。`get_media`・`get_menus`は、1つを選んだときだけ
         | "check_post" => "post_id",
-        "get_media" | "get_media_item" | "update_media" | "delete_media" => "media_id",
+        "get_media" | "update_media" => "media_id",
         // 種類は、`delete_item_type`が別に記録する
         "delete_item" => "id",
         // abilityの名前（#885）
@@ -295,11 +197,9 @@ fn target_id_key(tool_name: &str) -> Option<&'static str> {
         "get_reusable_blocks" => "block_id",
         "get_block_patterns" => "name",
         // メニュー（#786）
-        "get_menus" | "get_menu_items" | "create_menu_item" => "menu_id",
-        "update_menu_item" | "delete_menu_item" => "item_id",
-        "update_term" | "delete_term" => "term_id",
-        "update_comment" | "delete_comment" => "comment_id",
-        "set_front_page" => "page_id",
+        "get_menus" | "create_menu_item" => "menu_id",
+        "update_menu_item" => "item_id",
+        "update_term" => "term_id",
         _ => return None,
     })
 }
@@ -314,17 +214,7 @@ fn extract_target_id(
     arguments: &Option<HashMap<String, serde_json::Value>>,
 ) -> Option<String> {
     let arguments = arguments.as_ref()?;
-    let mut key = target_id_key(tool_name)?;
-    // 最新の投稿を表示する設定では、投稿の一覧のページを変える（#910）。
-    // `0`は、その割り当てを外す
-    if tool_name == "set_front_page"
-        && arguments.get("show").and_then(|v| v.as_str()) == Some("posts")
-    {
-        key = "posts_page_id";
-        if arguments.get(key).and_then(|v| v.as_u64()) == Some(0) {
-            return Some("0".to_string());
-        }
-    }
+    let key = target_id_key(tool_name)?;
     let value = arguments.get(key).filter(|value| !value.is_null())?;
     // 汎用のRESTツールの経路は、確かめる前に記録するので、経路の形のもの
     // だけを残す。URLの資格情報等を、監査ログに書かない（PR #887のレビュー）
@@ -397,6 +287,8 @@ pub struct WordPressHandler {
     allowed_abilities: Arc<Vec<String>>,
     /// 汎用のRESTツールで使ってよい名前空間とメソッド（#788）
     rest_namespaces: Arc<Vec<AllowedRestNamespace>>,
+    /// 一覧に出すツール（#949）
+    offered_tools: OfferedTools,
     /// `get_debug_log`で読む`debug.log`の場所（#839）。無ければ、ツールを出さない
     debug_log: Option<PathBuf>,
     /// メニューを変える操作を、1つずつにする（#786。PR #890のレビュー）。
@@ -592,6 +484,7 @@ impl WordPressHandler {
         }
         let rest_namespaces =
             check_rest_namespaces(config.rest_namespaces.as_deref().unwrap_or_default())?;
+        let offered_tools = OfferedTools::from_config(&config)?;
         let debug_log = debug_log::check_debug_log_path(config.debug_log.as_deref())?;
 
         Ok(Self {
@@ -608,6 +501,7 @@ impl WordPressHandler {
             allowed_post_types: Arc::new(allowed_post_types),
             allowed_abilities: Arc::new(allowed_abilities),
             rest_namespaces: Arc::new(rest_namespaces),
+            offered_tools,
             debug_log,
             menu_lock: Default::default(),
             type_endpoints: Default::default(),
@@ -628,7 +522,7 @@ impl WordPressHandler {
         started: std::time::Instant,
     ) {
         // `Ok`でも、結果が`isError: true`なら失敗として記録する（#759。
-        // 例: サイトが503を返した`wordpress_health_check`）
+        // 例: サイトが503を返した`check_site`）
         let success = result
             .as_ref()
             .is_ok_and(|value| value.get("isError") != Some(&serde_json::Value::Bool(true)));
@@ -689,6 +583,7 @@ impl McpHandler for WordPressHandler {
 
     async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
         let mut tools = tool_definitions();
+        tools.retain(|tool| self.offered_tools.why_hidden(&tool.name).is_none());
         // `debug_log`を設定したサイトだけ（#839）
         if self.debug_log.is_some() {
             tools.push(debug_log::debug_log_tool_definition());
@@ -746,15 +641,29 @@ impl McpHandler for WordPressHandler {
     }
 
     async fn status(&self) -> Option<String> {
-        Some(format!("WordPress site {}", self.base_url))
+        let hidden = self.offered_tools.hidden_groups();
+        let note = if hidden.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (tool groups not offered: {}; to use one, add it to tool_groups in the mcp-rs config)",
+                hidden.join(", ")
+            )
+        };
+        Some(format!("WordPress site {}{note}", self.base_url))
     }
 
-    fn renamed_tool(&self, name: &str) -> Option<String> {
-        current_tool_name(name).map(str::to_string)
-    }
-
+    /// なくしたツールの代わりのツールと、一覧に出していないツールを出すための
+    /// 設定（#949）
     fn removed_tool(&self, name: &str) -> Option<String> {
-        removed_tool_usage(name)
+        let current = replacement_of(name).unwrap_or(name);
+        match (
+            removed_tool_usage(name),
+            self.offered_tools.why_hidden(current),
+        ) {
+            (Some(usage), Some(hidden)) => Some(format!("{usage}. {hidden}")),
+            (usage, hidden) => usage.or(hidden),
+        }
     }
 
     /// 各リソースは、同じデータを読めるツールと同じ扱いにする（#538）。
@@ -956,6 +865,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -992,6 +902,7 @@ mod tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                tool_groups: Some(vec!["all".to_string()]),
                 debug_log: None,
                 default_site: None,
                 sites: Default::default(),
@@ -1025,6 +936,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -1049,6 +961,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -1080,6 +993,7 @@ mod tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                tool_groups: Some(vec!["all".to_string()]),
                 debug_log: None,
                 default_site: None,
                 sites: Default::default(),
@@ -1141,7 +1055,7 @@ mod tests {
     async fn test_call_tool_audits_mutating_tool_rejected_by_rate_limit() {
         // レート制限で拒否された変更系ツール呼び出しも、WordPress側の
         // エラーによる失敗と同様に監査ログに残す必要がある（インシデント
-        // 調査では「誰がdelete_postを乱打して制限にかかったか」も重要な
+        // 調査では「誰がdelete_itemを乱打して制限にかかったか」も重要な
         // 情報のため）。
         let handler = rate_limited_handler(RateLimitConfig {
             requests_per_second: 1,
@@ -1151,7 +1065,7 @@ mod tests {
 
         let result = handler
             .call_tool(ToolCallParams {
-                name: "delete_post".to_string(),
+                name: "delete_item".to_string(),
                 arguments: None,
             })
             .await;
@@ -1163,7 +1077,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].level, AuditLevel::Error);
         assert_eq!(entries[0].result, Some("FAILURE".to_string()));
-        assert_eq!(entries[0].action, Some("delete_post".to_string()));
+        assert_eq!(entries[0].action, Some("delete_item".to_string()));
         assert!(entries[0]
             .metadata
             .get("error")
@@ -1215,10 +1129,9 @@ mod tests {
         for name in [
             "create_post",
             "update_post",
-            "delete_post",
+            "delete_item",
             "upload_media",
             "update_media",
-            "delete_media",
             "update_comments",
             "update_settings",
         ] {
@@ -1236,81 +1149,13 @@ mod tests {
         }
     }
 
-    /// なくしたツール（#914）は、一覧に無く、呼ばれたら`ToolNotFound`で断る
-    /// （WordPressに何も送らない）。代わりのツールは一覧にある
-    #[tokio::test]
-    async fn test_removed_tools_are_refused() {
-        let (base, captured) = spawn_body_capturing_server("{}".to_string()).await;
-        let handler = handler_for_local_server(base);
-        let tools = handler.list_tools().await.unwrap();
-        assert_eq!(REMOVED_TOOLS.len(), 16);
-        for (old, current, _) in REMOVED_TOOLS {
-            assert!(tools.iter().all(|t| t.name != *old), "{old}");
-            assert!(tools.iter().any(|t| t.name == *current), "{current}");
-            let result = call_tool_with(
-                &handler,
-                old,
-                serde_json::json!({"title": "t", "content": "c", "name": "n", "post_id": 7}),
-            )
-            .await;
-            assert!(
-                matches!(result, Err(McpError::ToolNotFound(ref name)) if name == old),
-                "{old}: {result:?}"
-            );
-        }
-        assert!(captured.lock().await.is_empty());
-        assert_eq!(
-            handler.removed_tool("update_tag").unwrap(),
-            "It was removed in mcp-rs v0.34.0. Use update_term instead, with taxonomy 'post_tag' and term_id in place of tag_id"
-        );
-        assert_eq!(
-            handler.removed_tool("create_advanced_post").unwrap(),
-            "It was removed in mcp-rs v0.34.0. Use create_post instead"
-        );
-        assert!(handler.removed_tool("create_post").is_none());
-        assert!(handler.removed_tool("nonexistent_tool").is_none());
-    }
-
-    /// `tools`に残ったなくしたツールの名前を見つける。`*`のある項目は、代わりの
-    /// ツールを許していないときだけ
-    #[test]
-    fn test_removed_tools_in_tool_limits() {
-        let find = |items: &[&str]| {
-            removed_tools_in(&items.iter().map(|i| i.to_string()).collect::<Vec<_>>())
-        };
-        assert_eq!(
-            find(&["get_posts", " get_tags ", "get_terms"]),
-            vec![("get_tags".to_string(), vec!["get_terms"])]
-        );
-        for items in [
-            &["*"][..],
-            &["get_*", "create_*", "update_*", "delete_*", "set_*"][..],
-            &["@read_only", "get_categor*"][..],
-            &["@read_only", "fs__*", "create_post"][..],
-            &[][..],
-        ] {
-            assert!(find(items).is_empty(), "{items:?}");
-        }
-        assert_eq!(
-            find(&["*_tag", "@read_only"]),
-            vec![(
-                "*_tag".to_string(),
-                vec!["create_term", "delete_item", "update_term"]
-            )]
-        );
-        assert_eq!(
-            find(&["create_post_*"]),
-            vec![("create_post_*".to_string(), vec!["create_post"])]
-        );
-    }
-
     /// ツールの説明は、AIのクライアントがツールを選ぶ材料（#676）。どの
     /// ツールにも、名前（title）と、何をするか・いつ使うか・何を返すかを
     /// 書いた説明があり、引数にも説明がある。説明は英語で書き、ほかの
     /// ツールの名前は、実在するものだけを挙げる
     #[tokio::test]
     async fn test_every_tool_is_described() {
-        let handler = rate_limited_handler(RateLimitConfig::default());
+        let handler = handler_with_all_tools();
         let tools = handler.list_tools().await.unwrap();
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t.name.as_str()).collect();
@@ -1348,7 +1193,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_every_tool_has_annotations() {
-        let handler = rate_limited_handler(RateLimitConfig::default());
+        let handler = handler_with_all_tools();
         let tools = handler.list_tools().await.unwrap();
         let annotations = |name: &str| {
             tools
@@ -1430,27 +1275,27 @@ mod tests {
             Some(serde_json::from_value(value).unwrap())
         };
         assert_eq!(
-            extract_target_id("delete_post", &args(serde_json::json!({"post_id": 42}))),
+            extract_target_id("get_post", &args(serde_json::json!({"post_id": 42}))),
             Some("42".to_string())
         );
         // 知らない引数`id`ではなく、操作に使う`post_id`を記録する（#755）
         assert_eq!(
             extract_target_id(
-                "delete_post",
+                "get_post",
                 &args(serde_json::json!({"post_id": 42, "id": 7}))
             ),
             Some("42".to_string())
         );
-        // 対象に使わないキー（set_featured_imageのmedia_id）も記録しない
+        // 対象に使わないキー（update_postのfeatured_media_id）も記録しない
         assert_eq!(
             extract_target_id(
-                "set_featured_image",
-                &args(serde_json::json!({"media_id": 7, "post_id": 3}))
+                "update_post",
+                &args(serde_json::json!({"featured_media_id": 7, "post_id": 3}))
             ),
             Some("3".to_string())
         );
         assert_eq!(
-            extract_target_id("delete_media", &args(serde_json::json!({"media_id": 7}))),
+            extract_target_id("update_media", &args(serde_json::json!({"media_id": 7}))),
             Some("7".to_string())
         );
         // まとめたツール（#926）
@@ -1480,33 +1325,6 @@ mod tests {
             ),
             Some("5".to_string())
         );
-        // set_front_pageが使うキー
-        assert_eq!(
-            extract_target_id("set_front_page", &args(serde_json::json!({"page_id": 99}))),
-            Some("99".to_string())
-        );
-        // 最新の投稿を表示するときは、投稿の一覧のページ（#910）
-        for (value, expected) in [
-            (
-                serde_json::json!({"show": "posts", "posts_page_id": 5}),
-                Some("5"),
-            ),
-            (
-                serde_json::json!({"show": "posts", "posts_page_id": 0}),
-                Some("0"),
-            ),
-            (serde_json::json!({"show": "posts"}), None),
-            (
-                serde_json::json!({"show": "page", "page_id": 9, "posts_page_id": 5}),
-                Some("9"),
-            ),
-        ] {
-            assert_eq!(
-                extract_target_id("set_front_page", &args(value.clone())).as_deref(),
-                expected,
-                "{value}"
-            );
-        }
         // 確かめていない文字列は残さない（#910）
         for (tool, value) in [
             ("get_post", serde_json::json!({"post_id": "secret"})),
@@ -1516,7 +1334,7 @@ mod tests {
                 serde_json::json!({"type": "media", "id": -1}),
             ),
             ("update_term", serde_json::json!({"term_id": "secret"})),
-            ("update_comment", serde_json::json!({"comment_id": 1.5})),
+            ("update_media", serde_json::json!({"media_id": 1.5})),
             (
                 "run_ability",
                 serde_json::json!({"name": "https://user:secret@example.com/x"}),
@@ -1563,21 +1381,6 @@ mod tests {
                 Some("(not a target)".to_string())
             );
         }
-        // `get_post_markdown`の記事のIDも、正の整数だけ（PR #896のレビュー）
-        assert_eq!(
-            extract_target_id(
-                "get_post_markdown",
-                &args(serde_json::json!({"post_id": 12}))
-            ),
-            Some("12".to_string())
-        );
-        assert_eq!(
-            extract_target_id(
-                "get_post_markdown",
-                &args(serde_json::json!({"post_id": "secret"}))
-            ),
-            Some("(not a target)".to_string())
-        );
         assert_eq!(
             extract_target_id(
                 "get_block_patterns",
@@ -1586,7 +1389,7 @@ mod tests {
             Some("(not a target)".to_string())
         );
         assert_eq!(
-            extract_target_id("delete_post", &args(serde_json::json!({"post_id": [1, 2]}))),
+            extract_target_id("get_post", &args(serde_json::json!({"post_id": [1, 2]}))),
             Some("(not a target)".to_string())
         );
         // 対象のIDを持たないツール・知らないツールは記録しない
@@ -1598,11 +1401,8 @@ mod tests {
             extract_target_id("no_such_tool", &args(serde_json::json!({"post_id": 7}))),
             None
         );
-        assert_eq!(extract_target_id("delete_post", &None), None);
-        assert_eq!(
-            extract_target_id("delete_post", &Some(HashMap::new())),
-            None
-        );
+        assert_eq!(extract_target_id("get_post", &None), None);
+        assert_eq!(extract_target_id("get_post", &Some(HashMap::new())), None);
     }
 
     /// 対象のIDを必須の引数に持つツールは、どれも`target_id_key`がその
@@ -1680,7 +1480,7 @@ mod tests {
             "menu_id",
             "item_id",
         ];
-        let handler = rate_limited_handler(RateLimitConfig::default());
+        let handler = handler_with_all_tools();
         for tool in handler.list_tools().await.unwrap() {
             let required: Vec<&str> = tool.input_schema["required"]
                 .as_array()
@@ -1909,6 +1709,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),

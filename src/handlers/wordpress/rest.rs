@@ -14,7 +14,7 @@ use crate::config::RestNamespaceConfig;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AllowedRestNamespace {
     namespace: String,
-    methods: Vec<reqwest::Method>,
+    pub(super) methods: Vec<reqwest::Method>,
 }
 
 /// JSONでない応答を返す文字数の上限
@@ -135,11 +135,7 @@ pub(super) fn with_allowed_rest_namespaces(tool: &mut Tool, allowed: &[AllowedRe
     if tool.name != "get_rest_data" && tool.name != "run_rest_request" {
         return;
     }
-    let list = if allowed.is_empty() {
-        "none (ask the user to add rest_namespaces to use this tool)".to_string()
-    } else {
-        allowed_list(allowed)
-    };
+    let list = allowed_list(allowed);
     tool.description = format!("{} {REST_NAMESPACES_NOTE}: {list}.", tool.description);
 }
 
@@ -444,13 +440,6 @@ mod tests {
             ),
             "{}",
             get.description
-        );
-        let mut run = tool("run_rest_request");
-        with_allowed_rest_namespaces(&mut run, &[]);
-        assert!(
-            run.description.contains(": none (ask the user"),
-            "{}",
-            run.description
         );
         let mut other = tool("get_posts");
         let before = other.description.clone();

@@ -864,8 +864,8 @@ X-WP-TotalPages: 1",
         let handler = handler_for_local_server(base_url);
         let result = call_tool_with(
             &handler,
-            "update_comment",
-            serde_json::json!({"comment_id": 1, "status": "spam"}),
+            "update_comments",
+            serde_json::json!({"comments": [{"comment_id": 1, "status": "spam"}]}),
         )
         .await
         .unwrap();
@@ -896,7 +896,12 @@ X-WP-TotalPages: 1",
                 "status must be one of",
             ),
         ] {
-            let result = call_tool_with(&handler, "update_comment", args.clone()).await;
+            let result = call_tool_with(
+                &handler,
+                "update_comments",
+                serde_json::json!({"comments": [args.clone()]}),
+            )
+            .await;
             assert!(
                 matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
                 "{args}: {:?}",

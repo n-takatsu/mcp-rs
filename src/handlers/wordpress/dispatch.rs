@@ -9,46 +9,10 @@ impl WordPressHandler {
     /// 構造的に保証する）。
     pub(super) async fn dispatch_tool(
         &self,
-        mut params: ToolCallParams,
+        params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
-        // 一覧に出さなくなった、前の版のツールの名前（#926）。今のツールとして
-        // 動かし、結果に、次の版でなくなることと、代わりのツールの使い方を
-        // 書き添える
-        let Some(renamed) = renamed_tool(&params.name) else {
-            return self.dispatch_operation(operation_for(params)?).await;
-        };
-        let old = std::mem::replace(&mut params.name, renamed.current.to_string());
-        let args = params.arguments.get_or_insert_with(HashMap::new);
-        args.retain(|key, _| renamed.arguments.contains(&key.as_str()));
-        // 前の版で必須だった引数が無ければ、代わりのツールの別の動き
-        // （一覧等）にせず、前の版と同じく断る
-        if let Some(missing) = renamed
-            .required
-            .iter()
-            .find(|key| args.get(**key).is_none_or(|value| value.is_null()))
-        {
-            return Err(McpError::InvalidParams(format!("Missing {missing}")));
-        }
-        for (old_key, new_key) in renamed.renamed_arguments {
-            if let Some(value) = args.remove(*old_key) {
-                args.insert(new_key.to_string(), value);
-            }
-        }
-        for (key, value) in renamed.fixed_arguments {
-            args.insert(key.to_string(), value.json());
-        }
-        if let Some(adapt) = renamed.adapt {
-            adapt(args)?;
-        }
-        let mut result = self.dispatch_operation(operation_for(params)?).await?;
-        let note = format!(
-            "\n\nNote: the tool {old} will be removed in the next version of mcp-rs. {}",
-            renamed.usage()
-        );
-        if let Some(text) = result["content"][0]["text"].as_str() {
-            result["content"][0]["text"] = serde_json::json!(format!("{text}{note}"));
-        }
-        Ok(result)
+        self.offered_tools.check(&params.name)?;
+        self.dispatch_operation(operation_for(params)?).await
     }
 
     /// もとの処理を、名前に応じて実行する。まとめたツール（#926）は、

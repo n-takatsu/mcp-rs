@@ -1946,10 +1946,10 @@ mod tests {
         assert!(tool.input_schema["properties"]["excerpt"].is_object());
     }
 
-    /// `set_featured_image`は、応答の`featured_media`を要求したIDと照らし
-    /// 合わせる（#759。無いメディアのIDでも成功と報告していた）
+    /// `update_post`は、アイキャッチ画像を変えたとき、応答の`featured_media`を
+    /// 要求したIDと照らし合わせる（#759。無いメディアのIDでも成功と報告していた）
     #[tokio::test]
-    async fn test_set_featured_image_checks_the_response() {
+    async fn test_update_post_featured_image_checks_the_response() {
         let post_with_media = |media: u64| {
             let mut post: serde_json::Value =
                 serde_json::from_str(&post_response_json("t")).unwrap();
@@ -1957,11 +1957,11 @@ mod tests {
             post["link"] = serde_json::json!("https://example.com/?p=7");
             post.to_string()
         };
-        let args = serde_json::json!({"post_id": 7, "media_id": 42});
+        let args = serde_json::json!({"post_id": 7, "featured_media_id": 42});
 
         let (base_url, _) = spawn_body_capturing_server(post_with_media(0)).await;
         let handler = handler_for_local_server(base_url);
-        let result = call_tool_with(&handler, "set_featured_image", args.clone())
+        let result = call_tool_with(&handler, "update_post", args.clone())
             .await
             .unwrap();
         assert_eq!(result["isError"], true);
@@ -1970,9 +1970,7 @@ mod tests {
 
         let (base_url, _) = spawn_body_capturing_server(post_with_media(42)).await;
         let handler = handler_for_local_server(base_url);
-        let result = call_tool_with(&handler, "set_featured_image", args)
-            .await
-            .unwrap();
+        let result = call_tool_with(&handler, "update_post", args).await.unwrap();
         assert_eq!(result["isError"], false);
         assert!(
             tool_text(&result).starts_with("Updated post ID 7"),
@@ -2023,22 +2021,14 @@ mod tests {
             serde_json::from_str(captured.lock().await.last().unwrap()).unwrap();
         assert_eq!(sent["featured_media"], 42);
 
-        // 読めないIDは、送らずに断る（前の版の名前でも）
+        // 読めないIDは、送らずに断る
         let sent_before = captured.lock().await.len();
-        for (name, args) in [
-            (
-                "update_post",
-                serde_json::json!({"post_id": 7, "featured_media_id": "x"}),
-            ),
-            (
-                "set_featured_image",
-                serde_json::json!({"post_id": 7, "media_id": false}),
-            ),
-        ] {
-            let result = call_tool_with(&handler, name, args.clone()).await;
+        for id in [serde_json::json!("x"), serde_json::json!(false)] {
+            let args = serde_json::json!({"post_id": 7, "featured_media_id": id});
+            let result = call_tool_with(&handler, "update_post", args.clone()).await;
             assert!(
                 matches!(result, Err(McpError::InvalidParams(ref text)) if text.contains("featured_media_id must be")),
-                "{name} {args}: {result:?}"
+                "{args}: {result:?}"
             );
         }
         assert_eq!(captured.lock().await.len(), sent_before);
@@ -2148,53 +2138,35 @@ mod tests {
         }
     }
 
-    /// `set_front_page`は、固定ページか最新の投稿かを選ぶ
+    /// `update_settings`のトップページの設定は、固定ページか最新の投稿かを選ぶ
     #[tokio::test]
-    async fn test_set_front_page_chooses_page_or_posts() {
-        for (tool, args, expected_body, expected_text) in [
+    async fn test_update_settings_front_page_chooses_page_or_posts() {
+        for (args, expected_body, expected_text) in [
             (
-                "set_front_page",
-                serde_json::json!({"page_id": 9}),
-                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
-                "- Show on front: page\n- Front page ID: 9",
-            ),
-            // 今のツール
-            (
-                "update_settings",
                 serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
                 serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
                 "- Show on front: page\n- Front page ID: 9",
             ),
             // 固定ページと、投稿の一覧のページは、いっしょに渡せる
             (
-                "update_settings",
                 serde_json::json!({"show_on_front": "page", "page_on_front": 9, "page_for_posts": 4}),
                 serde_json::json!({"show_on_front": "page", "page_on_front": 9, "page_for_posts": 4}),
                 "- Show on front: page\n- Front page ID: 9\n- Posts page ID: 4",
             ),
+            // 0は、投稿の一覧のページの割り当てを外す（#909）
             (
-                "update_settings",
                 serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
                 serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
                 "- Show on front: posts",
             ),
             (
-                "set_front_page",
-                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 4}),
                 serde_json::json!({"show_on_front": "posts", "page_for_posts": 4}),
                 "- Show on front: posts\n- Posts page ID: 4",
             ),
             (
-                "set_front_page",
-                serde_json::json!({"show": "posts"}),
                 serde_json::json!({"show_on_front": "posts"}),
-                "- Show on front: posts",
-            ),
-            // 0は、投稿の一覧のページの割り当てを外す（#909）
-            (
-                "set_front_page",
-                serde_json::json!({"show": "posts", "posts_page_id": 0}),
-                serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
+                serde_json::json!({"show_on_front": "posts"}),
                 "- Show on front: posts",
             ),
         ] {
@@ -2205,7 +2177,9 @@ mod tests {
             )])
             .await;
             let handler = handler_for_local_server(base);
-            let result = call_tool_with(&handler, tool, args).await.unwrap();
+            let result = call_tool_with(&handler, "update_settings", args)
+                .await
+                .unwrap();
             assert!(
                 tool_text(&result).contains(expected_text),
                 "{}",
@@ -2213,20 +2187,20 @@ mod tests {
             );
             let sent: serde_json::Value =
                 serde_json::from_str(&captured.lock().await.last().unwrap().1).unwrap();
-            assert_eq!(sent, expected_body, "{tool}");
+            assert_eq!(sent, expected_body);
         }
         // 応答が、求めたものと違えば、できたとは言わない（#910）
         for (args, saved) in [
             (
-                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 4}),
                 serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
             ),
             (
-                serde_json::json!({"show": "posts", "posts_page_id": 4}),
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": 4}),
                 serde_json::json!({"show_on_front": "posts", "page_for_posts": 0}),
             ),
             (
-                serde_json::json!({"page_id": 9}),
+                serde_json::json!({"show_on_front": "page", "page_on_front": 9}),
                 serde_json::json!({"show_on_front": "page", "page_on_front": 3}),
             ),
         ] {
@@ -2236,7 +2210,7 @@ mod tests {
             )])
             .await;
             let handler = handler_for_local_server(base);
-            let result = call_tool_with(&handler, "set_front_page", args.clone()).await;
+            let result = call_tool_with(&handler, "update_settings", args.clone()).await;
             assert!(
                 matches!(result, Err(McpError::ExternalApi(ref msg)) if msg.contains("did not save the front page as asked")),
                 "{args}: {result:?}"
@@ -2245,28 +2219,17 @@ mod tests {
         let (base, captured) = spawn_routing_capturing_server(Vec::new()).await;
         let handler = handler_for_local_server(base);
         for (args, message) in [
-            (serde_json::json!({}), "Missing page_id"),
-            (serde_json::json!({"show": "page"}), "Missing page_id"),
             (
-                serde_json::json!({"show": "posts", "page_id": 9}),
-                "page_id is used only with show 'page'",
+                serde_json::json!({"show_on_front": "blog"}),
+                "show_on_front must be",
             ),
             (
-                serde_json::json!({"page_id": 9, "posts_page_id": 4}),
-                "posts_page_id is used only with show 'posts'",
-            ),
-            (serde_json::json!({"show": "blog"}), "show must be"),
-            (
-                serde_json::json!({"page_id": 9, "posts_page_id": 0}),
-                "posts_page_id is used only with show 'posts'",
-            ),
-            (
-                serde_json::json!({"show": "posts", "posts_page_id": "4"}),
-                "posts_page_id must be a positive integer",
+                serde_json::json!({"show_on_front": "posts", "page_for_posts": "4"}),
+                "page_for_posts must be a positive integer",
             ),
         ] {
             captured.lock().await.clear();
-            let result = call_tool_with(&handler, "set_front_page", args.clone()).await;
+            let result = call_tool_with(&handler, "update_settings", args.clone()).await;
             assert!(
                 matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
                 "{args}: {result:?}"
@@ -2328,13 +2291,11 @@ mod tests {
         );
     }
 
-    /// まとめた後のツールの数（#876）
+    /// まとめた後のツールの数（#876）。既定で一覧に出すのは、このうち22個（#949。
+    /// `tool_groups`のテスト）
     #[tokio::test]
     async fn test_wordpress_tool_count() {
-        let tools = rate_limited_handler(RateLimitConfig::default())
-            .list_tools()
-            .await
-            .unwrap();
+        let tools = handler_with_all_tools().list_tools().await.unwrap();
         // 33個目は`check_social_preview`（#836）、34個目は`check_post_structure`（#783）
         // 35〜37個目は、Abilities APIの`get_abilities`・`get_ability_result`・
         // `run_ability`（#885）。38・39個目は、汎用のRESTツール（#788）
