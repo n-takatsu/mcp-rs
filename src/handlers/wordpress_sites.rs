@@ -199,9 +199,9 @@ impl WordPressSites {
             })
     }
 
-    /// ツールに、引数`site`を足す
-    fn with_site_argument(&self, mut tool: Tool) -> Tool {
-        let names = self.names();
+    /// ツールに、引数`site`を足す。`names`は、このツールを出しているサイト
+    /// （最初が既定のサイト）
+    fn with_site_argument(mut tool: Tool, names: &[&str]) -> Tool {
         let description = format!(
             "WordPress site to use: {}. Defaults to '{}'",
             names.join(", "),
@@ -408,16 +408,31 @@ impl McpHandler for WordPressSites {
         }
         let mut tools: Vec<Tool> = tools
             .into_iter()
-            .map(|tool| self.with_site_argument(tool))
+            .map(|tool| {
+                // 出していないサイトは、選ばせない（PR #950のレビュー）
+                let names: Vec<&str> = std::iter::once(&default_tools)
+                    .chain(others.iter())
+                    .zip(&self.sites)
+                    .filter(|(list, _)| list.iter().any(|t| t.name == tool.name))
+                    .map(|(_, (name, _))| name.as_str())
+                    .collect();
+                Self::with_site_argument(tool, &names)
+            })
             .collect();
-        // 既定のサイトに無いツールは、使えるサイトを`site`で必ず選ばせる
-        for tool in only_some {
-            let names: Vec<&str> = others
+        // 既定のサイトに無いツールは、使えるサイトを`site`で必ず選ばせる。
+        // 汎用のRESTツールの名前空間は、既定のサイトにあるツールと同じく並べる
+        for mut tool in only_some {
+            let per_site: Vec<(&str, &Tool)> = others
                 .iter()
                 .zip(&self.sites[1..])
-                .filter(|(list, _)| list.iter().any(|t| t.name == tool.name))
-                .map(|(_, (name, _))| name.as_str())
+                .filter_map(|(list, (name, _))| {
+                    list.iter()
+                        .find(|t| t.name == tool.name)
+                        .map(|t| (name.as_str(), t))
+                })
                 .collect();
+            merge_rest_namespaces(&mut tool, &per_site);
+            let names: Vec<&str> = per_site.iter().map(|(name, _)| *name).collect();
             tools.push(with_required_site(tool, &names));
         }
         // サイトの間で記事を写すツール（#813）。サイトを`from_site`・`to_site`で
@@ -699,11 +714,68 @@ password = \"p\"
             .description;
         assert!(
             description.ends_with(
-                "Allowed in rest_namespaces in the mcp-rs config, by site: site 'blog': none (ask the user to add rest_namespaces to use this tool); site 'shop': wc/v3 (GET, PUT)."
+                "Allowed in rest_namespaces in the mcp-rs config, by site: site 'shop': wc/v3 (GET, PUT)."
             ),
             "{description}"
         );
         assert_eq!(description.matches("Allowed in rest_namespaces").count(), 1);
+    }
+
+    /// 一部のサイトだけが出すツール（#949）は、そのサイトを`site`で必ず選ばせる。
+    /// 出していないサイトで呼ぶと、足す設定を知らせて断る
+    #[tokio::test]
+    async fn test_tool_groups_of_some_sites() {
+        use crate::handlers::wordpress::WordPressHandler;
+        let handler = |name: &str, extra: &str| -> Arc<dyn McpHandler> {
+            let config: crate::config::WordPressConfig = toml::from_str(&format!(
+                "url = \"https://{name}.example.invalid\"\nenabled = true\nusername = \"u\"\npassword = \"p\"\n{extra}"
+            ))
+            .unwrap();
+            Arc::new(WordPressHandler::try_new(config).unwrap())
+        };
+        let groups = "tool_groups = [\"links_and_speed\"]\n";
+        let sites = WordPressSites::new(vec![
+            (
+                "blog".to_string(),
+                handler("blog", "tool_groups = [\"settings\"]\n"),
+            ),
+            ("shop".to_string(), handler("shop", groups)),
+            ("news".to_string(), handler("news", groups)),
+        ]);
+        let tools = sites.list_tools().await.unwrap();
+        assert!(tools.iter().all(|t| t.name != "get_menus"));
+        let tool = tools
+            .iter()
+            .find(|t| t.name == "check_external_links")
+            .unwrap();
+        let properties = &tool.input_schema["properties"];
+        assert_eq!(
+            properties["site"]["enum"],
+            serde_json::json!(["shop", "news"])
+        );
+        assert_eq!(tool.input_schema["required"], serde_json::json!(["site"]));
+        // 既定のサイトだけが出すツールは、そのサイトだけを選ばせる
+        let tool = tools.iter().find(|t| t.name == "get_settings").unwrap();
+        assert_eq!(
+            tool.input_schema["properties"]["site"]["enum"],
+            serde_json::json!(["blog"])
+        );
+        for (name, site, group) in [
+            ("check_external_links", "blog", "links_and_speed"),
+            ("get_settings", "shop", "settings"),
+        ] {
+            let error = sites
+                .call_tool(ToolCallParams {
+                    name: name.to_string(),
+                    arguments: Some(HashMap::from([(
+                        "site".to_string(),
+                        serde_json::json!(site),
+                    )])),
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(group), "{error}");
+        }
     }
 
     /// `debug_log`を設定したサイトにだけある`get_debug_log`も出し、使える
@@ -902,6 +974,7 @@ password = \"p\"
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),

@@ -117,6 +117,36 @@ To let `upload_media` read local files with `file_path`, list the folders it may
 upload_allowed_dirs = ["C:/Users/me/Pictures/blog"]
 ```
 
+### Choosing which tools are listed {#tool-groups}
+
+The more tools a client lists, the harder it is for the AI to choose the right one. From v0.35.0, mcp-rs lists 23 tools by default (22 for WordPress, and `mcp_rs_status`), and lists the others only when the config asks for them. To list more, add their groups to `tool_groups` and restart mcp-rs:
+
+```toml
+[handlers.wordpress]
+tool_groups = ["menus", "settings"]   # or ["all"]
+```
+
+| Group | Tools |
+|---|---|
+| `abilities` | `get_abilities`, `get_ability_result` (also listed when `abilities` is set): see [Abilities API](#abilities) |
+| `menus` | `get_menus`, `create_menu_item`, `update_menu_item`: see [Navigation menus](#menus) |
+| `blocks` | `get_reusable_blocks`, `create_reusable_block`, `get_block_patterns`: see [Reusable blocks and patterns](#patterns) |
+| `links_and_speed` | `check_external_links`, `measure_page_speed`: see [Checking links to other sites](#external-links) and [Measuring page speed](#page-speed) |
+| `settings` | `get_settings`, `update_settings`: see [Site Settings](#site-settings) |
+| `all` | All of the groups above |
+
+Three tools do nothing without another setting, so they are listed only with it, not by `tool_groups`:
+
+- `run_ability`: when `abilities` lists at least one ability
+- `get_rest_data`: when `rest_namespaces` allows `GET` in a namespace
+- `run_rest_request`: when `rest_namespaces` allows another method in a namespace
+
+**Updating from v0.34.0**: if you use any of the tools in the groups, add `tool_groups`. `tool_groups = ["all"]` lists the same tools as before, except the three above when their setting is missing. A call to a tool that is not listed returns an error that names the setting to add. `mcp_rs_status` and `mcp-rs check` show the groups that are not listed, and `mcp-rs check` warns when the `tools` of an API key or the `scope_tools` of an access token name a tool that is not listed.
+
+- `tool_groups` chooses what is listed; it is not a permission. To limit what a caller may do in HTTP mode, use `tools` (see [Security](../security/))
+- In the Claude Desktop extension, enter the groups in **More tools**, separated by commas
+- `delete_item` can delete a menu item without the `menus` group
+
 ### Custom post types {#custom-post-types}
 
 Plugins add post types such as products (WooCommerce) and events, and taxonomies such as product categories. mcp-rs uses a custom post type only when it is listed in `post_types` (v0.30.0 and later), so the AI does not change products or other content by accident:
@@ -153,9 +183,9 @@ url = "https://shop.example.com"
 keyring = "shop"
 ```
 
-- **Tools**: the tools stay the same. Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default. One tool is added: `copy_post_between_sites` (v0.33.0 and later; see [Copying a post to another site](#copy-between-sites)). `get_debug_log` is listed when a site has `debug_log` (v0.34.0 and later; see [Trying changes on a disposable site](#sandbox))
-- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []`, `abilities = []` or `rest_namespaces = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
-- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities` and `rest_namespaces`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
+- **Tools**: the tools stay the same. A tool that only some sites list (see [Choosing which tools are listed](#tool-groups)) is also listed, and its `site` offers only those sites; when the default site is not one of them, `site` is required. Each tool gets a `site` argument: `get_posts` with `site: "shop"` reads the shop's posts. Without `site`, `default_site` is used, so ask the AI to name the site when it is not the default. One tool is added: `copy_post_between_sites` (v0.33.0 and later; see [Copying a post to another site](#copy-between-sites)). `get_debug_log` is listed when a site has `debug_log` (v0.34.0 and later; see [Trying changes on a disposable site](#sandbox))
+- **`[handlers.wordpress]`**: `enabled = true` turns on all the sites. `default_site` is required when two or more sites are used. `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities`, `rest_namespaces` and `tool_groups` apply to every site that does not set its own. A site with `upload_allowed_dirs = []`, `post_types = []`, `abilities = []`, `rest_namespaces = []` or `tool_groups = []` does not use the ones in `[handlers.wordpress]`: `upload_allowed_dirs = []` turns off `file_path` for that site. Write `url` and the credentials (`keyring`, `username`/`password`, `encrypted_credentials`) only in the sites' tables
+- **Each site**: `url` and the credentials, and optionally `timeout_seconds`, `rate_limit`, `upload_allowed_dirs`, `post_types`, `abilities`, `rest_namespaces` and `tool_groups`. Write `enabled = false` to stop using one site; its credentials are then not read. Site names use lowercase letters, digits, `_` and `-`, up to 32 characters
 - **Credentials**: each site has its own, preferably a dedicated user with an Application Password on that site. Store them with `mcp-rs wordpress-keyring set <name>` for each site
 - **Rate limit and audit log**: each site has its own rate limit. The audit log records the site's URL with each tool call
 - `mcp-rs check` checks each site, and `mcp_rs_status` lists them. `mcp-rs uninstall` offers to delete each site's entry in the OS credential store
@@ -255,6 +285,8 @@ The content the AI client writes comes partly from what it reads: a web page, a 
 5. Copy the generated password to your config
 
 ## Available Tools
+
+Not all of these tools are listed by default: see [Choosing which tools are listed](#tool-groups).
 
 ### Tools merged in v0.34.0 {#tools-merged-in-v0340}
 
@@ -725,6 +757,8 @@ Warnings:
 
 ### Checking links to other sites {#external-links}
 
+> From v0.35.0, this tool is listed only with `tool_groups = ["links_and_speed"]` in the config (see [Choosing which tools are listed](#tool-groups)).
+
 **`check_external_links`** (v0.34.0 and later). Checks the links to other sites in the content, and reports, post by post, the broken ones, the redirected ones and the ones that could not be checked. It changes nothing on the site. Links to this site are not checked here: use `check_post` with `check` `structure`.
 
 - `post_id` (number, optional): check only this post or page (in any status the credentials can read)
@@ -763,6 +797,8 @@ To go on, call check_external_links again with offset 20
 ```
 
 ### Measuring page speed {#page-speed}
+
+> From v0.35.0, this tool is listed only with `tool_groups = ["links_and_speed"]` in the config (see [Choosing which tools are listed](#tool-groups)).
 
 **`measure_page_speed`** (v0.33.0 and later). Measures how fast a page of the site loads, with [Google PageSpeed Insights](https://pagespeed.web.dev/) (Lighthouse), and returns only the key points. It changes nothing on the site.
 
@@ -826,6 +862,8 @@ keyring = "pagespeed"   # optional; without it, requests are sent without a key
 
 ### Abilities API {#abilities}
 
+> From v0.35.0, the two tools that read are listed only with `tool_groups = ["abilities"]` or `abilities` in the config, and `run_ability` only with `abilities` (see [Choosing which tools are listed](#tool-groups)).
+
 From WordPress 6.9, WordPress and its plugins register *abilities*: things they can do, each with a name such as `yoast-seo/get-post-seo-data`, a description, an input and output schema, and whether it only reads, changes data, or is destructive. From v0.33.0, mcp-rs uses them through the REST API (`wp-abilities/v1`), so the AI can use what a plugin offers without a tool written for that plugin. For example, on a site with Yoast SEO 29 and Rank Math:
 
 | Ability | What it does |
@@ -863,6 +901,8 @@ abilities = ["yoast-seo/update-post-seo-data"]
 ```
 
 ### Plugin REST APIs {#plugin-rest-api}
+
+> From v0.35.0, each of these tools is listed only when `rest_namespaces` allows a method for it (see [Choosing which tools are listed](#tool-groups)).
 
 Plugins add their own REST API routes under a namespace, such as `redirection/v1` (Redirection) or `rankmath/v1` (Rank Math). From v0.33.0, two tools send requests to them, so the AI can use a plugin without a tool written for that plugin. They use only the namespaces and methods you allow in `rest_namespaces` in the config; without it, they send nothing.
 
@@ -949,6 +989,8 @@ Body with **bold**, [links](https://example.com/) and images.
 
 ### Reusable blocks and patterns {#patterns}
 
+> From v0.35.0, these tools are listed only with `tool_groups = ["blocks"]` in the config (see [Choosing which tools are listed](#tool-groups)).
+
 *Reusable blocks* are parts that users make in the editor and use in many posts, such as a call to action. Since WordPress 6.3 the editor calls them *patterns*: a *synced* one is placed in a post as a reference, so a change to it shows everywhere it is placed; an *unsynced* one is a starting point whose content is copied into a post. *Block patterns* are ready-made layouts that WordPress, the theme and plugins register.
 
 - **`get_reusable_blocks`**: Lists the reusable blocks (ID, title, status, whether synced, last modified), 20 per page by default (`search`, `per_page`, `page`). With `block_id`, returns one block's content
@@ -964,6 +1006,8 @@ To place a synced reusable block in a post, put its reference in the content (`c
 These tools need a WordPress user who may edit posts (`edit_posts`). Reusable blocks are used through these tools, not through `post_types`: `wp_block` does not need to be listed there.
 
 ### Navigation menus {#menus}
+
+> From v0.35.0, these tools are listed only with `tool_groups = ["menus"]` in the config (see [Choosing which tools are listed](#tool-groups)).
 
 From v0.33.0, these tools change a classic theme's navigation menus (WordPress 5.9 and later), for example to put a new page in the header menu after publishing it:
 
@@ -1376,6 +1420,8 @@ From v0.30.0, a non-empty `categories` or `tags` for a post type that does not h
 ```
 
 ## Site Settings
+
+> From v0.35.0, these tools are listed only with `tool_groups = ["settings"]` in the config (see [Choosing which tools are listed](#tool-groups)).
 
 ## `get_settings`
 

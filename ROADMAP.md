@@ -90,6 +90,7 @@ v0.34.0までで機能をそろえ、v1.0.0までは安定化と、実際に使�
 
 ## 📋 GitHub Issues
 
+- [Milestone v0.35.0](https://github.com/n-takatsu/mcp-rs/milestone/14) - ツールの数を絞る（#949）
 - [Milestone v1.0.0](https://github.com/n-takatsu/mcp-rs/milestone/3) - 安定化（v0.34.0より後）
 - 完了: [v0.34.0](https://github.com/n-takatsu/mcp-rs/milestone/13)（プラグイン）・[v0.33.0](https://github.com/n-takatsu/mcp-rs/milestone/12)（WordPressの強化）・[v0.32.0](https://github.com/n-takatsu/mcp-rs/milestone/11)（プラグイン）・[v0.31.0](https://github.com/n-takatsu/mcp-rs/milestone/10)（データベース）・[v0.30.0](https://github.com/n-takatsu/mcp-rs/milestone/9)（本体の強化（WordPress・MCP・導入））・[v0.29.0](https://github.com/n-takatsu/mcp-rs/milestone/8)（導入を簡単にする（続き）と使いやすさ）・[v0.27.0](https://github.com/n-takatsu/mcp-rs/milestone/6)（セキュリティの強化）・[v0.28.0](https://github.com/n-takatsu/mcp-rs/milestone/7)（MCPの新しい版）・[Epic #41](https://github.com/n-takatsu/mcp-rs/issues/41)（HTTPモードの認可・ツールの権限・監査ログ）
 

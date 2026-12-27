@@ -11,6 +11,7 @@ impl WordPressHandler {
         &self,
         mut params: ToolCallParams,
     ) -> Result<serde_json::Value, McpError> {
+        self.offered_tools.check(&params.name)?;
         // 一覧に出さなくなった、前の版のツールの名前（#926）。今のツールとして
         // 動かし、結果に、次の版でなくなることと、代わりのツールの使い方を
         // 書き添える

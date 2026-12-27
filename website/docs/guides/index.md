@@ -38,7 +38,7 @@ For Claude Desktop only, the easiest way is the extension file (v0.30.0 and late
 
 1. Download `mcp-rs-<version>.mcpb` from the [release](https://github.com/n-takatsu/mcp-rs/releases)
 2. Open it (double-click, or drag it onto Claude Desktop's Settings > Extensions), and install it
-3. In the extension's settings, enter the WordPress site URL, the username, and the [Application Password](#credentials). Claude Desktop keeps the password encrypted in the OS's own store (Windows Credential Manager, macOS Keychain)
+3. In the extension's settings, enter the WordPress site URL, the username, and the [Application Password](#credentials). Claude Desktop keeps the password encrypted in the OS's own store (Windows Credential Manager, macOS Keychain). To use tools that are not listed by default, such as menus or site settings, enter their groups in **More tools** (see [Choosing which tools are listed]({{ site.baseurl }}/docs/wordpress/#tool-groups))
 4. Ask Claude "What is the status of mcp-rs?". `mcp_rs_status` shows the site, or what is still missing
 
 Notes:
