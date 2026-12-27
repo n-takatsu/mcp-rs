@@ -4,6 +4,52 @@
 
 Our project follows a detailed 0.01 increment versioning strategy to provide granular tracking of development progress and feature implementation.
 
+## 📝 v0.35.0 - ツールの数を絞る
+
+**Release Date:** 2026-12-27
+**Focus:** AIがツールを選びやすくなるよう、既定で一覧に出すツールを38個から23個に減らす。使う人だけが要るWordPressのツールは、設定の`tool_groups`で足す。v0.34.0で予告した、古いツール名24個をなくす
+
+### ⚠️ 互換性（更新の前に確かめる）
+
+- **使う人だけが要るWordPressのツールが、既定では一覧に出なくなる**（#949。
+  互換性の無い変更）: 下のツールを使っているなら、`[handlers.wordpress]`に
+  まとまりの名前を足し、mcp-rsを起動し直す。例:
+  `tool_groups = ["menus", "settings"]`。すべて出すなら`tool_groups = ["all"]`
+
+  | まとまり | ツール |
+  |---|---|
+  | `menus` | `get_menus`・`create_menu_item`・`update_menu_item` |
+  | `blocks` | `get_reusable_blocks`・`create_reusable_block`・`get_block_patterns` |
+  | `links_and_speed` | `check_external_links`・`measure_page_speed` |
+  | `settings` | `get_settings`・`update_settings` |
+  | `abilities` | `get_abilities`・`get_ability_result`（設定に`abilities`があれば、書かなくても出る） |
+
+  `run_ability`は設定の`abilities`、`get_rest_data`と`run_rest_request`は
+  `rest_namespaces`があるときだけ出る。どれも、設定が無ければこれまでも
+  使えなかった
+- **v0.34.0で一覧から外した、WordPressの古いツール名24個をなくした**（#951。
+  互換性の無い変更）: `delete_post`・`get_plugins`・`get_media_item`・
+  `set_front_page`等。呼ぶと、WordPressに何も送らず、代わりのツールと使い方を
+  書いたエラーを返す。プロンプト・スクリプトに残っていれば、新しい名前に
+  替える。対応の表は
+  [WordPressの文書](https://n-takatsu.github.io/mcp-rs/docs/wordpress/#tools-merged-in-v0340)にある
+- **HTTPモードのAPIキー・アクセストークンの`tools`**: 古い名前だけを書いたキーでは、
+  そのツールを使えなくなる。更新したら`mcp-rs check`を実行すると、残っている
+  古い名前と、一覧に出していないツールの名前を警告する
+- **ライブラリとして使う場合**: `WordPressConfig`に`tool_groups`を足し、
+  トレイト`McpHandler`の`renamed_tool`をなくした
+
+### 🧰 ツールの一覧
+
+- **設定する場所**（#949）: 複数のサイトでは、サイトごとにも書ける。Claude Desktopの
+  拡張機能では、設定の「More tools」の欄に書く
+- **一覧に無いツールを頼んだとき**（#949）: AIには、足す設定を書いたエラーが返る。
+  `mcp_rs_status`と`mcp-rs check`も、出していないまとまりを示す
+- READMEと文書のツールの数を、クライアントに見える数（`mcp_rs_status`を含めて
+  23個）にそろえた
+
+詳しくは[CHANGELOG](CHANGELOG.md)を参照。
+
 ## 📝 v0.34.0 - プラグイン
 
 **Release Date:** 2026-12-26
