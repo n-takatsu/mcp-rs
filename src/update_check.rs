@@ -27,7 +27,10 @@ pub enum InstallMethod {
     /// Homebrew（`<prefix>/Cellar/mcp-rs/…`・`<prefix>/opt/mcp-rs/…`）
     Homebrew,
     /// winget（`…\WinGet\Packages\NTakatsu.McpRs_<ソース>\…`と、そこへの
-    /// リンク`…\WinGet\Links\mcp-rs.exe`。#634）
+    /// リンク`…\WinGet\Links\mcp-rs.exe`。#634）。wingetの設定
+    /// （`portablePackageUserRoot`・`portablePackageMachineRoot`）で置き場所を
+    /// 変えられるので、`WinGet\Packages`ではなく、wingetが付けるフォルダの
+    /// 名前で見分ける
     Winget,
     /// インストールスクリプト（`~/.mcp-rs/bin`）
     InstallScript,
@@ -46,9 +49,7 @@ impl InstallMethod {
                 && (path.contains("/homebrew/") || path.contains("/linuxbrew/")))
         {
             InstallMethod::Homebrew
-        } else if path.contains("/winget/packages/ntakatsu.mcprs_")
-            || path.ends_with("/winget/links/mcp-rs.exe")
-        {
+        } else if path.contains("/ntakatsu.mcprs_") || path.ends_with("/winget/links/mcp-rs.exe") {
             InstallMethod::Winget
         } else if path.contains("/.mcp-rs/bin/") {
             InstallMethod::InstallScript
@@ -247,6 +248,17 @@ mod tests {
                 r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\mcp-rs.exe",
                 InstallMethod::Winget,
             ),
+            // 設定で変えた置き場所（利用者ごと・全員）
+            (
+                r"D:\Portable\NTakatsu.McpRs_Microsoft.Winget.Source_8wekyb3d8bbwe\mcp-rs.exe",
+                InstallMethod::Winget,
+            ),
+            (
+                r"E:\Shared\Apps\NTakatsu.McpRs__DefaultSource\mcp-rs.exe",
+                InstallMethod::Winget,
+            ),
+            // 名前が似ているだけのフォルダ
+            (r"D:\src\NTakatsu.McpRs\mcp-rs.exe", InstallMethod::Other),
             // ほかのパッケージ
             (
                 r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\Other.Tool_x\mcp-rs.exe",
