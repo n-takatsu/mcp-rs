@@ -534,10 +534,6 @@ impl McpHandler for WordPressSites {
         self.default_site().resource_tool(uri)
     }
 
-    fn renamed_tool(&self, name: &str) -> Option<String> {
-        self.default_site().renamed_tool(name)
-    }
-
     fn removed_tool(&self, name: &str) -> Option<String> {
         self.default_site().removed_tool(name)
     }
@@ -573,7 +569,7 @@ mod tests {
                     ..Default::default()
                 },
                 Tool {
-                    name: "wordpress_health_check".to_string(),
+                    name: "check_site".to_string(),
                     input_schema: serde_json::json!({"type": "object"}),
                     ..Default::default()
                 },
@@ -637,7 +633,7 @@ mod tests {
         }
         let result = sites
             .call_tool(ToolCallParams {
-                name: "wordpress_health_check".to_string(),
+                name: "check_site".to_string(),
                 arguments: None,
             })
             .await

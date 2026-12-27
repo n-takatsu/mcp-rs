@@ -904,12 +904,14 @@ fn check_tool_limits(config: &McpConfig, report: &mut Report) {
     for (place, tools) in keys.chain(scopes) {
         let removed: Vec<String> = crate::handlers::wordpress::removed_tools_in(tools)
             .into_iter()
-            .map(|(item, currents)| format!("'{item}' (now {})", currents.join(", ")))
-            .collect();
-        // 一覧に出さなくなった名前（#926）。この版では、その名前で動く
-        let deprecated: Vec<String> = crate::handlers::wordpress::deprecated_tools_in(tools)
-            .into_iter()
-            .map(|(item, current)| format!("'{item}' (now {current})"))
+            .map(|found| {
+                format!(
+                    "'{}' (removed in {}; now {})",
+                    found.item,
+                    found.versions.join(" and "),
+                    found.currents.join(", ")
+                )
+            })
             .collect();
         let hidden = hidden_tools_in(config, tools);
         if !hidden.is_empty() {
@@ -923,22 +925,12 @@ fn check_tool_limits(config: &McpConfig, report: &mut Report) {
                 ),
             );
         }
-        if !deprecated.is_empty() {
-            report.push(
-                Status::Warn,
-                "HTTP tool limits",
-                format!(
-                    "{place} names WordPress tools that are no longer listed and will be removed in the next version of mcp-rs: {}. They still work under these names in this version, but clients do not see them in the list. Replace them with the new names. A new tool can do more than the old one (for example, delete_item deletes posts, comments, media, terms and menu items), so check that this is what you want to allow",
-                    deprecated.join(", ")
-                ),
-            );
-        }
         if !removed.is_empty() {
             report.push(
                 Status::Warn,
                 "HTTP tool limits",
                 format!(
-                    "{place} names WordPress tools that were removed in mcp-rs v0.34.0: {}. Replace them with the new names. A new tool can do more than the old one (for example, update_post also changes the content and the status), so check that this is what you want to allow",
+                    "{place} names WordPress tools that mcp-rs no longer has: {}. Replace them with the new names. A new tool can do more than the old one (for example, update_post also changes the content and the status, and delete_item deletes posts, comments, media, terms and menu items), so check that this is what you want to allow",
                     removed.join(", ")
                 ),
             );
@@ -1374,7 +1366,7 @@ mod tests {
                 key("new", "tools = [\"@read_only\", \"create_*\"]"),
                 key(
                     "old",
-                    "tools = [\"get_posts\", \"update_post_categories_tags\"]"
+                    "tools = [\"get_posts\", \"update_post_categories_tags\", \"delete_post\"]"
                 ),
             )),
             &mut report,
@@ -1383,7 +1375,7 @@ mod tests {
         let (_, detail) = report.find("HTTP tool limits").unwrap();
         assert!(
             detail.starts_with("tools of the API key 'old' names")
-                && detail.contains("'update_post_categories_tags' (now update_post)"),
+                && detail.contains("'update_post_categories_tags' (removed in v0.34.0; now update_post), 'delete_post' (removed in v0.35.0; now delete_item)"),
             "{detail}"
         );
         assert!(!report.render().contains("secret-key-value"));
@@ -1396,7 +1388,7 @@ mod tests {
         let (_, detail) = report.find("HTTP tool limits").unwrap();
         assert!(
             detail.starts_with("scope_tools of the scope 'mcp:read' names")
-                && detail.contains("'get_tags' (now get_terms)"),
+                && detail.contains("'get_tags' (removed in v0.34.0; now get_terms)"),
             "{detail}"
         );
 

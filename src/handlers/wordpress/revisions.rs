@@ -730,17 +730,6 @@ mod tests {
                 serde_json::json!({"post_id": 7, "post_type": "attachment"}),
                 "post_type 'attachment' is not allowed",
             ),
-            // 前の版の名前（#926）は、前の版で必須だった引数が無ければ断る
-            (
-                "get_revision",
-                serde_json::json!({"post_id": 7}),
-                "Missing revision_id",
-            ),
-            (
-                "compare_revisions",
-                serde_json::json!({"post_id": 7, "revision_id": 3}),
-                "Missing from_revision_id",
-            ),
             (
                 "get_revisions",
                 serde_json::json!({"post_id": 7, "revision_id": 3, "from_revision_id": 2}),
@@ -759,23 +748,15 @@ mod tests {
                 result
             );
         }
-        for name in ["get_revisions", "get_revision"] {
-            assert_eq!(wordpress_tool_annotations(name).read_only_hint, Some(true));
-        }
+        assert_eq!(
+            wordpress_tool_annotations("get_revisions").read_only_hint,
+            Some(true)
+        );
         let restore = wordpress_tool_annotations("restore_revision");
         assert_eq!(restore.read_only_hint, Some(false));
         assert_eq!(restore.destructive_hint, Some(true));
         assert_eq!(restore.idempotent_hint, Some(true));
         assert!(is_mutating_tool("restore_revision"));
-        // コメントのツールの監査ログに、コメントのIDを残す
-        let args: HashMap<String, serde_json::Value> =
-            serde_json::from_value(serde_json::json!({"comment_id": 5})).unwrap();
-        for name in ["update_comment", "delete_comment"] {
-            assert_eq!(
-                extract_target_id(name, &Some(args.clone())),
-                Some("5".to_string())
-            );
-        }
     }
 
     /// 今の記事と比べる: 変わった項目だけを、原文の行ごとのunified diffで返す（#811）
@@ -1009,32 +990,17 @@ mod tests {
                 "Missing post_id",
             ),
             (
-                serde_json::json!({"post_id": 7}),
-                "Missing from_revision_id",
-            ),
-            (
                 serde_json::json!({"post_id": 7, "from_revision_id": 11, "to_revision_id": 0}),
                 "to_revision_id must be a positive integer",
             ),
         ] {
-            let result = call_tool_with(&handler, "compare_revisions", args.clone()).await;
+            let result = call_tool_with(&handler, "get_revisions", args.clone()).await;
             assert!(
                 matches!(result, Err(McpError::InvalidParams(ref msg)) if msg.contains(message)),
                 "{args}: {:?}",
                 result
             );
         }
-        assert_eq!(
-            wordpress_tool_annotations("compare_revisions").read_only_hint,
-            Some(true)
-        );
-        let args: HashMap<String, serde_json::Value> =
-            serde_json::from_value(serde_json::json!({"post_id": 7, "from_revision_id": 11}))
-                .unwrap();
-        assert_eq!(
-            extract_target_id("compare_revisions", &Some(args)),
-            Some("7".to_string())
-        );
     }
 
     // ---- #642: カスタム投稿タイプと独自のタクソノミー ----

@@ -29,6 +29,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   書くようにした（#949。これまではWordPressのツールだけの数で、一覧と
   合わなかった）
 
+### Removed
+
+- **WordPressの古いツール名24個をなくした**（#951。互換性の無い変更）:
+  `wordpress_health_check`・`get_site_health`・`get_plugins`・`get_themes`・
+  `get_users`・`get_post_types`・`get_taxonomies`・`get_post_markdown`・
+  `get_post_blocks`・`check_social_preview`・`check_post_structure`・
+  `get_revision`・`compare_revisions`・`get_media_item`・`get_unused_media`・
+  `get_menu_items`・`delete_post`・`delete_comment`・`delete_media`・
+  `delete_term`・`delete_menu_item`・`set_featured_image`・`update_comment`・
+  `set_front_page`。v0.34.0で一覧から外し、次の版でなくすと知らせていた
+  （#926）。呼ぶと、WordPressに何も送らず、代わりのツールと使い方を書いた
+  エラーを返す（`tools`で古い名前を許していないAPIキー・アクセストークンには、
+  許可されていないことだけを返す）。プロンプト・スクリプト・APIキーの`tools`・OAuthの
+  `scope_tools`に残っていれば、新しい名前に替える（`mcp-rs check`が警告する）。
+  対応の表は`website/docs/wordpress.md`の「Tools merged in v0.34.0」にある
+- ライブラリとして使う場合: トレイト`McpHandler`の`renamed_tool`をなくした
+  （#951）。なくしたツールの代わりの使い方は、`removed_tool`で返す
+
 ## [0.34.0] - 2026-12-26
 
 ### Added

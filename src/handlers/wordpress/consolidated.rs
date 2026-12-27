@@ -1,426 +1,11 @@
 //! まとめたツール（#926）。一覧に出すツールの名前と引数から、もとの処理を
-//! 選ぶ。前の版の名前は、1つの版のあいだ、一覧に出さずに受け付ける
+//! 選ぶ
 //!
 //! まとめるのは、同じ段階のツールだけ（読み取りは読み取りと、削除は削除と）。
 //! APIキー・トークンの`tools`と、注釈（`readOnlyHint`等）は、ツールの単位で
 //! 決まるため
 
 use super::*;
-
-/// 前の版のツールが決めていた値（`RenamedTool::fixed_arguments`）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FixedValue {
-    Text(&'static str),
-    Flag(bool),
-}
-
-impl FixedValue {
-    pub(super) fn json(self) -> serde_json::Value {
-        match self {
-            Self::Text(text) => serde_json::json!(text),
-            Self::Flag(flag) => serde_json::json!(flag),
-        }
-    }
-
-    fn usage(self) -> String {
-        match self {
-            Self::Text(text) => format!("'{text}'"),
-            Self::Flag(flag) => flag.to_string(),
-        }
-    }
-}
-
-/// 一覧に出さなくなった、前の版のツール（#926）。前の版の名前は、
-/// 1つの版のあいだ、一覧に出さずに受け付け、代わりのツールとして動かす
-pub(super) struct RenamedTool {
-    /// 代わりのツール
-    pub(super) current: &'static str,
-    /// 前の版のツールが受け付けていた引数。前の版の名前で呼ばれたら、ほかの
-    /// 引数は、前の版と同じく使わない。APIキー・トークンの`tools`は前の版の
-    /// 名前で判定するので、前の版のツールだけを許したキーで、そのツールに
-    /// できなかったことをさせない（PR #872のレビュー）
-    pub(super) arguments: &'static [&'static str],
-    /// 前の版のツールで必須だった引数（前の版の名前）。代わりのツールでは
-    /// 省けるものだけを書く。無ければ、代わりのツールの別の動き（一覧等）に
-    /// なってしまうので、断る
-    pub(super) required: &'static [&'static str],
-    /// 名前の変わった引数（前の版の名前、今の名前）
-    pub(super) renamed_arguments: &'static [(&'static str, &'static str)],
-    /// 前の版のツールが決めていた対象（`type`・`format`等）。渡された値より
-    /// 先に使う。投稿の削除だけを許したキーで、メディアを消させない
-    pub(super) fixed_arguments: &'static [(&'static str, FixedValue)],
-    /// 名前を変えるだけでは、代わりのツールの引数にならないときの直し方。
-    /// 名前を変え、決まった値を入れた後に使う
-    pub(super) adapt: Option<ArgumentAdapter>,
-    /// 結果に書き添える使い方（`adapt`があるとき。無ければ、引数の表から作る）
-    pub(super) usage_text: Option<&'static str>,
-}
-
-/// 前の版のツールの引数を、代わりのツールの引数に直す（`RenamedTool::adapt`）
-pub(super) type ArgumentAdapter =
-    fn(&mut HashMap<String, serde_json::Value>) -> Result<(), McpError>;
-
-impl RenamedTool {
-    /// 結果に書き添える、代わりのツールの使い方
-    pub(super) fn usage(&self) -> String {
-        if let Some(text) = self.usage_text {
-            return format!("Use {} instead, with {text}", self.current);
-        }
-        let mut parts: Vec<String> = self
-            .fixed_arguments
-            .iter()
-            .map(|(key, value)| format!("{key} {}", value.usage()))
-            .collect();
-        parts.extend(
-            self.renamed_arguments
-                .iter()
-                .map(|(old, new)| format!("{new} in place of {old}")),
-        );
-        if parts.is_empty() {
-            format!("Use {} instead, with the same arguments", self.current)
-        } else {
-            format!("Use {} instead, with {}", self.current, parts.join(" and "))
-        }
-    }
-}
-
-/// 前の版のツールの名前と、代わりのツール（#926）
-const RENAMED_TOOLS: &[(&str, RenamedTool)] = {
-    use FixedValue::{Flag, Text};
-    const fn tool(
-        current: &'static str,
-        arguments: &'static [&'static str],
-        required: &'static [&'static str],
-        renamed_arguments: &'static [(&'static str, &'static str)],
-        fixed_arguments: &'static [(&'static str, FixedValue)],
-    ) -> RenamedTool {
-        RenamedTool {
-            current,
-            arguments,
-            required,
-            renamed_arguments,
-            fixed_arguments,
-            adapt: None,
-            usage_text: None,
-        }
-    }
-    &[
-        // サイトの確かめ
-        (
-            "wordpress_health_check",
-            tool(
-                "check_site",
-                &[],
-                &[],
-                &[],
-                &[("check", Text("connection"))],
-            ),
-        ),
-        (
-            "get_site_health",
-            tool(
-                "check_site",
-                &[],
-                &[],
-                &[],
-                &[("check", Text("site_health"))],
-            ),
-        ),
-        // サイトの情報
-        (
-            "get_plugins",
-            tool(
-                "get_site_info",
-                &["status"],
-                &[],
-                &[],
-                &[("type", Text("plugins"))],
-            ),
-        ),
-        (
-            "get_themes",
-            tool("get_site_info", &[], &[], &[], &[("type", Text("themes"))]),
-        ),
-        (
-            "get_users",
-            tool("get_site_info", &[], &[], &[], &[("type", Text("users"))]),
-        ),
-        (
-            "get_post_types",
-            tool(
-                "get_site_info",
-                &[],
-                &[],
-                &[],
-                &[("type", Text("post_types"))],
-            ),
-        ),
-        (
-            "get_taxonomies",
-            tool(
-                "get_site_info",
-                &["post_type"],
-                &[],
-                &[],
-                &[("type", Text("taxonomies"))],
-            ),
-        ),
-        // 記事の読み取り
-        (
-            "get_post_markdown",
-            tool(
-                "get_post",
-                &["post_id", "post_type"],
-                &[],
-                &[],
-                &[("format", Text("markdown"))],
-            ),
-        ),
-        (
-            "get_post_blocks",
-            tool(
-                "get_post",
-                &["post_id", "post_type", "block"],
-                &[],
-                &[],
-                &[("format", Text("blocks"))],
-            ),
-        ),
-        // 記事の確かめ
-        (
-            "check_social_preview",
-            tool(
-                "check_post",
-                &["post_id", "post_type"],
-                &[],
-                &[],
-                &[("check", Text("social_preview"))],
-            ),
-        ),
-        (
-            "check_post_structure",
-            tool(
-                "check_post",
-                &["post_id", "post_type", "check_links"],
-                &[],
-                &[],
-                &[("check", Text("structure"))],
-            ),
-        ),
-        // リビジョン
-        (
-            "get_revision",
-            tool(
-                "get_revisions",
-                &["post_id", "revision_id", "post_type", "format"],
-                &["revision_id"],
-                &[],
-                &[],
-            ),
-        ),
-        (
-            "compare_revisions",
-            tool(
-                "get_revisions",
-                &["post_id", "from_revision_id", "to_revision_id", "post_type"],
-                &["from_revision_id"],
-                &[],
-                &[],
-            ),
-        ),
-        // メディア
-        (
-            "get_media_item",
-            tool("get_media", &["media_id"], &["media_id"], &[], &[]),
-        ),
-        (
-            "get_unused_media",
-            tool("get_media", &[], &[], &[], &[("unused", Flag(true))]),
-        ),
-        // メニュー
-        (
-            "get_menu_items",
-            tool("get_menus", &["menu_id"], &["menu_id"], &[], &[]),
-        ),
-        // 削除
-        (
-            "delete_post",
-            tool(
-                "delete_item",
-                &["post_id", "post_type", "force"],
-                &["post_id"],
-                &[("post_id", "id")],
-                &[("type", Text("post"))],
-            ),
-        ),
-        (
-            "delete_comment",
-            tool(
-                "delete_item",
-                &["comment_id", "force"],
-                &["comment_id"],
-                &[("comment_id", "id")],
-                &[("type", Text("comment"))],
-            ),
-        ),
-        (
-            "delete_media",
-            tool(
-                "delete_item",
-                &["media_id", "force"],
-                &["media_id"],
-                &[("media_id", "id")],
-                &[("type", Text("media"))],
-            ),
-        ),
-        (
-            "delete_term",
-            tool(
-                "delete_item",
-                &["taxonomy", "term_id", "force"],
-                &["term_id"],
-                &[("term_id", "id")],
-                &[("type", Text("term"))],
-            ),
-        ),
-        (
-            "delete_menu_item",
-            tool(
-                "delete_item",
-                &["item_id"],
-                &["item_id"],
-                &[("item_id", "id")],
-                &[("type", Text("menu_item"))],
-            ),
-        ),
-        // 書き込み
-        (
-            "set_featured_image",
-            tool(
-                "update_post",
-                &["post_id", "media_id"],
-                &["media_id"],
-                &[("media_id", "featured_media_id")],
-                // 前の版は、投稿だけを変えた
-                &[("post_type", Text("post"))],
-            ),
-        ),
-        (
-            "update_comment",
-            RenamedTool {
-                adapt: Some(one_comment_change),
-                usage_text: Some("comments: [{comment_id, status, content}]"),
-                ..tool(
-                    "update_comments",
-                    &["comment_id", "status", "content"],
-                    &["comment_id"],
-                    &[],
-                    &[],
-                )
-            },
-        ),
-        (
-            "set_front_page",
-            RenamedTool {
-                adapt: Some(front_page_settings),
-                usage_text: Some(
-                    "show_on_front in place of show, page_on_front in place of page_id and page_for_posts in place of posts_page_id",
-                ),
-                ..tool(
-                    "update_settings",
-                    &["show", "page_id", "posts_page_id"],
-                    &[],
-                    &[],
-                    &[],
-                )
-            },
-        ),
-    ]
-};
-
-/// 前の版の`update_comment`の引数（`comment_id`・`status`・`content`）を、
-/// `update_comments`の`comments`の1件にする
-fn one_comment_change(args: &mut HashMap<String, serde_json::Value>) -> Result<(), McpError> {
-    let change: serde_json::Map<String, serde_json::Value> = args.drain().collect();
-    args.insert("comments".to_string(), serde_json::json!([change]));
-    Ok(())
-}
-
-/// 前の版の`set_front_page`の引数（`show`・`page_id`・`posts_page_id`）を、
-/// `update_settings`の引数にする。前の版と同じく、固定ページ（`page_id`）か
-/// 最新の投稿（`show: "posts"`）かを必ず選ばせ、合わない組み合わせは断る
-fn front_page_settings(args: &mut HashMap<String, serde_json::Value>) -> Result<(), McpError> {
-    let page_id = positive_id_arg(args, "page_id")?;
-    // `posts_page_id: 0`は、投稿の一覧のページの割り当てを外す（#909）
-    let posts_page_id = match args.get("posts_page_id") {
-        Some(value) if value.as_u64() == Some(0) => Some(0),
-        _ => positive_id_arg(args, "posts_page_id")?,
-    };
-    let show = match args.get("show") {
-        None | Some(serde_json::Value::Null) if page_id.is_some() => "page",
-        None | Some(serde_json::Value::Null) => {
-            return Err(McpError::InvalidParams(
-                "Missing page_id: give the static page to show, or show 'posts' to show the latest posts".to_string(),
-            ))
-        }
-        Some(serde_json::Value::String(show)) if show == "page" => "page",
-        Some(serde_json::Value::String(show)) if show == "posts" => "posts",
-        Some(_) => {
-            return Err(McpError::InvalidParams(
-                "show must be 'page' or 'posts'".to_string(),
-            ))
-        }
-    };
-    args.clear();
-    args.insert("show_on_front".to_string(), serde_json::json!(show));
-    if show == "page" {
-        let page_id =
-            page_id.ok_or_else(|| McpError::InvalidParams("Missing page_id".to_string()))?;
-        if posts_page_id.is_some() {
-            return Err(McpError::InvalidParams(
-                "posts_page_id is used only with show 'posts'".to_string(),
-            ));
-        }
-        args.insert("page_on_front".to_string(), serde_json::json!(page_id));
-    } else {
-        if page_id.is_some() {
-            return Err(McpError::InvalidParams(
-                "page_id is used only with show 'page'; to set the page that lists the posts, use posts_page_id".to_string(),
-            ));
-        }
-        if let Some(posts_page_id) = posts_page_id {
-            args.insert(
-                "page_for_posts".to_string(),
-                serde_json::json!(posts_page_id),
-            );
-        }
-    }
-    Ok(())
-}
-
-/// 前の版のツールの名前から、代わりのツール（`RenamedTool`）
-pub(super) fn renamed_tool(name: &str) -> Option<&'static RenamedTool> {
-    RENAMED_TOOLS
-        .iter()
-        .find(|(old, _)| *old == name)
-        .map(|(_, tool)| tool)
-}
-
-/// 前の版のツールの名前から、代わりのツールの名前
-pub(super) fn current_tool_name(name: &str) -> Option<&'static str> {
-    renamed_tool(name).map(|tool| tool.current)
-}
-
-/// APIキー・トークンの`tools`の項目のうち、一覧に出さなくなった前の版の
-/// ツールの名前（#926）と、代わりのツール。名前をそのまま書いた項目だけを
-/// 見る（`get_*`等は、今のツールにも合う）
-pub(crate) fn deprecated_tools_in(items: &[String]) -> Vec<(String, &'static str)> {
-    items
-        .iter()
-        .map(|item| item.trim())
-        .filter_map(|item| Some((item.to_string(), current_tool_name(item)?)))
-        .collect()
-}
 
 /// `delete_item`の`type`と、もとの処理・その処理でのIDの引数
 const DELETE_TYPES: &[(&str, &str, &str)] = &[
@@ -649,9 +234,9 @@ pub(super) fn operation_for(mut params: ToolCallParams) -> Result<ToolCallParams
             }
             operation
         }
-        // 前の版の名前は、`dispatch_tool`が代わりのツールに直してから渡す。
-        // ここに届くのは、直す前の名前を、もとの処理として呼ぼうとしたとき
-        name if renamed_tool(name).is_some() => {
+        // なくしたツールの名前（#951）は、もとの処理の名前でもあるが、
+        // 呼べるのは、まとめたツールからだけ
+        name if replacement_of(name).is_some() => {
             return Err(McpError::ToolNotFound(params.name));
         }
         _ => return Ok(params),
@@ -916,101 +501,12 @@ mod tests {
         }
     }
 
-    /// 前の版の名前は、もとの処理の名前でもあるが、直さずには呼べない
-    #[test]
-    fn test_operation_for_refuses_previous_names() {
-        for (old, _) in RENAMED_TOOLS {
-            let error = call(old, serde_json::json!({})).unwrap_err();
-            assert!(error.contains("Tool not found"), "{old}: {error}");
-        }
-    }
-
-    /// 前の版の名前の代わりのツールは、一覧に出ていて、前の版の引数・決めた
-    /// 値は、代わりのツールの引数にある。前の版の名前は、一覧に出ない
-    #[test]
-    fn test_renamed_tools_point_to_listed_tools() {
-        let tools = tool_definitions();
-        for (old, renamed) in RENAMED_TOOLS {
-            assert!(tools.iter().all(|t| t.name != *old), "{old} is listed");
-            let current = tools
-                .iter()
-                .find(|t| t.name == renamed.current)
-                .unwrap_or_else(|| panic!("{old}: {} is not listed", renamed.current));
-            let properties = current.input_schema["properties"].as_object().unwrap();
-            let renamed_key = |key: &str| {
-                renamed
-                    .renamed_arguments
-                    .iter()
-                    .find(|(old_key, _)| *old_key == key)
-                    .map_or(key.to_string(), |(_, new_key)| new_key.to_string())
-            };
-            // 引数を直すもの（`adapt`）は、その直し方を別のテストで確かめる
-            for key in renamed.arguments {
-                let key = renamed_key(key);
-                assert!(
-                    renamed.adapt.is_some() || properties.contains_key(&key),
-                    "{old}: {key}"
-                );
-            }
-            for key in renamed.required {
-                assert!(renamed.arguments.contains(key), "{old}: {key}");
-            }
-            for (key, value) in renamed.fixed_arguments {
-                let property = &properties[*key];
-                assert!(!property.is_null(), "{old}: {key}");
-                if let FixedValue::Text(text) = value {
-                    let choices = property["enum"].as_array().unwrap();
-                    assert!(choices.contains(&serde_json::json!(text)), "{old}: {text}");
-                }
-            }
-            // 同じ段階のツールにだけまとめる
-            assert_eq!(
-                is_mutating_tool(old),
-                is_mutating_tool(renamed.current),
-                "{old}"
-            );
-        }
-    }
-
-    /// 前の版の名前は、一覧に出ないが、代わりのツールとして動く。結果に、
-    /// 次の版でなくなることと使い方を書き添える。前の版が決めていた対象は、
-    /// 渡された値より先に使い、前の版に無かった引数は使わない
+    /// 監査ログに、まとめたツールの名前・対象のID・種類を残す
     #[tokio::test]
-    async fn test_previous_names_run_as_the_current_tool() {
+    async fn test_delete_item_is_audited_with_its_type() {
         let (base_url, captured) =
             spawn_body_capturing_server(comment_json(1, "trash", 0).to_string()).await;
         let handler = handler_for_local_server(base_url);
-        let tools = handler.list_tools().await.unwrap();
-        assert!(tools.iter().all(|t| t.name != "delete_comment"));
-        assert_eq!(
-            handler.renamed_tool("delete_comment").as_deref(),
-            Some("delete_item")
-        );
-        assert_eq!(handler.renamed_tool("delete_item"), None);
-
-        // `type`・`id`・`post_type`は、前の版の`delete_comment`に無かった
-        let result = call_tool_with(
-            &handler,
-            "delete_comment",
-            serde_json::json!({"comment_id": 1, "type": "post", "id": 99, "post_type": "page"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            tool_text(&result),
-            "Deleted comment ID 1 (moved to trash)\n\nNote: the tool delete_comment will be removed in the next version of mcp-rs. Use delete_item instead, with type 'comment' and id in place of comment_id"
-        );
-        // 監査ログは、呼ばれた名前と、その名前の引数で記録する
-        let entries = handler.audit_logger.get_all_entries().await;
-        let entry = entries.last().unwrap();
-        assert_eq!(entry.action.as_deref(), Some("delete_comment"));
-        assert_eq!(
-            entry.metadata.get("target_id").map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(entry.metadata.get("target_type"), None);
-
-        // 今の名前では、注記は付かない。監査ログに、種類も残す
         let result = call_tool_with(
             &handler,
             "delete_item",
@@ -1030,44 +526,10 @@ mod tests {
             entry.metadata.get("target_type").map(String::as_str),
             Some("comment")
         );
-        assert_eq!(captured.lock().await.len(), 2);
+        assert_eq!(captured.lock().await.len(), 1);
     }
 
-    /// 前の版で必須だった引数が無ければ、代わりのツールの別の動き（一覧等）に
-    /// せず、WordPressに送る前に断る
-    #[tokio::test]
-    async fn test_previous_names_need_their_required_arguments() {
-        let (base_url, captured) = spawn_body_capturing_server("[]".to_string()).await;
-        let handler = handler_for_local_server(base_url);
-        for (old, args, missing) in [
-            ("get_media_item", serde_json::json!({}), "Missing media_id"),
-            (
-                "get_menu_items",
-                serde_json::json!({"menu_id": null}),
-                "Missing menu_id",
-            ),
-            (
-                "delete_post",
-                serde_json::json!({"id": 7}),
-                "Missing post_id",
-            ),
-            (
-                "delete_term",
-                serde_json::json!({"taxonomy": "category", "id": 7}),
-                "Missing term_id",
-            ),
-        ] {
-            let result = call_tool_with(&handler, old, args.clone()).await;
-            assert!(
-                matches!(result, Err(McpError::InvalidParams(ref text)) if text == missing),
-                "{old} {args}: {result:?}"
-            );
-        }
-        assert!(captured.lock().await.is_empty());
-    }
-
-    /// IDに`false`を渡しても、IDが無いときの動き（一覧）にしない。前の版の
-    /// 名前だけを許された呼び出し元が、一覧を読めてしまうため
+    /// IDに`false`を渡しても、IDが無いときの動き（一覧）にしない
     #[tokio::test]
     async fn test_false_id_does_not_switch_to_the_list() {
         use serde_json::json;
@@ -1103,11 +565,9 @@ mod tests {
         let (base_url, captured) = spawn_body_capturing_server("[]".to_string()).await;
         let handler = handler_for_local_server(base_url);
         for (name, args) in [
-            ("get_media_item", json!({"media_id": false})),
-            ("get_menu_items", json!({"menu_id": false})),
-            ("get_revision", json!({"post_id": 1, "revision_id": false})),
+            ("get_revisions", json!({"post_id": 1, "revision_id": false})),
             (
-                "compare_revisions",
+                "get_revisions",
                 json!({"post_id": 1, "from_revision_id": false}),
             ),
             ("get_media", json!({"media_id": false})),
@@ -1122,8 +582,7 @@ mod tests {
         assert!(captured.lock().await.is_empty());
     }
 
-    /// `update_comments`は、本文も変える（以前の`update_comment`の`content`）。
-    /// 前の版の名前は、1件の`comments`にして動かす
+    /// `update_comments`は、本文も変える（以前の`update_comment`の`content`）
     #[tokio::test]
     async fn test_update_comments_changes_the_text() {
         use serde_json::json;
@@ -1169,30 +628,6 @@ mod tests {
             );
         }
 
-        // 前の版の名前。前の版に無かった引数（`comments`）は使わない
-        let result = call_tool_with(
-            &handler,
-            "update_comment",
-            json!({
-                "comment_id": 1,
-                "content": "x",
-                "comments": [{"comment_id": 9, "status": "trash"}]
-            }),
-        )
-        .await
-        .unwrap();
-        let text = tool_text(&result);
-        assert!(text.starts_with("Changed 1 comment:"), "{text}");
-        assert!(
-            text.ends_with(
-                "Note: the tool update_comment will be removed in the next version of mcp-rs. Use update_comments instead, with comments: [{comment_id, status, content}]"
-            ),
-            "{text}"
-        );
-        let last: serde_json::Value =
-            serde_json::from_str(captured.lock().await.last().unwrap()).unwrap();
-        assert_eq!(last, json!({"content": "x"}));
-
         for (name, args, message) in [
             (
                 "update_comments",
@@ -1204,11 +639,6 @@ mod tests {
                 json!({"comments": [{"comment_id": 1, "content": 5}]}),
                 "comments[0]: content must be a non-empty string",
             ),
-            (
-                "update_comment",
-                json!({"comments": [{"comment_id": 9, "status": "trash"}]}),
-                "Missing comment_id",
-            ),
         ] {
             let result = call_tool_with(&handler, name, args.clone()).await;
             assert!(
@@ -1219,8 +649,7 @@ mod tests {
     }
 
     /// `update_settings`は、トップページの設定の読めない値を、送る前に断り、
-    /// 保存された値が違えば、できたとは言わない（以前の`set_front_page`と同じ）。
-    /// 前の版の名前は、前の版の引数だけを受ける
+    /// 保存された値が違えば、できたとは言わない（以前の`set_front_page`と同じ）
     #[tokio::test]
     async fn test_update_settings_checks_the_front_page() {
         use serde_json::json;
@@ -1239,17 +668,6 @@ mod tests {
                 "update_settings",
                 json!({"show_on_front": true}),
                 "show_on_front must be 'page' or 'posts'",
-            ),
-            // 前の版の名前では、今の引数は使わない
-            (
-                "set_front_page",
-                json!({"show_on_front": "page", "page_on_front": 9}),
-                "Missing page_id: give the static page to show, or show 'posts' to show the latest posts",
-            ),
-            (
-                "set_front_page",
-                json!({"page_id": 9, "posts_page_id": 4}),
-                "posts_page_id is used only with show 'posts'",
             ),
         ] {
             let result = call_tool_with(&handler, name, args.clone()).await;
@@ -1271,19 +689,16 @@ mod tests {
         assert!(captured.lock().await.is_empty());
 
         // WordPressが、求めたとおりに保存しなかった
-        for (name, args) in [
-            (
-                "update_settings",
-                json!({"show_on_front": "page", "page_on_front": 9}),
-            ),
-            ("set_front_page", json!({"page_id": 9})),
-        ] {
-            let result = call_tool_with(&handler, name, args.clone()).await;
-            assert!(
-                matches!(result, Err(McpError::ExternalApi(ref text)) if text.contains("did not save the front page as asked")),
-                "{name} {args}: {result:?}"
-            );
-        }
+        let result = call_tool_with(
+            &handler,
+            "update_settings",
+            json!({"show_on_front": "page", "page_on_front": 9}),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(McpError::ExternalApi(ref text)) if text.contains("did not save the front page as asked")),
+            "{result:?}"
+        );
         // トップページの設定を渡していなければ、確かめない
         let result = call_tool_with(&handler, "update_settings", json!({"title": "t"}))
             .await
@@ -1309,38 +724,5 @@ mod tests {
             assert_eq!(delete_item_type(&args(value)), None);
         }
         assert_eq!(delete_item_type(&None), None);
-    }
-
-    #[test]
-    fn test_deprecated_tools_in_tool_limits() {
-        let items: Vec<String> = [" get_plugins ", "get_post", "get_*", "delete_post", "x"]
-            .iter()
-            .map(|item| item.to_string())
-            .collect();
-        assert_eq!(
-            deprecated_tools_in(&items),
-            vec![
-                ("get_plugins".to_string(), "get_site_info"),
-                ("delete_post".to_string(), "delete_item")
-            ]
-        );
-    }
-
-    #[test]
-    fn test_renamed_tool_usage() {
-        assert_eq!(
-            renamed_tool("delete_post").unwrap().usage(),
-            "Use delete_item instead, with type 'post' and id in place of post_id"
-        );
-        assert_eq!(
-            renamed_tool("get_unused_media").unwrap().usage(),
-            "Use get_media instead, with unused true"
-        );
-        assert_eq!(
-            renamed_tool("get_menu_items").unwrap().usage(),
-            "Use get_menus instead, with the same arguments"
-        );
-        assert_eq!(current_tool_name("get_plugins"), Some("get_site_info"));
-        assert!(renamed_tool("get_post").is_none());
     }
 }

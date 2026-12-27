@@ -1317,7 +1317,7 @@ mod tests {
             );
         }
         assert_eq!(
-            wordpress_tool_annotations("get_post_blocks").read_only_hint,
+            wordpress_tool_annotations("get_post").read_only_hint,
             Some(true)
         );
         let update = wordpress_tool_annotations("update_post_block");
@@ -1326,7 +1326,7 @@ mod tests {
         assert_eq!(update.idempotent_hint, Some(false));
         let args: HashMap<String, serde_json::Value> =
             serde_json::from_value(serde_json::json!({"post_id": 7, "block": 1})).unwrap();
-        for name in ["get_post_blocks", "update_post_block"] {
+        for name in ["get_post", "update_post_block"] {
             assert_eq!(
                 extract_target_id(name, &Some(args.clone())),
                 Some("7".to_string())

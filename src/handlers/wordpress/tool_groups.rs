@@ -116,10 +116,8 @@ impl OfferedTools {
     }
 
     /// 一覧に出していないツールなら、出すための設定（AIが利用者に伝える文）。
-    /// 前の版の名前（#926）は、代わりのツールで決める。出しているツールと、
-    /// 知らない名前は`None`
+    /// 出しているツールと、知らない名前は`None`
     pub(crate) fn why_hidden(&self, tool: &str) -> Option<String> {
-        let tool = current_tool_name(tool).unwrap_or(tool);
         if let Some(group) = self.hidden_group_of(tool) {
             return Some(format!(
                 "{tool} is not offered by default. To use it, ask the user to add \"{group}\" to tool_groups in {WHERE_TO_SET}, e.g. tool_groups = [\"{group}\"], and to restart mcp-rs"
@@ -262,8 +260,8 @@ mod tests {
         );
     }
 
-    /// 出していないツールは、呼ばれたら、足す設定を知らせて断る。前の版の
-    /// 名前・なくした名前も同じ。WordPressには何も送らない
+    /// 出していないツールは、呼ばれたら、足す設定を知らせて断る。
+    /// なくした名前では、代わりのツールの設定を知らせる。WordPressには何も送らない
     #[tokio::test]
     async fn test_hidden_tools_say_how_to_offer_them() {
         let handler = WordPressHandler::try_new(config("")).unwrap();
@@ -280,12 +278,11 @@ mod tests {
             assert!(text.contains(expected), "{tool}: {text}");
             assert!(text.contains(WHERE_TO_SET), "{tool}: {text}");
         }
-        for tool in ["get_posts", "delete_post", "nonexistent_tool"] {
+        for tool in ["get_posts", "delete_item", "nonexistent_tool"] {
             assert!(handler.removed_tool(tool).is_none(), "{tool}");
         }
         for (tool, setting) in [
             ("get_menus", "tool_groups"),
-            ("get_menu_items", "tool_groups"),
             ("update_settings", "tool_groups"),
             ("run_ability", "to abilities"),
             ("get_rest_data", "to rest_namespaces"),
