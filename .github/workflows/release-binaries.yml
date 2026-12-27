@@ -311,8 +311,11 @@ jobs:
           path: dist-mcpb/*
           if-no-files-found: error
 
-  # 作ったものを、タグのGitHubのリリースに付ける。リリースは、タグを付けた
-  # 後に手で作る（deploy.ymlのSBOMと同じ）。まだ無ければ、30分まで待つ
+  # 作ったものを、タグのGitHubのリリースに付け、すべて付いたら公開する。
+  # リリースは、タグを付けた後に、手で下書き（`gh release create --draft`）で
+  # 作る（手順はCONTRIBUTING.md）。まだ無ければ、30分まで待つ。先に公開すると、
+  # `releases/latest`が、ファイルの無い版を指し、その間のインストールが
+  # 失敗する（#955）
   publish:
     name: Attach to release
     needs: [build, mcpb, plugins]
@@ -361,7 +364,7 @@ jobs:
             echo "Waiting for the GitHub release ${TAG} (${i}/60)"
             sleep 30
           done
-          echo "::error::No GitHub release for ${TAG} after 30 minutes. Create it, then re-run this job"
+          echo "::error::No GitHub release for ${TAG} after 30 minutes. Create it as a draft (gh release create --draft), then re-run this job"
           exit 1
 
       # リリースにすでにあるファイルは、置き換えない（#809）。作り直した
@@ -530,6 +533,25 @@ jobs:
           # 信頼の一覧と署名も、リリースのファイルから作り直したもの（#844）。
           # 前の実行が片方だけ上げて止まっても、ここで両方をそろえる
           gh release upload "${TAG}" trust/plugin-trust.json trust/plugin-trust.json.sig --clobber
+
+      # ここまでの手順がすべて成功したときだけ動く（#955）。ジョブをやり直した
+      # とき等、公開済みのリリースは変えない（古い版を`latest`に戻さない）。
+      # MCP Registryへの登録（下のジョブ）は、公開したファイルのURLが要るので、
+      # この後にする
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # 読めなかったときに、公開済みとみなさないよう、先に変数に入れる
+          draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+          if [ "${draft}" = "true" ]; then
+            gh release edit "${TAG}" --draft=false --verify-tag
+          else
+            echo "${TAG} is already published"
+          fi
 
   # リリースに付けた`.mcpb`を、公式のMCP Registryに登録する（#668）
   registry:
