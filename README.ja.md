@@ -15,7 +15,8 @@ Claudeに頼んで、WordPressの記事の下書き・予約投稿・公開、�
 
 `mcp-rs`はRustで書かれたMCPのサーバーです。Claude Desktop・Claude Code等のMCPのクライアントはSTDIOで、それ以外のクライアントはHTTPでつなぎます。次の機能があります。
 
-- 既定で23のツール（WordPress REST APIを使う22と、`mcp_rs_status`）。AIが選びやすいように、残りのWordPressのツール（15まで）は、設定で選んだものだけを一覧に出す（投稿・固定ページ・カスタム投稿タイプ・メディア・カテゴリ・タグ等のタクソノミー・コメント・サイト設定）
+- 既定で23のツール: WordPress REST APIを使う22（投稿・固定ページ・カスタム投稿タイプ・メディア・カテゴリ・タグ等のタクソノミー・コメント・リビジョン・サイトの情報）と、`mcp_rs_status`
+- 設定で選んだものだけを一覧に出す、WordPressの15のツール（メニュー・再利用ブロックとパターン・ability・プラグインのREST API・外部リンクの確認・表示の速さ・サイト設定）。AIが選びやすいように、既定では出さない
 - 1つのPostgreSQL・MySQL・MariaDB・SQLite・Redis・MongoDBのデータベースを読むツール（書き込みは許したときだけ）
 - プラグインとして起動した外部のMCPサーバーのツール（子プロセス・Dockerのコンテナ・KubernetesのJob）
 - HTTPモード向け: APIキー・OAuth 2.1の認証、呼び出し元ごとのツールの制限、TLS・mTLS、レート制限、監査ログ

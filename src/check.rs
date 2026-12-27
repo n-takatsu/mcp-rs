@@ -503,8 +503,9 @@ fn hidden_tool_groups(site: &crate::config::WordPressConfig) -> Option<String> {
     let hidden = offered.hidden_groups();
     (!hidden.is_empty()).then(|| {
         format!(
-            "tool groups not offered: {}. To use one, add it to tool_groups in [handlers.wordpress], e.g. tool_groups = [\"{}\"]",
+            "tool groups not offered: {}. To use one, add it to tool_groups in {}, e.g. tool_groups = [\"{}\"]",
             hidden.join(", "),
+            crate::handlers::wordpress::WHERE_TO_SET,
             hidden[0]
         )
     })
@@ -916,8 +917,9 @@ fn check_tool_limits(config: &McpConfig, report: &mut Report) {
                 Status::Warn,
                 "HTTP tool limits",
                 format!(
-                    "{place} names WordPress tools that mcp-rs does not offer with this config: {}. To offer them, add their group to tool_groups in [handlers.wordpress] (for run_ability, get_rest_data and run_rest_request, set abilities or rest_namespaces)",
-                    hidden.join(", ")
+                    "{place} names WordPress tools that mcp-rs does not offer with this config: {}. To offer them, add their group to tool_groups (for run_ability, get_rest_data and run_rest_request, set abilities or rest_namespaces) in {}",
+                    hidden.join(", "),
+                    crate::handlers::wordpress::WHERE_TO_SET
                 ),
             );
         }

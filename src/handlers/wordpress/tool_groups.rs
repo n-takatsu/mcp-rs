@@ -34,6 +34,10 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
     ("settings", &["get_settings", "update_settings"]),
 ];
 
+/// 設定を書く場所の案内。サイトの表に同じ設定があれば、`[handlers.wordpress]`の
+/// ものは受け継がない（PR #950のレビュー）
+pub(crate) const WHERE_TO_SET: &str = "[handlers.wordpress] of the mcp-rs config (or in [handlers.wordpress.sites.<name>], if that site has its own)";
+
 /// 1つのサイトで、一覧に出すツール
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OfferedTools {
@@ -118,7 +122,7 @@ impl OfferedTools {
         let tool = current_tool_name(tool).unwrap_or(tool);
         if let Some(group) = self.hidden_group_of(tool) {
             return Some(format!(
-                "{tool} is not offered by default. To use it, ask the user to add \"{group}\" to tool_groups in [handlers.wordpress] of the mcp-rs config, e.g. tool_groups = [\"{group}\"], and to restart mcp-rs"
+                "{tool} is not offered by default. To use it, ask the user to add \"{group}\" to tool_groups in {WHERE_TO_SET}, e.g. tool_groups = [\"{group}\"], and to restart mcp-rs"
             ));
         }
         let setting = match tool {
@@ -134,7 +138,7 @@ impl OfferedTools {
             _ => return None,
         };
         Some(format!(
-            "{tool} is offered only when the mcp-rs config allows something for it. To use it, ask the user to add {setting} in [handlers.wordpress], and to restart mcp-rs"
+            "{tool} is offered only when the mcp-rs config allows something for it. To use it, ask the user to add {setting} in {WHERE_TO_SET}, and to restart mcp-rs"
         ))
     }
 
@@ -276,6 +280,7 @@ mod tests {
         ] {
             let text = handler.removed_tool(tool).unwrap();
             assert!(text.contains(expected), "{tool}: {text}");
+            assert!(text.contains(WHERE_TO_SET), "{tool}: {text}");
         }
         for tool in ["get_posts", "delete_post", "nonexistent_tool"] {
             assert!(handler.removed_tool(tool).is_none(), "{tool}");

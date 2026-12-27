@@ -96,7 +96,7 @@ use self::terms::*;
 #[cfg(test)]
 use self::test_support::*;
 use self::tool_definitions::*;
-pub(crate) use self::tool_groups::OfferedTools;
+pub(crate) use self::tool_groups::{OfferedTools, WHERE_TO_SET};
 pub use self::types::*;
 use self::upload::*;
 
