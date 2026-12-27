@@ -1,7 +1,8 @@
 //! WordPressのハンドラー（`WordPressHandler`）。このファイルには、ハンドラーの
 //! 型・作り方・監査ログと、`McpHandler`の実装を置く。ほかは役割ごとのファイルに
 //! 分けている（#858）:
-//! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧
+//! - `dispatch`: ツールの名前から処理へ振り分ける。`tool_definitions`: ツールの定義の一覧。
+//!   `tool_groups`: そのうち、設定に合わせて一覧に出すもの
 //! - `client`: REST APIとのやりとり。`types`: REST APIの型とツールの引数の型
 //! - `posts`・`blocks`・`terms`・`comments`・`media`・`revisions`・`settings`・
 //!   `embeds`・`health`・`social_preview`・`page_speed`: 機能ごとのツールの処理
@@ -61,6 +62,7 @@ mod terms;
 #[cfg(test)]
 mod test_support;
 mod tool_definitions;
+mod tool_groups;
 mod types;
 mod upload;
 
@@ -94,6 +96,7 @@ use self::terms::*;
 #[cfg(test)]
 use self::test_support::*;
 use self::tool_definitions::*;
+pub(crate) use self::tool_groups::OfferedTools;
 pub use self::types::*;
 use self::upload::*;
 
@@ -397,6 +400,8 @@ pub struct WordPressHandler {
     allowed_abilities: Arc<Vec<String>>,
     /// 汎用のRESTツールで使ってよい名前空間とメソッド（#788）
     rest_namespaces: Arc<Vec<AllowedRestNamespace>>,
+    /// 一覧に出すツール（#949）
+    offered_tools: OfferedTools,
     /// `get_debug_log`で読む`debug.log`の場所（#839）。無ければ、ツールを出さない
     debug_log: Option<PathBuf>,
     /// メニューを変える操作を、1つずつにする（#786。PR #890のレビュー）。
@@ -592,6 +597,7 @@ impl WordPressHandler {
         }
         let rest_namespaces =
             check_rest_namespaces(config.rest_namespaces.as_deref().unwrap_or_default())?;
+        let offered_tools = OfferedTools::from_config(&config)?;
         let debug_log = debug_log::check_debug_log_path(config.debug_log.as_deref())?;
 
         Ok(Self {
@@ -608,6 +614,7 @@ impl WordPressHandler {
             allowed_post_types: Arc::new(allowed_post_types),
             allowed_abilities: Arc::new(allowed_abilities),
             rest_namespaces: Arc::new(rest_namespaces),
+            offered_tools,
             debug_log,
             menu_lock: Default::default(),
             type_endpoints: Default::default(),
@@ -689,6 +696,7 @@ impl McpHandler for WordPressHandler {
 
     async fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
         let mut tools = tool_definitions();
+        tools.retain(|tool| self.offered_tools.why_hidden(&tool.name).is_none());
         // `debug_log`を設定したサイトだけ（#839）
         if self.debug_log.is_some() {
             tools.push(debug_log::debug_log_tool_definition());
@@ -746,15 +754,36 @@ impl McpHandler for WordPressHandler {
     }
 
     async fn status(&self) -> Option<String> {
-        Some(format!("WordPress site {}", self.base_url))
+        let hidden = self.offered_tools.hidden_groups();
+        let note = if hidden.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (tool groups not offered: {}; to use one, add it to tool_groups in the mcp-rs config)",
+                hidden.join(", ")
+            )
+        };
+        Some(format!("WordPress site {}{note}", self.base_url))
     }
 
     fn renamed_tool(&self, name: &str) -> Option<String> {
         current_tool_name(name).map(str::to_string)
     }
 
+    /// なくしたツールの代わりのツールと、一覧に出していないツールを出すための
+    /// 設定（#949）
     fn removed_tool(&self, name: &str) -> Option<String> {
-        removed_tool_usage(name)
+        let current = REMOVED_TOOLS
+            .iter()
+            .find(|(old, _, _)| *old == name)
+            .map_or(name, |(_, current, _)| current);
+        match (
+            removed_tool_usage(name),
+            self.offered_tools.why_hidden(current),
+        ) {
+            (Some(usage), Some(hidden)) => Some(format!("{usage}. {hidden}")),
+            (usage, hidden) => usage.or(hidden),
+        }
     }
 
     /// 各リソースは、同じデータを読めるツールと同じ扱いにする（#538）。
@@ -956,6 +985,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -992,6 +1022,7 @@ mod tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                tool_groups: Some(vec!["all".to_string()]),
                 debug_log: None,
                 default_site: None,
                 sites: Default::default(),
@@ -1025,6 +1056,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -1049,6 +1081,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -1080,6 +1113,7 @@ mod tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                tool_groups: Some(vec!["all".to_string()]),
                 debug_log: None,
                 default_site: None,
                 sites: Default::default(),
@@ -1310,7 +1344,7 @@ mod tests {
     /// ツールの名前は、実在するものだけを挙げる
     #[tokio::test]
     async fn test_every_tool_is_described() {
-        let handler = rate_limited_handler(RateLimitConfig::default());
+        let handler = handler_with_all_tools();
         let tools = handler.list_tools().await.unwrap();
         let names: std::collections::HashSet<&str> =
             tools.iter().map(|t| t.name.as_str()).collect();
@@ -1348,7 +1382,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_every_tool_has_annotations() {
-        let handler = rate_limited_handler(RateLimitConfig::default());
+        let handler = handler_with_all_tools();
         let tools = handler.list_tools().await.unwrap();
         let annotations = |name: &str| {
             tools
@@ -1680,7 +1714,7 @@ mod tests {
             "menu_id",
             "item_id",
         ];
-        let handler = rate_limited_handler(RateLimitConfig::default());
+        let handler = handler_with_all_tools();
         for tool in handler.list_tools().await.unwrap() {
             let required: Vec<&str> = tool.input_schema["required"]
                 .as_array()
@@ -1909,6 +1943,7 @@ mod tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: Some(vec!["all".to_string()]),
             debug_log: None,
             default_site: None,
             sites: Default::default(),

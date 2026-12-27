@@ -1439,6 +1439,13 @@ pub struct WordPressConfig {
     /// `[]`と書くと、そのサイトでは使わない
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest_namespaces: Option<Vec<RestNamespaceConfig>>,
+    /// 既定では一覧に出さないツールのうち、出すもののまとまり（#949。例:
+    /// `["menus", "settings"]`、すべてなら`["all"]`）。名前は
+    /// `handlers/wordpress/tool_groups.rs`にある。`${VAR}`は、`,`区切りの名前に
+    /// 展開する（拡張機能の設定の欄のため）。`sites`では、サイトで省くと
+    /// `[handlers.wordpress]`のものを使い、`[]`と書くと、そのサイトでは出さない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_groups: Option<Vec<String>>,
     /// このサイトの`debug.log`の、mcp-rsが動く機械の上の場所（#839。例:
     /// 使い捨ての環境の`wp-content`を写したフォルダの`debug.log`）。書くと
     /// `get_debug_log`で末尾を読める。省略（既定）なら読まない。サイトごとの
@@ -1546,6 +1553,7 @@ impl fmt::Debug for WordPressConfig {
             .field("post_types", &self.post_types)
             .field("abilities", &self.abilities)
             .field("rest_namespaces", &self.rest_namespaces)
+            .field("tool_groups", &self.tool_groups)
             .field("debug_log", &self.debug_log)
             .field("default_site", &self.default_site)
             .field("sites", &self.sites)
@@ -1606,6 +1614,7 @@ impl WordPressConfig {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -1828,6 +1837,9 @@ impl WordPressConfig {
             }
             if site.rest_namespaces.is_none() {
                 site.rest_namespaces = self.rest_namespaces.clone();
+            }
+            if site.tool_groups.is_none() {
+                site.tool_groups = self.tool_groups.clone();
             }
             list.push((name.clone(), site));
         }
@@ -2126,6 +2138,31 @@ fn referenced_env_vars(input: &str) -> Vec<&str> {
     names
 }
 
+/// `tool_groups`の`${VAR}`を、`,`区切りの名前に展開する（#949）。変数が無い・
+/// 空・拡張機能が埋めなかった`${user_config.…}`なら、何も書いていないものとする
+/// （ツールが減るだけなので、起動は止めない）
+fn expand_tool_groups(groups: &[String]) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for group in groups {
+        if !group.contains("${") {
+            expanded.push(group.clone());
+            continue;
+        }
+        let value = McpConfig::expand_env_vars(group).unwrap_or_default();
+        if value.contains("${user_config.") {
+            continue;
+        }
+        expanded.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
+        );
+    }
+    expanded
+}
+
 /// `--config`無しで起動したときの、`WORDPRESS_URL`・`WORDPRESS_USERNAME`・
 /// `WORDPRESS_PASSWORD`による上書き（後方互換性）。`WORDPRESS_URL`がある
 /// ときだけ働き、`[handlers.wordpress]`が無ければ環境変数だけで作る。
@@ -2156,6 +2193,7 @@ fn apply_wordpress_env_overrides(
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                tool_groups: None,
                 debug_log: None,
                 default_site: None,
                 sites: Default::default(),
@@ -2331,6 +2369,9 @@ impl McpConfig {
                 field: format!("{prefix}.{field}"),
                 reason,
             })?;
+        }
+        if let Some(groups) = &mut config.tool_groups {
+            *groups = expand_tool_groups(groups);
         }
         Ok(())
     }
@@ -2846,6 +2887,7 @@ impl McpConfig {
                     post_types: None,
                     abilities: None,
                     rest_namespaces: None,
+                    tool_groups: None,
                     debug_log: None,
                     default_site: None,
                     sites: Default::default(),
@@ -4538,6 +4580,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4588,6 +4631,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4626,6 +4670,7 @@ mod additional_tests {
                 post_types: None,
                 abilities: None,
                 rest_namespaces: None,
+                tool_groups: None,
                 debug_log: None,
                 default_site: None,
                 sites: Default::default(),
@@ -4647,6 +4692,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4669,6 +4715,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4704,6 +4751,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4749,6 +4797,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4779,6 +4828,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4805,6 +4855,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -4832,6 +4883,7 @@ mod additional_tests {
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),
@@ -5901,6 +5953,60 @@ context = \"prod\"
         ] {
             assert_eq!(config_path_from_env(value), None, "{value:?}");
         }
+    }
+
+    /// `tool_groups`の`${VAR}`は、`,`区切りの名前に展開する。拡張機能の欄が
+    /// 空・埋まらない・変数が無いときは、何も書いていないものとする（#949）
+    #[test]
+    fn test_expand_tool_groups() {
+        let expand = |groups: &[&str]| {
+            expand_tool_groups(&groups.iter().map(|g| g.to_string()).collect::<Vec<_>>())
+        };
+        std::env::set_var("MCP_RS_TEST_949_GROUPS", " menus, settings ,,");
+        std::env::set_var("MCP_RS_TEST_949_EMPTY", "");
+        std::env::set_var("MCP_RS_TEST_949_UNFILLED", "${user_config.tool_groups}");
+        assert_eq!(
+            expand(&["blocks", "${MCP_RS_TEST_949_GROUPS}"]),
+            ["blocks", "menus", "settings"]
+        );
+        for name in ["EMPTY", "UNFILLED", "NOT_SET"] {
+            let groups = expand(&[&format!("${{MCP_RS_TEST_949_{name}}}")]);
+            assert!(groups.is_empty(), "{name}: {groups:?}");
+        }
+        for name in ["GROUPS", "EMPTY", "UNFILLED"] {
+            std::env::remove_var(format!("MCP_RS_TEST_949_{name}"));
+        }
+    }
+
+    /// サイトで`tool_groups`を省くと受け継ぎ、`[]`なら受け継がない（#949）
+    #[test]
+    fn test_sites_inherit_tool_groups() {
+        let config: WordPressConfig = toml::from_str(
+            r#"
+enabled = true
+default_site = "a"
+tool_groups = ["menus"]
+[sites.a]
+url = "https://a.example.com"
+[sites.b]
+url = "https://b.example.com"
+tool_groups = []
+"#,
+        )
+        .unwrap();
+        let groups: Vec<_> = config
+            .site_list()
+            .unwrap()
+            .into_iter()
+            .map(|(name, site)| (name, site.tool_groups.unwrap()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("a".to_string(), vec!["menus".to_string()]),
+                ("b".to_string(), vec![])
+            ]
+        );
     }
 
     fn extension_config(url: &str, username: &str, password: &str) -> McpConfig {

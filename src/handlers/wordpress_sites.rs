@@ -410,14 +410,20 @@ impl McpHandler for WordPressSites {
             .into_iter()
             .map(|tool| self.with_site_argument(tool))
             .collect();
-        // 既定のサイトに無いツールは、使えるサイトを`site`で必ず選ばせる
-        for tool in only_some {
-            let names: Vec<&str> = others
+        // 既定のサイトに無いツールは、使えるサイトを`site`で必ず選ばせる。
+        // 汎用のRESTツールの名前空間は、既定のサイトにあるツールと同じく並べる
+        for mut tool in only_some {
+            let per_site: Vec<(&str, &Tool)> = others
                 .iter()
                 .zip(&self.sites[1..])
-                .filter(|(list, _)| list.iter().any(|t| t.name == tool.name))
-                .map(|(_, (name, _))| name.as_str())
+                .filter_map(|(list, (name, _))| {
+                    list.iter()
+                        .find(|t| t.name == tool.name)
+                        .map(|t| (name.as_str(), t))
+                })
                 .collect();
+            merge_rest_namespaces(&mut tool, &per_site);
+            let names: Vec<&str> = per_site.iter().map(|(name, _)| *name).collect();
             tools.push(with_required_site(tool, &names));
         }
         // サイトの間で記事を写すツール（#813）。サイトを`from_site`・`to_site`で
@@ -699,11 +705,54 @@ password = \"p\"
             .description;
         assert!(
             description.ends_with(
-                "Allowed in rest_namespaces in the mcp-rs config, by site: site 'blog': none (ask the user to add rest_namespaces to use this tool); site 'shop': wc/v3 (GET, PUT)."
+                "Allowed in rest_namespaces in the mcp-rs config, by site: site 'shop': wc/v3 (GET, PUT)."
             ),
             "{description}"
         );
         assert_eq!(description.matches("Allowed in rest_namespaces").count(), 1);
+    }
+
+    /// 一部のサイトだけが出すツール（#949）は、そのサイトを`site`で必ず選ばせる。
+    /// 出していないサイトで呼ぶと、足す設定を知らせて断る
+    #[tokio::test]
+    async fn test_tool_groups_of_some_sites() {
+        use crate::handlers::wordpress::WordPressHandler;
+        let handler = |name: &str, extra: &str| -> Arc<dyn McpHandler> {
+            let config: crate::config::WordPressConfig = toml::from_str(&format!(
+                "url = \"https://{name}.example.invalid\"\nenabled = true\nusername = \"u\"\npassword = \"p\"\n{extra}"
+            ))
+            .unwrap();
+            Arc::new(WordPressHandler::try_new(config).unwrap())
+        };
+        let groups = "tool_groups = [\"links_and_speed\"]\n";
+        let sites = WordPressSites::new(vec![
+            ("blog".to_string(), handler("blog", "")),
+            ("shop".to_string(), handler("shop", groups)),
+            ("news".to_string(), handler("news", groups)),
+        ]);
+        let tools = sites.list_tools().await.unwrap();
+        assert!(tools.iter().all(|t| t.name != "get_menus"));
+        let tool = tools
+            .iter()
+            .find(|t| t.name == "check_external_links")
+            .unwrap();
+        let properties = &tool.input_schema["properties"];
+        assert_eq!(
+            properties["site"]["enum"],
+            serde_json::json!(["shop", "news"])
+        );
+        assert_eq!(tool.input_schema["required"], serde_json::json!(["site"]));
+        let error = sites
+            .call_tool(ToolCallParams {
+                name: "check_external_links".to_string(),
+                arguments: Some(HashMap::from([(
+                    "site".to_string(),
+                    serde_json::json!("blog"),
+                )])),
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("links_and_speed"), "{error}");
     }
 
     /// `debug_log`を設定したサイトにだけある`get_debug_log`も出し、使える
@@ -902,6 +951,7 @@ password = \"p\"
             post_types: None,
             abilities: None,
             rest_namespaces: None,
+            tool_groups: None,
             debug_log: None,
             default_site: None,
             sites: Default::default(),

@@ -2328,13 +2328,11 @@ mod tests {
         );
     }
 
-    /// まとめた後のツールの数（#876）
+    /// まとめた後のツールの数（#876）。既定で一覧に出すのは、このうち22個（#949。
+    /// `tool_groups`のテスト）
     #[tokio::test]
     async fn test_wordpress_tool_count() {
-        let tools = rate_limited_handler(RateLimitConfig::default())
-            .list_tools()
-            .await
-            .unwrap();
+        let tools = handler_with_all_tools().list_tools().await.unwrap();
         // 33個目は`check_social_preview`（#836）、34個目は`check_post_structure`（#783）
         // 35〜37個目は、Abilities APIの`get_abilities`・`get_ability_result`・
         // `run_ability`（#885）。38・39個目は、汎用のRESTツール（#788）

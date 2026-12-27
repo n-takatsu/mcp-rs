@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **使う人だけが要るWordPressのツールを、既定では一覧に出さない**（#949。
+  互換性の無い変更）。一覧に出るツールは、`mcp_rs_status`を含めて38個から
+  23個になる。Glamaの評価で、ツールの数が、AIが選び分けられる数（25個）を
+  超えていると指摘されたことへの対応
+  - `[handlers.wordpress]`の`tool_groups`に書いたまとまりだけを出す:
+    `abilities`（abilityの一覧と読み取り。設定の`abilities`があれば、書かなくても
+    出す）・`menus`・`blocks`（再利用ブロックとパターン）・`links_and_speed`
+    （外部リンクの確認と表示の速さ）・`settings`。`tool_groups = ["all"]`で
+    すべて出す。複数のサイトでは、サイトごとにも書ける
+  - 設定が無ければ断るだけだった`run_ability`（`abilities`）・`get_rest_data`・
+    `run_rest_request`（`rest_namespaces`）は、その設定があるときだけ出す
+  - 出していないツールを呼ぶと、足す設定を書いたエラーを返す。`mcp_rs_status`と
+    `mcp-rs check`は、出していないまとまりを示す。`mcp-rs check`は、APIキー・
+    アクセストークンの`tools`に、出していないツールの名前があれば警告する
+  - Claude Desktopの拡張機能の設定に、まとまりを書く欄（More tools）を足した
+  - ライブラリとして使う場合: `WordPressConfig`に`tool_groups`を足した
+- READMEと文書のツールの数を、一覧に出る数（`mcp_rs_status`を含めて23個）で
+  書くようにした（#949。これまではWordPressのツールだけの数で、一覧と
+  合わなかった）
+
 ## [0.34.0] - 2026-12-26
 
 ### Added

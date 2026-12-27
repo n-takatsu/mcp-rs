@@ -138,7 +138,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
         Tool {
             name: "check_post".to_string(),
             title: Some("Check a post before publishing".to_string()),
-            description: "Check a post, page or custom post type item, one check at a time. Changes nothing. check 'structure': the structure for SEO, as the content is shown on the site. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested (check_external_links requests those). At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. check 'social_preview': the title, description and image that social media (X, Facebook and others) will show when the item is shared. The values come from Yoast SEO if it is installed, and otherwise from the post's title, excerpt and featured image, which themes and SEO plugins usually use (WordPress itself does not output these OGP tags). Warns when the title or description is empty, when there is no featured image, and when the image is smaller than 1200x630 or taller than it is wide. Also returns the post's link, or its preview URL if it is not published. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
+            description: "Check a post, page or custom post type item, one check at a time. Changes nothing. check 'structure': the structure for SEO, as the content is shown on the site. Lists the headings (h1-h6) as an outline, the links to this site and to other sites, and the images without alt text. Each link to this site is requested once without signing in, to find broken links (404 or 410), redirected links and the post each link goes to (from the Link header WordPress sends); links to other sites are only listed, not requested (check_external_links requests those, if it is in your list of tools). At most 50 links are checked, 4 at a time. Warns about an h1 in the content (the theme usually shows the title as the h1), skipped heading levels, empty headings, links without text and images without alt text. check 'social_preview': the title, description and image that social media (X, Facebook and others) will show when the item is shared. The values come from Yoast SEO if it is installed, and otherwise from the post's title, excerpt and featured image, which themes and SEO plugins usually use (WordPress itself does not output these OGP tags). Warns when the title or description is empty, when there is no featured image, and when the image is smaller than 1200x630 or taller than it is wide. Also returns the post's link, or its preview URL if it is not published. Use get_posts to find posts to check, and update_post or replace_in_posts to fix them.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -632,7 +632,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "meta": {
                         "type": "object",
-                        "description": "Meta fields to set (optional). WordPress saves only meta registered in its REST API and silently drops the rest; the result lists any that are not in the response (which may not have been saved). Yoast SEO 29 registers its fields (e.g. _yoast_wpseo_metadesc, _yoast_wpseo_meta-robots-noindex). For SEO plugin values, the plugin's abilities (get_abilities) are more reliable",
+                        "description": "Meta fields to set (optional). WordPress saves only meta registered in its REST API and silently drops the rest; the result lists any that are not in the response (which may not have been saved). Yoast SEO 29 registers its fields (e.g. _yoast_wpseo_metadesc, _yoast_wpseo_meta-robots-noindex). For SEO plugin values, the plugin's abilities (get_abilities, if it is in your list of tools) are more reliable",
                         "additionalProperties": {"type": "string"}
                     },
                     "slug": {
@@ -777,7 +777,7 @@ pub(super) fn tool_definitions() -> Vec<Tool> {
                     },
                     "id": {
                         "type": "number",
-                        "description": "The ID of the item to delete: a post or page ID (from get_posts), comment ID (get_comments), media ID (get_media), term ID (get_terms) or menu item ID (get_menus with menu_id)"
+                        "description": "The ID of the item to delete: a post or page ID (from get_posts), comment ID (get_comments), media ID (get_media), term ID (get_terms) or menu item ID (get_menus with menu_id, if it is in your list of tools)"
                     },
                     "post_type": {
                         "type": "string",
