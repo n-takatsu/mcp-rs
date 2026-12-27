@@ -95,9 +95,16 @@ See [Database Integration](docs/database/) for the settings.
 
 ## Current Status
 
-## ✅ Recently Completed (v0.34.0)
+## ✅ Recently Completed (v0.35.0)
 
-Plugins. Check three things before updating: a plugin that mcp-rs cannot verify can now only read your sites, unless you write `allow_site_writes = true` in its `[[plugins]]` or run it as an official plugin; the 16 WordPress tool names that v0.33.0 stopped listing no longer work; and more WordPress tools were merged, from 57 to 37 (the names of v0.33.0 still work in v0.34.0 and will be removed in the next version). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.34.0) before updating.
+Fewer tools for the AI to choose from. Check two things before updating: mcp-rs now lists 23 tools by default instead of 38, so if you use the tools for menus, reusable blocks and patterns, abilities, links to other sites, page speed or the site settings, add their groups to [`tool_groups`](docs/wordpress/#tool-groups) (`["all"]` lists them all); and the 24 WordPress tool names that v0.34.0 stopped listing no longer work. See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.35.0) before updating.
+
+- **🧰 Choosing the tools**: `tool_groups` in the config, for each site if you like, and a field in the settings of the Claude Desktop extension. A tool that is not listed answers with the setting to add
+- **🔎 Finding old names**: `mcp-rs check` warns about removed tool names, and tools that are not listed, in the `tools` of API keys and in `scope_tools`
+
+## ✅ v0.34.0
+
+Plugins. Check three things before updating: a plugin that mcp-rs cannot verify can now only read your sites, unless you write `allow_site_writes = true` in its `[[plugins]]` or run it as an official plugin; the 16 WordPress tool names that v0.33.0 stopped listing no longer work; and more WordPress tools were merged, from 57 to 37 (the names of v0.33.0 still work in v0.34.0 and were removed in v0.35.0). See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.34.0) before updating.
 
 - **🔌 Plugins for WordPress plugins**: Redirects of [Redirection](docs/plugins/#the-redirection-plugin), custom fields of [ACF](docs/plugins/#the-acf-plugin), and products, prices and stock of [WooCommerce](docs/plugins/#the-woocommerce-plugin), without giving the plugin your WordPress password
 - **📣 Mastodon**: A [plugin](docs/plugins/#the-mastodon-plugin) that drafts, posts and schedules the announcement of an article, and reads the reactions
