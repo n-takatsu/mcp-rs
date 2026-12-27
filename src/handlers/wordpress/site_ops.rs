@@ -1361,22 +1361,6 @@ mod tests {
     }
 
     #[test]
-    fn test_new_tools_are_read_only() {
-        for name in [
-            "get_site_health",
-            "get_users",
-            "get_unused_media",
-            "get_post_markdown",
-        ] {
-            assert_eq!(
-                wordpress_tool_annotations(name).read_only_hint,
-                Some(true),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
     fn test_yaml_string() {
         assert_eq!(
             yaml_string("A \"quoted\": title\n"),

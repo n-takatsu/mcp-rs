@@ -179,7 +179,7 @@ impl Created {
         }
         if !self.media.is_empty() {
             text.push_str(&format!(
-                ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_item (type 'media' and id; a caller allowed only the previous tool can use delete_media with media_id in this version), {}",
+                ". Media uploaded to '{to_name}' for this copy were kept: IDs {}. Before deleting any of them with delete_item (type 'media' and id), {}",
                 join_ids(&self.media),
                 check_for_copy(to_name, options)
             ));
