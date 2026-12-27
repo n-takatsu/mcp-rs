@@ -904,7 +904,14 @@ fn check_tool_limits(config: &McpConfig, report: &mut Report) {
     for (place, tools) in keys.chain(scopes) {
         let removed: Vec<String> = crate::handlers::wordpress::removed_tools_in(tools)
             .into_iter()
-            .map(|(item, currents)| format!("'{item}' (now {})", currents.join(", ")))
+            .map(|found| {
+                format!(
+                    "'{}' (removed in {}; now {})",
+                    found.item,
+                    found.versions.join(" and "),
+                    found.currents.join(", ")
+                )
+            })
             .collect();
         let hidden = hidden_tools_in(config, tools);
         if !hidden.is_empty() {
@@ -1368,7 +1375,7 @@ mod tests {
         let (_, detail) = report.find("HTTP tool limits").unwrap();
         assert!(
             detail.starts_with("tools of the API key 'old' names")
-                && detail.contains("'update_post_categories_tags' (now update_post), 'delete_post' (now delete_item)"),
+                && detail.contains("'update_post_categories_tags' (removed in v0.34.0; now update_post), 'delete_post' (removed in v0.35.0; now delete_item)"),
             "{detail}"
         );
         assert!(!report.render().contains("secret-key-value"));
@@ -1381,7 +1388,7 @@ mod tests {
         let (_, detail) = report.find("HTTP tool limits").unwrap();
         assert!(
             detail.starts_with("scope_tools of the scope 'mcp:read' names")
-                && detail.contains("'get_tags' (now get_terms)"),
+                && detail.contains("'get_tags' (removed in v0.34.0; now get_terms)"),
             "{detail}"
         );
 

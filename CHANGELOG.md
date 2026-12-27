@@ -40,7 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `delete_term`・`delete_menu_item`・`set_featured_image`・`update_comment`・
   `set_front_page`。v0.34.0で一覧から外し、次の版でなくすと知らせていた
   （#926）。呼ぶと、WordPressに何も送らず、代わりのツールと使い方を書いた
-  エラーを返す。プロンプト・スクリプト・APIキーの`tools`・OAuthの
+  エラーを返す（`tools`で古い名前を許していないAPIキー・アクセストークンには、
+  許可されていないことだけを返す）。プロンプト・スクリプト・APIキーの`tools`・OAuthの
   `scope_tools`に残っていれば、新しい名前に替える（`mcp-rs check`が警告する）。
   対応の表は`website/docs/wordpress.md`の「Tools merged in v0.34.0」にある
 - ライブラリとして使う場合: トレイト`McpHandler`の`renamed_tool`をなくした

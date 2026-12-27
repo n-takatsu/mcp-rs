@@ -111,12 +111,23 @@ pub(super) fn removed_tool_usage(name: &str) -> Option<String> {
         })
 }
 
-/// APIキー・トークンの`tools`の項目のうち、なくしたツールを指すものと、
-/// 代わりのツール。`*`のある項目は、代わりのツールをその`tools`のどの項目も
-/// 許さず、その項目がどの代わりのツールにも合わないときだけ返す（`get_*`等は、
-/// 今のツールにも合うので直さなくてよい）
-pub(crate) fn removed_tools_in(items: &[String]) -> Vec<(String, Vec<&'static str>)> {
+/// APIキー・トークンの`tools`に残った、なくしたツールを指す項目
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RemovedItem {
+    /// `tools`に書いた項目
+    pub(crate) item: String,
+    /// なくした版
+    pub(crate) versions: Vec<&'static str>,
+    /// 代わりのツール
+    pub(crate) currents: Vec<&'static str>,
+}
+
+/// APIキー・トークンの`tools`の項目のうち、なくしたツールを指すもの。`*`の
+/// ある項目は、代わりのツールをその`tools`のどの項目も許さず、その項目が
+/// 今のどのツールにも合わないときだけ返す（`get_*`等は直さなくてよい）
+pub(crate) fn removed_tools_in(items: &[String]) -> Vec<RemovedItem> {
     use crate::mcp::{glob_match, READ_ONLY_PRESET};
+    let tools = tool_definitions();
     let allowed = |current: &str| {
         items.iter().map(|item| item.trim()).any(|item| {
             (item == READ_ONLY_PRESET && !is_mutating_tool(current)) || glob_match(item, current)
@@ -125,20 +136,23 @@ pub(crate) fn removed_tools_in(items: &[String]) -> Vec<(String, Vec<&'static st
     items
         .iter()
         .map(|item| item.trim())
-        .filter(|item| {
-            !item.contains('*') || removed_tools().all(|(_, (_, now, _))| !glob_match(item, now))
-        })
+        .filter(|item| !item.contains('*') || !tools.iter().any(|t| glob_match(item, &t.name)))
         .filter_map(|item| {
-            let mut currents: Vec<&'static str> = removed_tools()
+            let (mut versions, mut currents): (Vec<_>, Vec<_>) = removed_tools()
                 .filter(|(_, (old, current, _))| {
                     *old == item
                         || (item.contains('*') && glob_match(item, old) && !allowed(current))
                 })
-                .map(|(_, (_, current, _))| *current)
-                .collect();
+                .map(|(version, (_, current, _))| (version, *current))
+                .unzip();
+            versions.dedup();
             currents.sort_unstable();
             currents.dedup();
-            (!currents.is_empty()).then(|| (item.to_string(), currents))
+            (!currents.is_empty()).then(|| RemovedItem {
+                item: item.to_string(),
+                versions,
+                currents,
+            })
         })
         .collect()
 }
@@ -195,16 +209,25 @@ mod tests {
     fn test_removed_tools_in_tool_limits() {
         let find = |items: &[&str]| {
             removed_tools_in(&items.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+                .into_iter()
+                .map(|found| (found.item, found.versions.join(" "), found.currents))
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             find(&["get_posts", " get_tags ", "get_terms"]),
-            vec![("get_tags".to_string(), vec!["get_terms"])]
+            vec![(
+                "get_tags".to_string(),
+                "v0.34.0".to_string(),
+                vec!["get_terms"]
+            )]
         );
         for items in [
             &["*"][..],
             &["get_*", "create_*", "update_*", "delete_*", "set_*"][..],
             &["@read_only", "get_categor*"][..],
             &["get_*"][..],
+            // 代わりのツールでない、今のツール（`get_reusable_blocks`）に合う
+            &["*blocks"][..],
             &["@read_only", "fs__*", "create_post"][..],
             &[][..],
         ] {
@@ -214,20 +237,41 @@ mod tests {
             find(&["*_tag", "@read_only"]),
             vec![(
                 "*_tag".to_string(),
+                "v0.34.0".to_string(),
                 vec!["create_term", "delete_item", "update_term"]
             )]
         );
         assert_eq!(
             find(&["create_post_*"]),
-            vec![("create_post_*".to_string(), vec!["create_post"])]
+            vec![(
+                "create_post_*".to_string(),
+                "v0.34.0".to_string(),
+                vec!["create_post"]
+            )]
         );
         assert_eq!(
             find(&["delete_post", "get_media_*", "@read_only"]),
-            vec![("delete_post".to_string(), vec!["delete_item"])]
+            vec![(
+                "delete_post".to_string(),
+                "v0.35.0".to_string(),
+                vec!["delete_item"]
+            )]
+        );
+        assert_eq!(
+            find(&["*post_blocks"]),
+            vec![(
+                "*post_blocks".to_string(),
+                "v0.35.0".to_string(),
+                vec!["get_post"]
+            )]
         );
         assert_eq!(
             find(&["get_posts", "set_*"]),
-            vec![("set_*".to_string(), vec!["update_post", "update_settings"])]
+            vec![(
+                "set_*".to_string(),
+                "v0.34.0 v0.35.0".to_string(),
+                vec!["update_post", "update_settings"]
+            )]
         );
     }
 }
