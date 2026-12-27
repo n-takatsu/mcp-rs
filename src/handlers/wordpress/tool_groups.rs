@@ -142,14 +142,12 @@ impl OfferedTools {
         ))
     }
 
-    /// 出していないまとまりのツールなら断る。複数のサイトでは、ほかのサイトが
-    /// 出しているツールが、このサイトにも届く。`run_ability`・汎用のRESTツールは、
-    /// それぞれの処理が、許したものを示して断る
+    /// 出していないツールなら、WordPressに何も送らずに断る。複数のサイトでは、
+    /// ほかのサイトが出しているツールが、このサイトにも届く
     pub(super) fn check(&self, tool: &str) -> Result<(), McpError> {
-        let current = current_tool_name(tool).unwrap_or(tool);
-        match (self.hidden_group_of(current), self.why_hidden(current)) {
-            (Some(_), Some(reason)) => Err(McpError::InvalidRequest(reason)),
-            _ => Ok(()),
+        match self.why_hidden(tool) {
+            Some(reason) => Err(McpError::InvalidRequest(reason)),
+            None => Ok(()),
         }
     }
 }
@@ -285,12 +283,20 @@ mod tests {
         for tool in ["get_posts", "delete_post", "nonexistent_tool"] {
             assert!(handler.removed_tool(tool).is_none(), "{tool}");
         }
-        for tool in ["get_menus", "get_menu_items", "update_settings"] {
-            let error = call_tool_with(&handler, tool, serde_json::json!({"menu_id": 1}))
-                .await
-                .unwrap_err();
+        for (tool, setting) in [
+            ("get_menus", "tool_groups"),
+            ("get_menu_items", "tool_groups"),
+            ("update_settings", "tool_groups"),
+            ("run_ability", "to abilities"),
+            ("get_rest_data", "to rest_namespaces"),
+            ("run_rest_request", "to rest_namespaces"),
+        ] {
+            let arguments = serde_json::json!({
+                "menu_id": 1, "name": "demo/write", "path": "demo/v1/items", "method": "POST",
+            });
+            let error = call_tool_with(&handler, tool, arguments).await.unwrap_err();
             assert!(
-                matches!(error, McpError::InvalidRequest(ref m) if m.contains("tool_groups")),
+                matches!(error, McpError::InvalidRequest(ref m) if m.contains(setting)),
                 "{tool}: {error}"
             );
         }
