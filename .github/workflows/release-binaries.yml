@@ -31,6 +31,7 @@ on:
     paths:
       - '.github/workflows/release-binaries.yml'
       - 'packaging/mcpb/**'
+      - 'packaging/winget/**'
       - 'scripts/plugin-trust-list.sh'
   workflow_dispatch:
 
@@ -114,6 +115,15 @@ jobs:
           fi
           cat "${file}.sha256"
           echo "file=${file}" >> "${GITHUB_OUTPUT}"
+          # winget用のzip（#634）。wingetは、zipの中のフォルダごと展開し、
+          # 更新のときに前の版のファイルを消す。版の名前のフォルダがあると、
+          # MCPクライアントに登録したパスが更新で無くなるので、フォルダを
+          # 入れずに作る
+          if [ "${TARGET}" = "x86_64-pc-windows-msvc" ]; then
+            (cd "${name}" && 7z a -tzip "../${name}-winget.zip" ./* > /dev/null)
+            sha256sum "${name}-winget.zip" > "${name}-winget.zip.sha256"
+            cat "${name}-winget.zip.sha256"
+          fi
 
       - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -122,6 +132,8 @@ jobs:
           path: |
             dist/${{ steps.package.outputs.file }}
             dist/${{ steps.package.outputs.file }}.sha256
+            dist/*-winget.zip
+            dist/*-winget.zip.sha256
           if-no-files-found: error
 
   # plugins/の下のプラグイン（#844）。mcp-rsと同じOS・ターゲットで作る。

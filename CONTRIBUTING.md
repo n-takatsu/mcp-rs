@@ -95,6 +95,7 @@ Mention the issue number when there is one.
 3. Create the GitHub release **as a draft**: `gh release create vX.Y.Z --draft --verify-tag --title "Release vX.Y.Z" --notes-file <notes>`. Do not publish it by hand: the install scripts use the latest published release, and fail while it has no files
 4. The `Release Binaries` workflow attaches the files, publishes the release, and then registers it in the MCP Registry. If it fails, fix the cause and run its failed jobs again
 5. Merge `main` back into `develop` with a pull request
+6. Submit the release to winget: download the `-winget.zip` file of the release, run `packaging/winget/make-manifest.ps1` with it, check the result with `winget validate --manifest <folder>`, and open a pull request to [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) that adds the three files under `manifests/n/NTakatsu/McpRs/X.Y.Z/`. This is done by hand, so that no token that can write to other repositories is stored in this one
 
 ## Reporting bugs and requesting features
 

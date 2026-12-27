@@ -2,7 +2,8 @@ name: Packaging
 
 # Scoopのmanifest・Homebrewのformula（#578）で、リリースのmcp-rsを実際に
 # 入れて確かめる。bucket（n-takatsu/scoop-bucket）・tap（n-takatsu/homebrew-tap）
-# には、ここで確かめたファイルの写しを置く
+# には、ここで確かめたファイルの写しを置く。wingetのmanifest（#634）は、
+# 手元のmanifestから入れて、更新と削除まで確かめる
 on:
   pull_request:
     paths:
@@ -78,6 +79,65 @@ jobs:
           $u = $updated.architecture.'64bit'
           if ($o.url -ne $u.url -or $o.hash -ne $u.hash -or $o.extract_dir -ne $u.extract_dir) {
             throw "autoupdate produced url=$($u.url) hash=$($u.hash) extract_dir=$($u.extract_dir)"
+          }
+
+  winget:
+    name: winget (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # 2つの版のリリースのzipから、winget用のzip（版の名前のフォルダが無い）を
+      # 作り、手元のサーバーから入れる。winget用のzipがリリースに付くのは
+      # v0.36.0からなので、ここで作る
+      - name: Make the zips and the manifests
+        shell: pwsh
+        run: |
+          $w = Join-Path $env:RUNNER_TEMP 'winget'
+          New-Item -ItemType Directory -Force "$w\srv" | Out-Null
+          foreach ($v in '0.34.0', '0.35.0') {
+            $name = "mcp-rs-v$v-x86_64-pc-windows-msvc"
+            Invoke-WebRequest "https://github.com/n-takatsu/mcp-rs/releases/download/v$v/$name.zip" -OutFile "$w\$name.zip"
+            Expand-Archive "$w\$name.zip" "$w\files"
+            Compress-Archive "$w\files\$name\*" "$w\srv\$name-winget.zip"
+            .\packaging\winget\make-manifest.ps1 -Version $v -Zip "$w\srv\$name-winget.zip" -OutDir "$w\$v"
+            # URLはhttpsのリリースのまま確かめ、入れるときだけ手元のサーバーに替える
+            winget validate --manifest "$w\$v"
+            if ($LASTEXITCODE -ne 0) { throw "winget validate failed for $v" }
+            $installer = "$w\$v\NTakatsu.McpRs.installer.yaml"
+            (Get-Content $installer -Raw).Replace("https://github.com/n-takatsu/mcp-rs/releases/download/v$v/", 'http://localhost:8123/') | Set-Content $installer
+          }
+
+      # 登録したパスが更新で変わらず、削除で無くなることを確かめる
+      - name: Install, upgrade and uninstall
+        shell: pwsh
+        run: |
+          $w = Join-Path $env:RUNNER_TEMP 'winget'
+          winget settings --enable LocalManifestFiles
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8123', '--directory', "$w\srv" -PassThru -WindowStyle Hidden
+          try {
+            foreach ($i in 1..20) {
+              try { Invoke-WebRequest http://localhost:8123/ | Out-Null; break } catch { Start-Sleep -Milliseconds 500 }
+            }
+            $agree = '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
+            $packages = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages"
+            winget install --manifest "$w\0.34.0" @agree
+            if ($LASTEXITCODE -ne 0) { throw 'winget install failed' }
+            $exe = (Get-ChildItem "$packages\NTakatsu.McpRs_*\mcp-rs.exe").FullName
+            if ((& $exe --version) -notmatch '0\.34\.0') { throw "0.34.0 is not at $exe" }
+            winget upgrade --manifest "$w\0.35.0" @agree
+            if ($LASTEXITCODE -ne 0) { throw 'winget upgrade failed' }
+            if ((& $exe --version) -notmatch '0\.35\.0') { throw "the path changed: 0.35.0 is not at $exe" }
+            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
+            if ((mcp-rs --version) -notmatch '0\.35\.0') { throw 'mcp-rs on PATH is not 0.35.0' }
+            # 手元のmanifestから入れたものは、--idでは見つからない
+            winget uninstall --manifest "$w\0.35.0" --disable-interactivity
+            if ($LASTEXITCODE -ne 0) { throw 'winget uninstall failed' }
+            if (Test-Path $exe) { throw "$exe is left" }
+          } finally {
+            Stop-Process -Id $server.Id
           }
 
   homebrew:

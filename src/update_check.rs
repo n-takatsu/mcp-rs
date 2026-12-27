@@ -1,7 +1,7 @@
 //! 新しい版があるかを確かめる（#635）
 //!
-//! mcp-rsは、インストールスクリプト・Scoop・Homebrew・手で置いたファイルで
-//! 入れられる（#576・#578）。どれも、新しい版が出たことを利用者に知らせる
+//! mcp-rsは、インストールスクリプト・Scoop・Homebrew・winget・手で置いた
+//! ファイルで入れられる（#576・#578・#634）。どれも、新しい版が出たことを利用者に知らせる
 //! 仕組みが無く、セキュリティの修正が届きにくい。`mcp-rs check`と、STDIO
 //! モードの`mcp_rs_status`で、GitHubのリリースの最新の版と比べ、入れ方に
 //! 合わせた更新のコマンドを示す。
@@ -26,6 +26,9 @@ pub enum InstallMethod {
     Scoop,
     /// Homebrew（`<prefix>/Cellar/mcp-rs/…`・`<prefix>/opt/mcp-rs/…`）
     Homebrew,
+    /// winget（`…\WinGet\Packages\NTakatsu.McpRs_<ソース>\…`と、そこへの
+    /// リンク`…\WinGet\Links\mcp-rs.exe`。#634）
+    Winget,
     /// インストールスクリプト（`~/.mcp-rs/bin`）
     InstallScript,
     /// それ以外（手で置いた・ソースからビルドした等）
@@ -43,6 +46,10 @@ impl InstallMethod {
                 && (path.contains("/homebrew/") || path.contains("/linuxbrew/")))
         {
             InstallMethod::Homebrew
+        } else if path.contains("/winget/packages/ntakatsu.mcprs_")
+            || path.ends_with("/winget/links/mcp-rs.exe")
+        {
+            InstallMethod::Winget
         } else if path.contains("/.mcp-rs/bin/") {
             InstallMethod::InstallScript
         } else {
@@ -62,6 +69,10 @@ impl InstallMethod {
         match self {
             InstallMethod::Scoop => "scoop update mcp-rs",
             InstallMethod::Homebrew => "brew upgrade mcp-rs",
+            // 動いているmcp-rs.exeは置き換えられず、更新が失敗する（#634）
+            InstallMethod::Winget => {
+                "quit the MCP clients, run winget upgrade --id NTakatsu.McpRs --exact"
+            }
             InstallMethod::InstallScript => {
                 if cfg!(windows) {
                     "run the install script again: irm https://raw.githubusercontent.com/n-takatsu/mcp-rs/main/install/install.ps1 | iex"
@@ -225,6 +236,23 @@ mod tests {
                 InstallMethod::Homebrew,
             ),
             (
+                r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\NTakatsu.McpRs_Microsoft.Winget.Source_8wekyb3d8bbwe\mcp-rs.exe",
+                InstallMethod::Winget,
+            ),
+            (
+                r"C:\Program Files\WinGet\Packages\NTakatsu.McpRs_Microsoft.Winget.Source_8wekyb3d8bbwe\mcp-rs.exe",
+                InstallMethod::Winget,
+            ),
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\mcp-rs.exe",
+                InstallMethod::Winget,
+            ),
+            // ほかのパッケージ
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\Other.Tool_x\mcp-rs.exe",
+                InstallMethod::Other,
+            ),
+            (
                 r"C:\Users\me\.mcp-rs\bin\mcp-rs.exe",
                 InstallMethod::InstallScript,
             ),
@@ -293,6 +321,9 @@ mod tests {
         assert!(available
             .describe(InstallMethod::Homebrew)
             .contains("brew upgrade mcp-rs"));
+        assert!(available
+            .describe(InstallMethod::Winget)
+            .contains("winget upgrade --id NTakatsu.McpRs"));
         let current = env!("CARGO_PKG_VERSION").to_string();
         assert_eq!(
             UpdateStatus::UpToDate {

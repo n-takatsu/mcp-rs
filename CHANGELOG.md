@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **wingetで配る準備**（#634）。wingetへの申請は、次のリリースの後に行う
+  - リリースに、winget用のzip（`mcp-rs-<版>-x86_64-pc-windows-msvc-winget.zip`）を
+    付ける。中身は今までのzipと同じで、版の名前のフォルダを入れない。wingetは
+    更新のときに前の版のフォルダを消すので、今までのzipでは、`mcp-rs init`で
+    登録したパスが更新で無くなる
+  - wingetで入れたmcp-rsでは、`mcp-rs init`が更新しても変わらないパスを登録し、
+    `mcp-rs check`・`mcp_rs_status`・`mcp-rs uninstall`がwingetのコマンドを示す。
+    ログは`%USERPROFILE%\.mcp-rs\logs`に書く（wingetは`AppData`の下に入れるので、
+    Claude Desktopから起動すると、実行ファイルの隣のログが別の場所に
+    書かれることがある）
+
 ### Fixed
 
 - 新しい版が出た直後に、`install/install.sh`・`install/install.ps1`で最新版を
