@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 新しい版が出た直後に、`install/install.sh`・`install/install.ps1`で最新版を
+  入れようとすると、実行ファイルがまだ無く404で失敗することがあった（#955）。
+  リリースは下書きで作り、`release-binaries.yml`が、すべてのファイルを付けて
+  から公開する。それまでは前の版が入る
+
 ## [0.35.0] - 2026-12-27
 
 ### Changed
