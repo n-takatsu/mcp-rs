@@ -104,8 +104,12 @@ jobs:
             Compress-Archive "$w\files\$name\*" "$w\srv\$name-winget.zip"
             .\packaging\winget\make-manifest.ps1 -Version $v -Zip "$w\srv\$name-winget.zip" -OutDir "$w\$v"
             # URLはhttpsのリリースのまま確かめ、入れるときだけ手元のサーバーに替える
-            winget validate --manifest "$w\$v"
-            if ($LASTEXITCODE -ne 0) { throw "winget validate failed for $v" }
+            # GitHubの環境のwingetは古く、新しいスキーマの見出しを警告する
+            # （終了コードは0でない）ので、結果の文で確かめる
+            $result = winget validate --manifest "$w\$v" | Out-String
+            $result
+            if ($result -notmatch 'Manifest validation succeeded') { throw "winget validate failed for $v" }
+            $global:LASTEXITCODE = 0
             $installer = "$w\$v\NTakatsu.McpRs.installer.yaml"
             (Get-Content $installer -Raw).Replace("https://github.com/n-takatsu/mcp-rs/releases/download/v$v/", 'http://localhost:8123/') | Set-Content $installer
           }
