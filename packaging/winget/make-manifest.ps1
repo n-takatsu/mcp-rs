@@ -14,7 +14,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $id = 'NTakatsu.McpRs'
-$schema = '1.10.0'
+# winget-pkgsが求める版（PRのひな形に書いてある）
+$schema = '1.28.0'
 $repo = 'https://github.com/n-takatsu/mcp-rs'
 $file = "mcp-rs-v$Version-x86_64-pc-windows-msvc-winget.zip"
 if ((Split-Path -Leaf $Zip) -ne $file) { throw "expected a file named $file, got $Zip" }

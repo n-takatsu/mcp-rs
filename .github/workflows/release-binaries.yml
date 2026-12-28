@@ -30,6 +30,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release-binaries.yml'
+      - '.cargo/config.toml'
       - 'packaging/mcpb/**'
       - 'packaging/winget/**'
       - 'scripts/plugin-trust-list.sh'
@@ -80,6 +81,22 @@ jobs:
       # 既定の機能（database・os-keyring）で作る。Cargo.lockのとおりに作る
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} --bin mcp-rs
+
+      # Visual C++のランタイムを組み込んだこと（.cargo/config.toml、#964）を
+      # 確かめる。DLLの名前が残っていれば、ランタイムが無いPCで起動できない
+      - name: Check that no Visual C++ runtime DLL is needed
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for exe in target/x86_64-pc-windows-msvc/release/mcp-rs.exe; do
+            test -f "${exe}"
+            dlls="$(grep -aoiE '(vcruntime|msvcp|ucrtbase|api-ms-win-crt)[a-z0-9_-]*\.dll' "${exe}" | sort -u || true)"
+            if [ -n "${dlls}" ]; then
+              echo "::error::${exe} needs ${dlls//$'\n'/ }"
+              exit 1
+            fi
+          done
 
       - name: Package
         id: package
@@ -176,6 +193,22 @@ jobs:
           set -euo pipefail
           for manifest in plugins/*/Cargo.toml; do
             cargo build --release --locked --target "${TARGET}" --manifest-path "${manifest}"
+          done
+
+      # Visual C++のランタイムを組み込んだこと（.cargo/config.toml、#964）を
+      # 確かめる。DLLの名前が残っていれば、ランタイムが無いPCで起動できない
+      - name: Check that no Visual C++ runtime DLL is needed
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for exe in plugins/*/target/x86_64-pc-windows-msvc/release/*.exe; do
+            test -f "${exe}"
+            dlls="$(grep -aoiE '(vcruntime|msvcp|ucrtbase|api-ms-win-crt)[a-z0-9_-]*\.dll' "${exe}" | sort -u || true)"
+            if [ -n "${dlls}" ]; then
+              echo "::error::${exe} needs ${dlls//$'\n'/ }"
+              exit 1
+            fi
           done
 
       - name: Package

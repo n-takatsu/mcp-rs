@@ -126,6 +126,8 @@ mkdir -p ~/.mcp-rs/bin && cp $name/mcp-rs ~/.mcp-rs/bin/ &&
 ~/.mcp-rs/bin/mcp-rs --version
 ```
 
+On Windows, v0.36.0 and earlier need the Visual C++ runtime, which most PCs already have. If Windows says that `VCRUNTIME140.dll` was not found, update mcp-rs to a later version, or install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+
 The files are not signed:
 
 - Windows may warn about a downloaded program. `Unblock-File` (above) removes the mark that Windows puts on downloaded files. If you extracted the zip in Explorer, Windows may show "Windows protected your PC" the first time; choose "More info" → "Run anyway" only after checking the SHA256

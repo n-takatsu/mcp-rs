@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `packaging/winget/make-manifest.ps1`が、winget-pkgsが求める形式（スキーマ
+  1.28.0）でmanifestを作る（#634）
+
+### Fixed
+
+- Visual C++のランタイム（`VCRUNTIME140.dll`）が無いWindowsで、mcp-rsと
+  `plugins/`のプラグインを起動できなかった（#964）。ランタイムを実行ファイルに
+  組み込むので、「Visual C++ 再頒布可能パッケージ」は要らない。ソースから
+  作るときも同じ
+
 ## [0.36.0] - 2026-12-28
 
 ### Added
