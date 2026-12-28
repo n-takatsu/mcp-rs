@@ -113,28 +113,46 @@ pub trait SecretStore {
 /// The OS credential store, under the [`KEYRING_SERVICE`] service.
 pub struct OsKeyring;
 
+/// Whether the credential store of this OS could be started. Started once, on
+/// first use, and then used for every entry.
+#[cfg(feature = "os-keyring")]
+static OS_STORE: std::sync::LazyLock<keyring_core::Result<()>> =
+    std::sync::LazyLock::new(start_os_store);
+
+#[cfg(feature = "os-keyring")]
+fn start_os_store() -> keyring_core::Result<()> {
+    #[cfg(target_os = "windows")]
+    keyring_core::set_default_store(windows_native_keyring_store::Store::new()?);
+    #[cfg(target_os = "macos")]
+    keyring_core::set_default_store(apple_native_keyring_store::keychain::Store::new()?);
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    keyring_core::set_default_store(zbus_secret_service_keyring_store::Store::new()?);
+    Ok(())
+}
+
 #[cfg(feature = "os-keyring")]
 impl OsKeyring {
-    fn entry(name: &str) -> Result<keyring::Entry, KeyringError> {
-        keyring::Entry::new(KEYRING_SERVICE, name).map_err(map_keyring_error)
+    fn entry(name: &str) -> Result<keyring_core::Entry, KeyringError> {
+        // Why the store failed to start (for example no D-Bus session on a
+        // Linux server)
+        if let Err(reason) = &*OS_STORE {
+            return Err(KeyringError::Unavailable(reason.to_string()));
+        }
+        keyring_core::Entry::new(KEYRING_SERVICE, name).map_err(map_keyring_error)
     }
 }
 
-/// `keyring::Error` messages do not contain the secret, but `BadEncoding`
+/// `keyring_core::Error` messages do not contain the secret, but `BadEncoding`
 /// carries the raw bytes, so only the kind is reported for it.
 #[cfg(feature = "os-keyring")]
-fn map_keyring_error(error: keyring::Error) -> KeyringError {
+fn map_keyring_error(error: keyring_core::Error) -> KeyringError {
     match error {
-        keyring::Error::BadEncoding(_) | keyring::Error::BadDataFormat(_, _) => {
+        keyring_core::Error::BadEncoding(_) | keyring_core::Error::BadDataFormat(_, _) => {
             KeyringError::Unavailable("the stored value could not be read".to_string())
         }
-        // "No default store has been set" hides why: the store failed to
-        // start (for example no D-Bus session on a Linux server). That
-        // reason is kept by store_status()
-        keyring::Error::NoDefaultStore => match keyring::Entry::store_status() {
-            Err(reason) => KeyringError::Unavailable(reason.to_string()),
-            Ok(()) => KeyringError::Unavailable(keyring::Error::NoDefaultStore.to_string()),
-        },
         other => KeyringError::Unavailable(other.to_string()),
     }
 }
@@ -144,7 +162,7 @@ impl SecretStore for OsKeyring {
     fn get(&self, name: &str) -> Result<Option<Zeroizing<String>>, KeyringError> {
         match Self::entry(name)?.get_password() {
             Ok(secret) => Ok(Some(Zeroizing::new(secret))),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(map_keyring_error(e)),
         }
     }
@@ -158,7 +176,7 @@ impl SecretStore for OsKeyring {
     fn delete(&self, name: &str) -> Result<bool, KeyringError> {
         match Self::entry(name)?.delete_credential() {
             Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(keyring_core::Error::NoEntry) => Ok(false),
             Err(e) => Err(map_keyring_error(e)),
         }
     }
