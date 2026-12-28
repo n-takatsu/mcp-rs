@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-28
+
 ### Added
 
-- **wingetで配る準備**（#634）。wingetへの申請は、次のリリースの後に行う
+- **wingetで配る準備**（#634）。wingetへの申請は、このリリースの後に行う
   - リリースに、winget用のzip（`mcp-rs-<版>-x86_64-pc-windows-msvc-winget.zip`）を
     付ける。中身は今までのzipと同じで、版の名前のフォルダを入れない。wingetは
     更新のときに前の版のフォルダを消すので、今までのzipでは、`mcp-rs init`で

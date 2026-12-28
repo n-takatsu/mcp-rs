@@ -4,6 +4,36 @@
 
 Our project follows a detailed 0.01 increment versioning strategy to provide granular tracking of development progress and feature implementation.
 
+## 📝 v0.36.0 - wingetで配る準備とzbusの脆弱性の修正
+
+**Release Date:** 2026-12-28
+**Focus:** Linuxで使う部品`zbus`の脆弱性を直し、wingetで配る準備をする。設定の変更は要らない
+
+### ⚠️ 互換性
+
+- **ライブラリとして使う場合**: 列挙型`update_check::InstallMethod`に`Winget`を足した。
+  `match`ですべての値を書いているコードには、この値を足す
+
+### 🔒 セキュリティ
+
+- **zbusを6.9.0に上げる**（RUSTSEC-2026-0724、#959）: Linuxで、OSの資格情報ストア
+  （Secret Service）を使うとき、同じPCの別のプログラムが送ったメッセージで、
+  D-Busの接続が切れることがあった。Linuxで資格情報ストアを使っているなら、
+  更新する。WindowsとmacOSのmcp-rsには、この部品は入っていない
+- この修正のため、資格情報ストアを読み書きする部品を`keyring`から`keyring-core`に
+  替えた。保存先は同じで、保存してある資格情報はそのまま使える
+
+### 📦 導入
+
+- **wingetで配る準備**（#634）: リリースに、winget用のzip
+  （`mcp-rs-<版>-x86_64-pc-windows-msvc-winget.zip`）を付ける。wingetで入れた
+  mcp-rsを見分けて、更新しても変わらないパスを登録し、wingetのコマンドを示す。
+  wingetへの申請はこのリリースの後に行うので、まだ`winget install`では入らない
+- **新しい版が出た直後に、インストールのスクリプトが404で失敗する不具合を直した**
+  （#955）: すべてのファイルを付けてからリリースを公開する
+
+詳しくは[CHANGELOG](CHANGELOG.md)を参照。
+
 ## 📝 v0.35.0 - ツールの数を絞る
 
 **Release Date:** 2026-12-27
