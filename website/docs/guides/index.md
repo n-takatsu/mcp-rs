@@ -87,7 +87,7 @@ mcp-rs init
 
 Update with `scoop update mcp-rs` or `brew upgrade mcp-rs`, then restart the clients. `mcp-rs init` registers a path that stays the same across updates: Scoop's `apps\mcp-rs\current` folder, and Homebrew's `opt/mcp-rs/bin/mcp-rs` (not the folder of one version under `Cellar`, which an update removes). With Scoop, the log folder (`logs` next to mcp-rs) is kept across updates. The bucket and the tap follow new releases automatically, usually within a day.
 
-winget is not available yet. It is planned for the first release after v0.35.0 ([#634](https://github.com/n-takatsu/mcp-rs/issues/634)).
+winget is not available yet. mcp-rs will be submitted to winget with v0.36.0 or later ([#634](https://github.com/n-takatsu/mcp-rs/issues/634)).
 
 ### By hand {#install-by-hand}
 
