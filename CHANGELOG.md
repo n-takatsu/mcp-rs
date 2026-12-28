@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTPモードで、監査ログのファイルをほかのプロセスが使っていて書けない間に
+  要求の期限（`response_timeout_seconds`）が来ると、ツールの結果（一括の処理で
+  変えた項目・試していない項目の一覧等）の代わりに408が返ることがあった
+  （#945）。書き込みを待つのを期限の直前でやめて、結果を返す。書き込みは
+  続くので、記録も残る。期限を短くしたときに起きやすかった
+- `check_external_links`と`check_post_structure`が、`href`の`&copy;`・`&eacute;`等の
+  名前付きの文字参照を戻さず、ブラウザーが開くURLと違うURLを確かめていた
+  （#945）。HTMLの仕様にある名前をすべて戻す（`;`の無いものは除く）。題名等の
+  表示でも同じ
 - Visual C++のランタイム（`VCRUNTIME140.dll`）が無いWindowsで、mcp-rsと
   `plugins/`のプラグインを起動できなかった（#964）。ランタイムを実行ファイルに
   組み込むので、「Visual C++ 再頒布可能パッケージ」は要らない。ソースから

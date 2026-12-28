@@ -35,6 +35,15 @@ impl CallDeadline {
             .unwrap_or(self.deadline)
     }
 
+    /// 監査ログの書き込みを待つのをやめる時刻（#945）。[`Self::cut_off`]と
+    /// 期限の真ん中。項目の処理を打ち切った後に書き込みを待つ時間と、結果を
+    /// 返す時間の、両方を残す
+    fn audit_cut_off(&self) -> Instant {
+        self.deadline
+            .checked_sub(self.reserve() / 2)
+            .unwrap_or(self.deadline)
+    }
+
     /// 期限が近いとする時刻（残りが期限の長さの1/4）
     fn near(&self) -> Instant {
         self.deadline
@@ -99,6 +108,18 @@ pub async fn before_deadline<F: Future>(future: F) -> Result<F::Output, Deadline
     }
 }
 
+/// 監査ログの書き込みを、期限の直前（結果を返す時間を残す）まで待つ（#945）。
+/// 待つのをやめても書き込みが止まらないよう、`future`には別のタスクの
+/// `JoinHandle`を渡す。期限が無ければ、終わるまで待つ
+pub async fn before_audit_deadline<F: Future>(future: F) -> Result<F::Output, DeadlineReached> {
+    match CALL_DEADLINE.try_with(CallDeadline::audit_cut_off) {
+        Ok(cut_off) => tokio::time::timeout_at(cut_off, future)
+            .await
+            .map_err(|_| DeadlineReached),
+        Err(_) => Ok(future.await),
+    }
+}
+
 /// `future`を、期限が近くなる（[`deadline_is_near`]）までに終わらなければ
 /// 止める（#916）。後にまだ要求を送る処理（記事の複製で、画像の後に記事を
 /// 作る等）が、その時間を残すために使う
@@ -153,6 +174,26 @@ mod tests {
             assert_eq!(started.elapsed(), Duration::from_secs(9));
         })
         .await;
+    }
+
+    /// 項目の処理を打ち切った後も、監査ログを待つ時間と、結果を返す時間が残る
+    /// （#945）
+    #[tokio::test(start_paused = true)]
+    async fn test_before_audit_deadline_is_between_the_cut_off_and_the_deadline() {
+        assert_eq!(before_audit_deadline(async { 1 }).await, Ok(1));
+        for (limit, expected) in [
+            (Duration::from_secs(1), Duration::from_millis(950)),
+            (Duration::from_secs(120), Duration::from_secs(115)),
+        ] {
+            with_call_deadline(limit, async {
+                let started = Instant::now();
+                let _ = before_deadline(tokio::time::sleep(limit * 2)).await;
+                let result = before_audit_deadline(tokio::time::sleep(limit * 2)).await;
+                assert_eq!(result, Err(DeadlineReached));
+                assert_eq!(started.elapsed(), expected);
+            })
+            .await;
+        }
     }
 
     #[tokio::test]

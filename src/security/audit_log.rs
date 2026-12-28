@@ -367,9 +367,10 @@ impl AuditLogger {
         }
 
         // ファイル出力（設定されている場合）
-        if self.file_path().is_some() {
-            if let Err(e) = self.write_to_file(&entry).await {
-                eprintln!("Failed to write audit log to file: {}", e);
+        if let Some(path) = self.file_path() {
+            match self.file_line(&entry) {
+                Ok(line) => self.write_to_file(path.to_string(), line).await,
+                Err(e) => eprintln!("Failed to write audit log to file: {}", e),
             }
         }
 
@@ -569,39 +570,53 @@ impl AuditLogger {
         true
     }
 
-    /// ファイルに書き込み
-    async fn write_to_file(&self, entry: &AuditLogEntry) -> Result<(), SecurityError> {
-        if let Some(file_path) = self.file_path() {
-            let content = if self.config.json_format {
-                serde_json::to_string(entry).map_err(|e| {
-                    SecurityError::Configuration(format!("JSON serialization failed: {}", e))
-                })?
-            } else {
-                format!(
-                    "{} [{}] [{}] {} - {}",
-                    entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
-                    entry.level,
-                    entry.category,
-                    entry.user_id.as_deref().unwrap_or("system"),
-                    entry.message
-                )
-            };
+    /// ファイルに書く1行（改行を含む）
+    fn file_line(&self, entry: &AuditLogEntry) -> Result<String, SecurityError> {
+        let content = if self.config.json_format {
+            serde_json::to_string(entry).map_err(|e| {
+                SecurityError::Configuration(format!("JSON serialization failed: {}", e))
+            })?
+        } else {
+            format!(
+                "{} [{}] [{}] {} - {}",
+                entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
+                entry.level,
+                entry.category,
+                entry.user_id.as_deref().unwrap_or("system"),
+                entry.message
+            )
+        };
+        Ok(format!("{}\n", content))
+    }
 
-            let line = format!("{}\n", content);
+    /// ファイルに書き込み、終わるまで待つ。HTTPの要求の期限が来るときは、
+    /// 期限の直前で待つのをやめ、ツールの結果を先に返せるようにする（#945）。
+    /// 書き込みは別のタスクで行うので、待つのをやめても（要求の処理が途中で
+    /// 止められても）続き、記録は失わない。失敗は、そのタスクが知らせる
+    async fn write_to_file(&self, path: String, line: String) {
+        let file_lock = self.file_lock.clone();
+        let rotation = self
+            .config
+            .rotation_enabled
+            .then_some((self.config.rotation_size, self.config.max_files));
+        let write = tokio::spawn(async move {
             // プロセスの中の順番は`file_lock`で、プロセスの間（Claude Desktopが
             // 起動する2つ等、同じファイルに書くもの）は`append_line`のファイルの
             // ロックで守る（#741）
-            let _guard = self.file_lock.lock().await;
-            let path = file_path.to_string();
-            let rotation = self
-                .config
-                .rotation_enabled
-                .then_some((self.config.rotation_size, self.config.max_files));
-            tokio::task::spawn_blocking(move || append_line(&path, &line, rotation))
-                .await
-                .map_err(|e| SecurityError::Configuration(format!("File write failed: {}", e)))??;
+            let _guard = file_lock.lock_owned().await;
+            let written =
+                tokio::task::spawn_blocking(move || append_line(&path, &line, rotation)).await;
+            match written {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("Failed to write audit log to file: {}", e),
+                Err(e) => eprintln!("Failed to write audit log to file: {}", e),
+            }
+        });
+        if crate::mcp::before_audit_deadline(write).await.is_err() {
+            tracing::debug!(
+                "Audit log entry is still being written; returning the result before the time limit of the request"
+            );
         }
-        Ok(())
     }
 }
 
@@ -767,6 +782,55 @@ mod tests {
         let stats = logger.get_statistics().await;
         assert_eq!(stats.total_entries, 1);
         assert_eq!(stats.entries_by_level.get(&AuditLevel::Info), Some(&1));
+    }
+
+    /// ファイルのロックが空かなくても、要求の期限の前に戻り、記録は後で
+    /// 書かれる（#945）
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_log_returns_before_the_deadline_and_still_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log").display().to_string();
+        let logger = AuditLogger::new(AuditConfig {
+            enable_file_output: true,
+            log_file_path: Some(path.clone()),
+            ..AuditConfig::default()
+        });
+        // ほかのプロセスが持つロックの代わり
+        let lock = lock_file_options().open(lock_file_path(&path)).unwrap();
+        lock.lock().unwrap();
+
+        let limit = std::time::Duration::from_secs(1);
+        let finished = tokio::time::timeout(
+            limit,
+            crate::mcp::with_call_deadline(limit, async {
+                // 2件目は、プロセスの中の順番も待つ
+                for message in ["first", "second"] {
+                    let entry = AuditLogEntry::new(
+                        AuditLevel::Info,
+                        AuditCategory::DataAccess,
+                        message.to_string(),
+                    );
+                    logger.log(entry).await.unwrap();
+                }
+            }),
+        )
+        .await;
+        assert!(finished.is_ok(), "log() waited past the time limit");
+        assert!(!std::path::Path::new(&path).exists());
+
+        drop(lock);
+        let mut written = String::new();
+        for _ in 0..200 {
+            written = std::fs::read_to_string(&path).unwrap_or_default();
+            if written.lines().count() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        assert!(lines[0].contains("first"), "{written}");
+        assert!(lines[1].contains("second"), "{written}");
     }
 
     /// どの記録にも、記録したプロセスのpidとinstanceが入る（#468）

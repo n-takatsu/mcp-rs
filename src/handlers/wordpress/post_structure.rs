@@ -45,7 +45,7 @@ static SCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex is valid")
 });
 static ENTITY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,8});")
+    Regex::new(r"&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});")
         .expect("static regex is valid")
 });
 /// `Link`ヘッダーの1つの値（`<URL>; rel=...`）
@@ -114,34 +114,47 @@ pub(super) enum LinkStatus {
     NotChecked(&'static str),
 }
 
-/// HTMLの文字参照を文字に戻す（`&amp;`・`&#038;`・`&#x2019;`等）
+/// HTMLの文字参照を文字に戻す（`&amp;`・`&#038;`・`&#x2019;`・`&copy;`等）。
+/// 名前付きのものは、HTMLの仕様の表（html5ever）で戻す（#945）。`;`の無い
+/// ものと、表に無い名前は、そのまま残す
 pub(super) fn decode_entities(text: &str) -> String {
     ENTITY_RE
         .replace_all(text, |caps: &regex::Captures| {
             let entity = &caps[1];
-            let decoded = if let Some(hex) = entity
+            let decoded: Option<String> = if let Some(hex) = entity
                 .strip_prefix("#x")
                 .or_else(|| entity.strip_prefix("#X"))
             {
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(String::from)
             } else if let Some(decimal) = entity.strip_prefix('#') {
-                decimal.parse::<u32>().ok().and_then(char::from_u32)
+                decimal
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(String::from)
             } else {
-                match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some('\u{a0}'),
-                    _ => None,
-                }
+                named_entity(entity)
             };
-            decoded
-                .map(String::from)
-                .unwrap_or_else(|| caps[0].to_string())
+            decoded.unwrap_or_else(|| caps[0].to_string())
         })
         .into_owned()
+}
+
+/// 名前付きの文字参照（`&`と`;`を除いた名前）が表す文字。2文字のものもある。
+/// 表は`;`付きの名前を引く。名前の途中までの項目は、文字が0になっている
+fn named_entity(name: &str) -> Option<String> {
+    let &(first, second) = html5ever::data::NAMED_ENTITIES.get(format!("{name};").as_str())?;
+    if first == 0 {
+        return None;
+    }
+    [first, second]
+        .into_iter()
+        .filter(|&code| code != 0)
+        .map(char::from_u32)
+        .collect()
 }
 
 /// タグを除いた文字（続く空白は1つに）
@@ -958,6 +971,32 @@ mod tests {
             decode_entities("a &amp; b &#038; c &#x2019; &lt;&gt; &unknown; &#99999999;"),
             "a & b & c \u{2019} <> &unknown; &#99999999;"
         );
+        // 名前付きのもの（#945）。大文字と小文字を区別し、2文字のもの・数字の
+        // 入る名前・いちばん長い名前も戻す
+        assert_eq!(
+            decode_entities("&copy;&eacute;&Eacute;&quot;&apos;&nbsp;&frac12;&NotEqualTilde;"),
+            "\u{a9}\u{e9}\u{c9}\"'\u{a0}\u{bd}\u{2242}\u{338}"
+        );
+        assert_eq!(
+            decode_entities("&CounterClockwiseContourIntegral;"),
+            "\u{2233}"
+        );
+        // 1回だけ戻す。`;`の無いもの（URLの引数等）と、途中までの名前は残す
+        assert_eq!(
+            decode_entities("&amp;copy; ?a=1&copy=2 &CounterClockwise;"),
+            "&copy; ?a=1&copy=2 &CounterClockwise;"
+        );
+    }
+
+    /// リンクの`href`は、ブラウザーが開くURLと同じ形にする（#945）
+    #[test]
+    fn test_links_with_named_entities_in_href() {
+        let structure = extract_structure(
+            r#"<a href="https://example.com/caf&eacute;?a=1&amp;b=&copy;">x</a>"#,
+            None,
+        );
+        let expected = url::Url::parse("https://example.com/caf\u{e9}?a=1&b=\u{a9}").unwrap();
+        assert_eq!(url::Url::parse(&structure.links[0].url).unwrap(), expected);
     }
 
     /// 見出し・リンクの状態を、`Link`ヘッダーを付ける小さなサーバーで確かめる
