@@ -13,7 +13,7 @@
 //!
 //! // Use default configuration
 //! let config = McpConfig::default();
-//! println!("Server bind address: {:?}", config.server.bind_addr);
+//! println!("Log level: {:?}", config.server.log_level);
 //! println!("Log level: {:?}", config.server.log_level);
 //! ```
 
@@ -78,6 +78,11 @@ pub struct McpConfig {
     /// 案内（#667）。`None`は、設定ファイルか環境変数で設定した
     #[serde(skip)]
     pub missing_config_file: Option<String>,
+    /// 設定ファイルに古い書き方が残っているときの案内（#658）。版
+    /// （`config_version`）は、環境変数`CONFIG_VERSION`で上書きされないよう、
+    /// ここでは読まず、ファイルの中身から`config_migrate`が確かめる
+    #[serde(skip)]
+    pub config_notice: Option<String>,
 }
 
 /// 監査ログの設定（`[audit]`、#416）
@@ -1149,8 +1154,8 @@ impl<'de> serde::de::Visitor<'de> for PluginsVisitor {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
-    pub bind_addr: Option<String>,
-    pub stdio: Option<bool>,
+    // `bind_addr`・`stdio`は、v0.36.0まではここで読んでいたが、使って
+    // いなかったので削除した（#658）。書いてあっても、無視する
     pub log_level: Option<String>,
     /// ログ保持ポリシー設定
     pub log_retention: Option<LogRetentionConfig>,
@@ -1190,8 +1195,8 @@ pub struct TransportConfig {
     /// transport type - set `transport_type = "http"` and
     /// `transport.http.enable_websocket_upgrade = true` to expose `/ws` on
     /// the HTTP(S) listener instead.
-    /// TOMLでは `type = "stdio"` 表記も受け付ける（configs/production/*.toml 等で使用）。
-    #[serde(alias = "type")]
+    /// TOMLでは`type`と書く。版1（#658）の`transport_type`も読む
+    #[serde(rename = "type", alias = "transport_type")]
     pub transport_type: Option<String>,
     // `[transport.stdio]`（`framing_method`等）は、v0.23.0まではここで読んで
     // いたが、サーバー（`McpServer::run_stdio`）は使っていなかったので、
@@ -1935,8 +1940,6 @@ impl Default for McpConfig {
             server: ServerConfig {
                 check_updates: None,
                 reload_plugins: None,
-                bind_addr: Some("127.0.0.1:8080".to_string()),
-                stdio: Some(false),
                 log_level: Some("info".to_string()),
                 log_retention: Some(LogRetentionConfig {
                     policy: Some("external".to_string()), // 業界標準：外部管理
@@ -1962,6 +1965,7 @@ impl Default for McpConfig {
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
+            config_notice: None,
         }
     }
 }
@@ -2214,11 +2218,11 @@ fn apply_wordpress_env_overrides(
     }
 }
 
-/// 設定ファイルの`[transport] type = ...`を`transport_type`に書き換える（#375）。
+/// 設定ファイルの`[transport] transport_type = ...`を`type`に書き換える（#375）。
 ///
-/// `TransportConfig::transport_type`は`#[serde(alias = "type")]`で`type`も
-/// 受け付けるが、`McpConfig::load()`は既定値（`transport_type`）と設定
-/// ファイルを`config`クレートで重ねるため、ファイルが`type`で書かれて
+/// `TransportConfig::transport_type`は、`transport_type`と書いたものも
+/// 受け付けるが、`McpConfig::load()`は既定値（`type`）と設定ファイルを
+/// `config`クレートで重ねるため、ファイルが`transport_type`で書かれて
 /// いると両方のキーが残り、`duplicate field`で読み込みに失敗していた。
 /// キー名をそろえておけば、ファイルの値が既定値を上書きする。
 fn normalize_transport_type_alias(content: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -2226,14 +2230,11 @@ fn normalize_transport_type_alias(content: &str) -> Result<String, Box<dyn std::
         .parse()
         .map_err(|e| describe_toml_error(&e, content))?;
     if let Some(toml::Value::Table(transport)) = table.get_mut("transport") {
-        if let Some(value) = transport.remove("type") {
-            if transport.contains_key("transport_type") {
-                return Err(
-                    "[transport] に type と transport_type が両方指定されています。どちらか一方にしてください"
-                        .into(),
-                );
+        if let Some(value) = transport.remove("transport_type") {
+            if transport.contains_key("type") {
+                return Err(crate::config_migrate::BOTH_TRANSPORT_TYPES.into());
             }
-            transport.insert("transport_type".to_string(), value);
+            transport.insert("type".to_string(), value);
         }
     }
     Ok(toml::to_string(&table)?)
@@ -2585,10 +2586,13 @@ impl McpConfig {
         }
         let content =
             std::fs::read_to_string(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        // 知らない新しい版は、中身を読む前に断る（#658）
+        let notice = crate::config_migrate::check_content(&content, path)?;
         let mut config: McpConfig = toml::from_str(&content)
             .map_err(|e| with_config_hint(describe_toml_error(&e, &content), &content))?;
         // 監査ログの既定の書き込み先（設定ファイルと同じフォルダ）に使う（#416）
         config.config_file = std::path::absolute(path).ok();
+        config.config_notice = notice;
         config.resolve_plugin_paths();
         Ok(config)
     }
@@ -2697,6 +2701,7 @@ impl McpConfig {
 
         let mut config_file_found = false;
         let mut loaded_config_file = None;
+        let mut config_notice = None;
         // `~`はPathが展開しないため、自前でホームフォルダに置き換える。
         // ホームフォルダが分からない場合は、探さない
         if let Some(path) = expand_home_dir(USER_CONFIG_PATH, home.as_deref()) {
@@ -2710,6 +2715,7 @@ impl McpConfig {
                 // 標準エラー出力に書く（ログはこの時点で未初期化）
                 eprintln!("[mcp-rs] config file: {}", path);
                 let content = std::fs::read_to_string(&path)?;
+                config_notice = crate::config_migrate::check_content(&content, &path)?;
                 let content = normalize_transport_type_alias(&content)
                     .map_err(|e| with_config_hint(e, &content))?;
                 settings =
@@ -2775,16 +2781,8 @@ impl McpConfig {
             wp_config.resolve_credentials()?;
         }
 
-        // サーバー設定の環境変数上書き
-        if let Ok(bind_addr) = std::env::var("BIND_ADDR") {
-            final_config.server.bind_addr = Some(bind_addr);
-        }
-
-        if std::env::var("MCP_STDIO").is_ok() {
-            final_config.server.stdio = Some(true);
-        }
-
         final_config.config_file = loaded_config_file;
+        final_config.config_notice = config_notice;
         final_config.resolve_plugin_paths();
         if let Some(message) = missing_config_file {
             if !final_config.uses_stdio() {
@@ -2818,8 +2816,6 @@ impl McpConfig {
             server: ServerConfig {
                 check_updates: None,
                 reload_plugins: None,
-                bind_addr: Some("127.0.0.1:8080".to_string()),
-                stdio: Some(false),
                 log_level: Some("info".to_string()),
                 log_retention: Some(LogRetentionConfig {
                     policy: Some("external".to_string()), // OS/ログ管理ツール任せ（推奨）
@@ -2901,6 +2897,7 @@ impl McpConfig {
             config_file: None,
             startup_notes: Vec::new(),
             missing_config_file: None,
+            config_notice: None,
         };
 
         let toml_content = toml::to_string_pretty(&sample_config)?;
@@ -2910,6 +2907,8 @@ impl McpConfig {
 #
 # このファイルは mcp-config.toml として保存してください
 # セキュリティのため、認証情報は環境変数を使用することを推奨します
+
+config_version = {}
 
 {}
 
@@ -2938,8 +2937,6 @@ impl McpConfig {
 #    password = "${{WORDPRESS_PASSWORD}}"
 #
 # [server]
-# bind_addr = TCP サーバーのバインドアドレス (stdio=false の場合)
-# stdio = true にすると標準入出力モードで動作 (MCP クライアント用)
 # log_level = ログレベル (trace, debug, info, warn, error)
 #
 # [handlers.wordpress]
@@ -2957,6 +2954,7 @@ impl McpConfig {
 #
 # ⚠️  注意: パスワードを設定ファイルに直接記載しないでください！
 "#,
+            crate::config_migrate::CURRENT_VERSION,
             toml_content
         );
 
@@ -2997,6 +2995,8 @@ impl McpConfig {
 # This configuration was generated by MCP-RS setup wizard
 # セキュリティのため、認証情報は環境変数を使用することを推奨します
 
+config_version = {}
+
 {}
 
 # 🔒 セキュリティ設定説明:
@@ -3027,6 +3027,7 @@ impl McpConfig {
 #
 # ⚠️  注意: パスワードを設定ファイルに直接記載しないでください！
 "#,
+            crate::config_migrate::CURRENT_VERSION,
             toml_content
         );
 
@@ -4309,19 +4310,52 @@ resource = "https://mcp.example.com/mcp"
         );
     }
 
+    /// 設定ファイルの版（#658）。古い書き方は、読んで知らせる。知らない新しい
+    /// 版は、ほかの誤りより先に断る
+    #[test]
+    fn test_read_file_checks_the_config_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let path = path.to_str().unwrap();
+        let read = |content: &str| {
+            std::fs::write(path, content).unwrap();
+            McpConfig::read_file(path)
+        };
+        let old = read(
+            "[server]\nbind_addr = \"127.0.0.1:1\"\n[transport]\ntransport_type = \"http\"\n[handlers]\n",
+        )
+        .unwrap();
+        assert_eq!(old.transport.transport_type.as_deref(), Some("http"));
+        let notice = old.config_notice.unwrap();
+        assert!(notice.contains("[server] bind_addr"), "{notice}");
+        assert!(notice.contains("config migrate"), "{notice}");
+
+        let current =
+            read("config_version = 2\n[server]\n[transport]\ntype = \"http\"\n[handlers]\n")
+                .unwrap();
+        assert_eq!(current.transport.transport_type.as_deref(), Some("http"));
+        assert_eq!(current.config_notice, None);
+
+        let newer = read("config_version = 3\n[transport]\n").unwrap_err();
+        assert!(newer.contains("Update mcp-rs"), "{newer}");
+    }
+
     #[test]
     fn test_normalize_transport_type_alias() {
         let normalized = normalize_transport_type_alias("[transport]\ntype = \"stdio\"\n").unwrap();
         let table: toml::Table = normalized.parse().unwrap();
         let transport = table["transport"].as_table().unwrap();
-        assert_eq!(transport["transport_type"].as_str(), Some("stdio"));
-        assert!(!transport.contains_key("type"));
+        assert_eq!(transport["type"].as_str(), Some("stdio"));
 
-        // transport_typeで書かれていればそのまま
+        // `transport_type`は`type`にそろえる
         let normalized =
             normalize_transport_type_alias("[transport]\ntransport_type = \"http\"\n").unwrap();
         let table: toml::Table = normalized.parse().unwrap();
-        assert_eq!(table["transport"]["transport_type"].as_str(), Some("http"));
+        assert_eq!(table["transport"]["type"].as_str(), Some("http"));
+        assert!(!table["transport"]
+            .as_table()
+            .unwrap()
+            .contains_key("transport_type"));
 
         // 両方あれば曖昧なのでエラー
         assert!(normalize_transport_type_alias(

@@ -93,11 +93,9 @@ fn key_paths(prefix: &str, value: &toml::Value, out: &mut Vec<String>) {
 /// 読まれないキー（親が読まれないなら、親だけ）
 fn ignored_keys(text: &str) -> Result<Vec<String>, String> {
     let mut original: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
-    // `[transport]`の`type`は、`transport_type`の別名（書き戻すと名前が変わる）
-    if let Some(transport) = original.get_mut("transport").and_then(|t| t.as_table_mut()) {
-        if let Some(value) = transport.remove("type") {
-            transport.insert("transport_type".to_string(), value);
-        }
+    // 設定ファイルの版は、`McpConfig`とは別に`config_migrate`が読む（#658）
+    if let Some(table) = original.as_table_mut() {
+        table.remove("config_version");
     }
     let config: McpConfig = toml::from_str(text).map_err(|e| e.message().to_string())?;
     let written = toml::Value::try_from(&config).map_err(|e| e.to_string())?;

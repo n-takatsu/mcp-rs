@@ -3962,6 +3962,7 @@ mod tests {
             mode: "stdio".to_string(),
             config_file: Some(std::path::PathBuf::from("C:/cfg/mcp-config.toml")),
             missing_config_file: None,
+            config_notice: None,
             started_at: std::time::Instant::now(),
             handler_failures: Vec::new(),
             plugin_failures: vec![("fs".to_string(), "npx was not found".to_string())],

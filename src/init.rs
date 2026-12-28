@@ -2500,6 +2500,8 @@ fn config_toml(wordpress: Option<(&str, &str)>) -> String {
 # Check it with: mcp-rs check --config <this file>
 # Settings: https://n-takatsu.github.io/mcp-rs/docs/guides/#config-file
 
+config_version = {config_version}
+
 [transport]
 type = \"stdio\"
 
@@ -2508,6 +2510,7 @@ type = \"stdio\"
 log_level = \"warn\"
 ",
         version = env!("CARGO_PKG_VERSION"),
+        config_version = crate::config_migrate::CURRENT_VERSION,
     );
     text.push('\n');
     match wordpress {
@@ -3850,8 +3853,12 @@ const WORDPRESS_CREDENTIAL_KEYS: [&str; 4] =
 /// 前の設定にあって、`init`が書く設定（`config_toml`）に無いもの（#602）
 fn extra_settings(old: &toml::Table) -> Vec<String> {
     let mut extras = Vec::new();
-    for (key, value) in old {
+    // 使っていない古い書き方は、写さないので挙げない（#658）
+    let mut current = old.clone();
+    let _ = crate::config_migrate::upgrade_table(&mut current);
+    for (key, value) in &current {
         match key.as_str() {
+            crate::config_migrate::VERSION_KEY => {}
             "transport" => {
                 if let Some(table) = value.as_table() {
                     let kind = table
@@ -3944,13 +3951,14 @@ fn extra_settings(old: &toml::Table) -> Vec<String> {
 fn carry_over_toml(
     old: &toml::Table,
     wordpress: Option<(&str, &str)>,
-) -> Result<String, toml::ser::Error> {
+) -> Result<String, Box<dyn std::error::Error>> {
     let mut table = old.clone();
+    // 今の版の形で書く（#658）
+    crate::config_migrate::upgrade_table(&mut table)?;
     let transport = table
         .entry("transport")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
     if let Some(transport) = transport.as_table_mut() {
-        transport.remove("transport_type");
         transport.insert("type".to_string(), toml::Value::String("stdio".to_string()));
     }
     let Some((url, entry)) = wordpress else {
@@ -4426,7 +4434,6 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         let old: toml::Table = PREVIOUS_CONFIG.parse().unwrap();
         let extras = extra_settings(&old);
         for expected in [
-            "[server] bind_addr",
             "[server] log_level",
             "[transport.http]",
             "[handlers.wordpress] timeout_seconds",
@@ -4440,6 +4447,11 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
                 "{expected}: {extras:?}"
             );
         }
+        // 使っていない古い設定は、写さないので挙げない（#658）
+        assert!(
+            !extras.iter().any(|e| e.contains("bind_addr")),
+            "{extras:?}"
+        );
         // 資格情報・url・enabledは、新しい設定にもある（資格情報は資格情報ストアへ）
         assert!(!extras
             .iter()
@@ -4474,6 +4486,12 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         assert_eq!(config.plugins[0].name, "fs");
         assert_eq!(config.transport.transport_type.as_deref(), Some("stdio"));
         let table: toml::Table = text.parse().unwrap();
+        // 今の版の形で書く（#658）
+        assert_eq!(
+            table["config_version"].as_integer(),
+            Some(crate::config_migrate::CURRENT_VERSION)
+        );
+        assert!(!text.contains("bind_addr"), "{text}");
         assert!(extra_settings(&table)
             .iter()
             .any(|e| e == "[handlers.wordpress] upload_allowed_dirs"));
@@ -7140,7 +7158,7 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
         std::fs::write(
             &shop,
             "[server]
-bind_addr = \"127.0.0.1:8080\"
+check_updates = false
 
 [handlers.wordpress]
 enabled = true
@@ -7197,7 +7215,7 @@ upload_allowed_dirs = [\"/data\"]
 ",
         );
         assert!(
-            shown.contains("which would be lost: [server] bind_addr, [handlers.wordpress] post_types. Remove it? [y/N]"),
+            shown.contains("which would be lost: [server] check_updates, [handlers.wordpress] post_types. Remove it? [y/N]"),
             "{shown}"
         );
         assert!(

@@ -30,6 +30,8 @@ pub struct StatusInfo {
     pub config_file: Option<PathBuf>,
     /// 設定ファイルが無いまま、設定なしで起動したときの案内（#667）
     pub missing_config_file: Option<String>,
+    /// 設定ファイルに古い書き方が残っているときの案内（#658）
+    pub config_notice: Option<String>,
     pub started_at: Instant,
     /// 使えない組み込みのハンドラー等（データベース等。名前、理由、#453）。
     /// 同じ名前のプラグインと取り違えないよう、プラグインと分ける（#910）
@@ -47,6 +49,7 @@ impl Default for StatusInfo {
             mode: "unknown".to_string(),
             config_file: None,
             missing_config_file: None,
+            config_notice: None,
             started_at: Instant::now(),
             handler_failures: Vec::new(),
             plugin_failures: Vec::new(),
@@ -209,6 +212,9 @@ pub async fn render_status(
             (None, None) => "none (built-in defaults)".to_string(),
         }
     ));
+    if let Some(notice) = &info.config_notice {
+        lines.push(format!("Config file note: {notice}"));
+    }
     lines.push(format!("Log: {}", log_status()));
     lines.push(format!(
         "Audit log: {}",
