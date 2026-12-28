@@ -39,8 +39,8 @@ Removes what mcp-rs init set up, asking before each step:
   3. the config files (kept unless you answer y)
 
 It does not delete mcp-rs itself, and shows how to remove it for the way it
-was installed (Scoop, Homebrew, the install script, or by hand). Restart the
-MCP clients afterwards.
+was installed (Scoop, Homebrew, winget, the install script, or by hand).
+Restart the MCP clients afterwards.
 
 Options:
   -h, --help  Print this help and exit";
@@ -405,6 +405,10 @@ impl Uninstall<'_> {
             }
             InstallMethod::Homebrew => {
                 "To remove mcp-rs itself: brew uninstall mcp-rs (and brew untap n-takatsu/tap)"
+                    .to_string()
+            }
+            InstallMethod::Winget => {
+                "To remove mcp-rs itself, quit the MCP clients, then: winget uninstall --id NTakatsu.McpRs --exact"
                     .to_string()
             }
             InstallMethod::InstallScript => format!(

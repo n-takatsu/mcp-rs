@@ -69,10 +69,11 @@ MCPのクライアント（Claude Desktop・Claude Code等）から使える機�
 
 ### 🔜 v0.36.0（[マイルストーン](https://github.com/n-takatsu/mcp-rs/milestone/15)）
 
-見つけて入れてもらう。どちらも外部の審査を待つので、待つ間にv0.37.0を進める。
+見つけて入れてもらう。外部の審査を待つので、待つ間にv0.37.0を進める。
 
-- #669 Claude Desktopの拡張機能の公式ディレクトリに申請する（#632の続き。実際のClaude Desktopでの確認と、Anthropicの審査が要る）
-- #634 wingetで配る（#578の続き。外部の審査と、更新用の鍵が要る）
+- #634 wingetで配る（#578の続き。外部の審査が要る。winget用のzipを付けたリリースを出してから申請する）
+
+#669（Claude Desktopの拡張機能の公式ディレクトリへの申請）は、ディレクトリが`.mcpb`の申請を受け付けなくなったので、行わない（2026-12-27）。受付が再開したら見直す。`.mcpb`は、リリースに付け続ける。
 
 ### 🧱 v0.37.0（[マイルストーン](https://github.com/n-takatsu/mcp-rs/milestone/16)）
 

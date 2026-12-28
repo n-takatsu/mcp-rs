@@ -700,7 +700,10 @@ impl Setup<'_> {
         }
 
         // 4. クライアントに登録する
-        let exe = stable_exe_path(&std::env::current_exe()?, |path| path.exists());
+        let exe = winget_exe_path(&std::env::current_exe()?, |link| {
+            std::fs::read_link(link).ok()
+        });
+        let exe = stable_exe_path(&exe, |path| path.exists());
         let launch = Launch {
             exe: exe.display().to_string(),
             config: config_display,
@@ -3419,6 +3422,22 @@ fn stable_exe_path(exe: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
         }
     }
     exe.to_path_buf()
+}
+
+/// wingetのリンク（`…\WinGet\Links\mcp-rs.exe`）から起動したときは、リンクの
+/// 先（`…\WinGet\Packages\NTakatsu.McpRs_<ソース>\mcp-rs.exe`）を登録する
+/// （#634）。先のパスは、更新しても変わらない（リリースのwinget用のzipに、
+/// 版の名前のフォルダを入れないため）。リンクは、利用者の権限によって
+/// 作られず、更新のときに無くなることもある。`read_link`は、リンクの先を
+/// 読む関数（テストで差し替える）
+fn winget_exe_path(exe: &Path, read_link: impl Fn(&Path) -> Option<PathBuf>) -> PathBuf {
+    use crate::update_check::InstallMethod;
+    if InstallMethod::detect(exe) != InstallMethod::Winget {
+        return exe.to_path_buf();
+    }
+    read_link(exe)
+        .filter(|target| target.is_absolute())
+        .unwrap_or_else(|| exe.to_path_buf())
 }
 
 /// `mcp-rs init`で聞いた、`[database]`の値（#590）
@@ -7087,6 +7106,27 @@ file_path = "C:/Users/me/.mcp-rs/logs/audit.log"
                 Path::new(other)
             );
         }
+    }
+
+    /// wingetのリンクではなく、リンクの先を登録する（#634）
+    #[cfg(windows)]
+    #[test]
+    fn test_winget_exe_path() {
+        let link = Path::new(r"C:\Users\me\AppData\Local\Microsoft\WinGet\Links\mcp-rs.exe");
+        let package = Path::new(
+            r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\NTakatsu.McpRs_Microsoft.Winget.Source_8wekyb3d8bbwe\mcp-rs.exe",
+        );
+        let to_package = |path: &Path| (path == link).then(|| package.to_path_buf());
+        assert_eq!(winget_exe_path(link, to_package), package);
+        // リンクでなければ、そのまま
+        assert_eq!(winget_exe_path(package, to_package), package);
+        assert_eq!(winget_exe_path(link, |_| None), link);
+        // wingetでなければ、リンクをたどらない
+        let other = Path::new(r"C:\tools\mcp-rs.exe");
+        assert_eq!(
+            winget_exe_path(other, |_| Some(package.to_path_buf())),
+            other
+        );
     }
 
     // ---- #684 ----
