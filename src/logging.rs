@@ -286,16 +286,26 @@ impl LogConfig {
 /// `resolve_log_destination`が`init_logging`実行時に行う。
 ///
 /// 優先順位：
-/// 1. 実行ファイルと同じディレクトリの logs フォルダ
-/// 2. （実行ファイルパスが取得できない場合）カレントディレクトリの logs フォルダ
+/// 1. wingetで入れたとき（#634）は、ユーザー領域（`user_log_dir`）。wingetは
+///    `AppData`の下に入れるので、`user_log_dir`に書いたパスの仮想化に当たる
+/// 2. 実行ファイルと同じディレクトリの logs フォルダ
+/// 3. （実行ファイルパスが取得できない場合）カレントディレクトリの logs フォルダ
 fn primary_log_dir_candidate() -> PathBuf {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            return exe_dir.join("logs");
-        }
-    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| log_dir_for_exe(&exe, user_log_dir()))
+        .unwrap_or_else(|| PathBuf::from("logs"))
+}
 
-    PathBuf::from("logs")
+/// 実行ファイルの場所から決まる、ログのディレクトリ
+fn log_dir_for_exe(exe: &std::path::Path, user_log_dir: Option<PathBuf>) -> Option<PathBuf> {
+    use crate::update_check::InstallMethod;
+    let next_to_exe = || exe.parent().map(|dir| dir.join("logs"));
+    if InstallMethod::detect(exe) == InstallMethod::Winget {
+        user_log_dir.or_else(next_to_exe)
+    } else {
+        next_to_exe()
+    }
 }
 
 /// ユーザー領域のログディレクトリ（Windowsは`%USERPROFILE%\.mcp-rs\logs`、
@@ -1477,6 +1487,30 @@ static UNKNOWN_SEPARATION: std::sync::Mutex<Option<String>> = std::sync::Mutex::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// wingetで入れたときは、`AppData`の下の実行ファイルのフォルダではなく、
+    /// ユーザー領域に書く（#634）
+    #[cfg(windows)]
+    #[test]
+    fn test_log_dir_for_exe() {
+        let user = PathBuf::from(r"C:\Users\me\.mcp-rs\logs");
+        let winget = std::path::Path::new(
+            r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\NTakatsu.McpRs_x\mcp-rs.exe",
+        );
+        assert_eq!(
+            log_dir_for_exe(winget, Some(user.clone())),
+            Some(user.clone())
+        );
+        assert_eq!(
+            log_dir_for_exe(winget, None),
+            Some(winget.with_file_name("logs"))
+        );
+        let other = std::path::Path::new(r"C:\tools\mcp-rs.exe");
+        assert_eq!(
+            log_dir_for_exe(other, Some(user)),
+            Some(PathBuf::from(r"C:\tools\logs"))
+        );
+    }
 
     /// 分離ログはまだ作っていないので、何も選ばなければ単一ファイル。
     /// 知らない値も単一ファイルにし、後でWARNで知らせる（#898）

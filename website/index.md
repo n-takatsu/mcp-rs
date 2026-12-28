@@ -95,7 +95,15 @@ See [Database Integration](docs/database/) for the settings.
 
 ## Current Status
 
-## ✅ Recently Completed (v0.35.0)
+## ✅ Recently Completed (v0.36.0)
+
+Safer and easier installs. There is nothing to change in your config. On Linux, update if you keep passwords in the OS credential store. See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.36.0).
+
+- **🔒 Security update of `zbus`** (Linux only): Another program on the same PC could cut the D-Bus connection that mcp-rs uses to read the credential store (RUSTSEC-2026-0724). Saved credentials keep working
+- **📦 Getting ready for winget**: Each release has a zip for winget, and mcp-rs recognizes an install made with winget. mcp-rs is not in winget yet
+- **🔧 Fixes**: The install scripts no longer fail with 404 right after a new release
+
+## ✅ v0.35.0
 
 Fewer tools for the AI to choose from. Check two things before updating: mcp-rs now lists 23 tools by default instead of 38, so if you use the tools for menus, reusable blocks and patterns, abilities, links to other sites, page speed or the site settings, add their groups to [`tool_groups`](docs/wordpress/#tool-groups) (`["all"]` lists them all); and the 24 WordPress tool names that v0.34.0 stopped listing no longer work. See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.35.0) before updating.
 

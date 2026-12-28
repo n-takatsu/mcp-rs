@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-28
+
+### Added
+
+- **wingetで配る準備**（#634）。wingetへの申請は、このリリースの後に行う
+  - リリースに、winget用のzip（`mcp-rs-<版>-x86_64-pc-windows-msvc-winget.zip`）を
+    付ける。中身は今までのzipと同じで、版の名前のフォルダを入れない。wingetは
+    更新のときに前の版のフォルダを消すので、今までのzipでは、`mcp-rs init`で
+    登録したパスが更新で無くなる
+  - wingetで入れたmcp-rsでは、`mcp-rs init`が更新しても変わらないパスを登録し、
+    `mcp-rs check`・`mcp_rs_status`・`mcp-rs uninstall`がwingetのコマンドを示す。
+    ログは`%USERPROFILE%\.mcp-rs\logs`に書く（wingetは`AppData`の下に入れるので、
+    Claude Desktopから起動すると、実行ファイルの隣のログが別の場所に
+    書かれることがある）
+
+### Security
+
+- **zbusを6.9.0に上げる**（RUSTSEC-2026-0724、#959）。Linuxで、OSの資格情報ストア
+  （Secret Service）を使うとき、同じPCの別のプログラムが送ったメッセージで、
+  D-Busの接続が切れることがあった。WindowsとmacOSのmcp-rsには入っていない。
+  `keyring`の正式版がzbus 6に対応していないので、`keyring`を外し、同じ保存先を
+  使う部品（`keyring-core`と、OSごとのストア）を直接使う。保存してある
+  資格情報は、そのまま使える
+
+### Fixed
+
+- 新しい版が出た直後に、`install/install.sh`・`install/install.ps1`で最新版を
+  入れようとすると、実行ファイルがまだ無く404で失敗することがあった（#955）。
+  リリースは下書きで作り、`release-binaries.yml`が、すべてのファイルを付けて
+  から公開する。それまでは前の版が入る
+
 ## [0.35.0] - 2026-12-27
 
 ### Changed
