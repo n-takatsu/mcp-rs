@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use uuid::Uuid;
 
 /// 監査ログエントリのレベル
@@ -261,7 +261,14 @@ pub struct AuditLogger {
     statistics: Arc<Mutex<AuditStatistics>>,
     /// ファイルへの書き込み（とローテーション）を1件ずつにする
     file_lock: Arc<Mutex<()>>,
+    /// ファイルへの書き込みの待ち件数の上限（[`MAX_PENDING_WRITES`]、#945）
+    pending_writes: Arc<Semaphore>,
 }
+
+/// ファイルへの書き込みを待つ記録の数の上限（#945）。要求は、期限が来ると
+/// 書き込みを待たずに終わるので、ほかのプロセスがファイルを長くロックして
+/// いると、待つ記録がたまる。メモリを使い続けないようにする
+const MAX_PENDING_WRITES: usize = 1000;
 
 impl AuditLogger {
     /// 新しい監査ログシステムを作成
@@ -278,6 +285,7 @@ impl AuditLogger {
                 last_entry_time: None,
             })),
             file_lock: Arc::new(Mutex::new(())),
+            pending_writes: Arc::new(Semaphore::new(MAX_PENDING_WRITES)),
         }
     }
 
@@ -367,9 +375,10 @@ impl AuditLogger {
         }
 
         // ファイル出力（設定されている場合）
-        if self.file_path().is_some() {
-            if let Err(e) = self.write_to_file(&entry).await {
-                eprintln!("Failed to write audit log to file: {}", e);
+        if let Some(path) = self.file_path() {
+            match self.file_line(&entry) {
+                Ok(line) => self.write_to_file(path.to_string(), line).await,
+                Err(e) => eprintln!("Failed to write audit log to file: {}", e),
             }
         }
 
@@ -569,39 +578,89 @@ impl AuditLogger {
         true
     }
 
-    /// ファイルに書き込み
-    async fn write_to_file(&self, entry: &AuditLogEntry) -> Result<(), SecurityError> {
-        if let Some(file_path) = self.file_path() {
-            let content = if self.config.json_format {
-                serde_json::to_string(entry).map_err(|e| {
-                    SecurityError::Configuration(format!("JSON serialization failed: {}", e))
-                })?
-            } else {
-                format!(
-                    "{} [{}] [{}] {} - {}",
-                    entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
-                    entry.level,
-                    entry.category,
-                    entry.user_id.as_deref().unwrap_or("system"),
-                    entry.message
-                )
-            };
+    /// ファイルに書く1行（改行を含む）
+    fn file_line(&self, entry: &AuditLogEntry) -> Result<String, SecurityError> {
+        let content = if self.config.json_format {
+            serde_json::to_string(entry).map_err(|e| {
+                SecurityError::Configuration(format!("JSON serialization failed: {}", e))
+            })?
+        } else {
+            format!(
+                "{} [{}] [{}] {} - {}",
+                entry.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
+                entry.level,
+                entry.category,
+                entry.user_id.as_deref().unwrap_or("system"),
+                entry.message
+            )
+        };
+        Ok(format!("{}\n", content))
+    }
 
-            let line = format!("{}\n", content);
+    /// ファイルに書き込み、終わるまで待つ。HTTPの要求の期限が来るときは、
+    /// 期限の直前で待つのをやめ、ツールの結果を先に返せるようにする（#945）。
+    /// 書き込みは別のタスクで行うので、待つのをやめても（要求の処理が途中で
+    /// 止められても）続く。失敗（ファイルのロックを5秒待っても取れない等）は、
+    /// そのタスクが標準エラーに知らせ、書き直しはしない。待っている記録が
+    /// 上限に達していれば、空くのを期限の直前まで待ち、空かなければ、その記録は
+    /// ファイルに書かずに知らせる（メモリには残る）
+    async fn write_to_file(&self, path: String, line: String) {
+        // 空いていれば、期限に関わらず、待たずに取る
+        let pending = self.pending_writes.clone();
+        let place = match pending.clone().try_acquire_owned() {
+            Ok(place) => Some(place),
+            Err(_) => crate::mcp::before_audit_deadline(pending.acquire_owned())
+                .await
+                .ok()
+                .and_then(Result::ok),
+        };
+        let Some(place) = place else {
+            eprintln!(
+                "Failed to write audit log to file: too many entries are waiting to be written"
+            );
+            return;
+        };
+        // 書く順番は、ここで（タスクを作る前に）取る。タスクの中で取ると、
+        // 待つのをやめた後に続けて記録したとき、順番が入れ替わることがある。
+        // `Mutex`は、最初に`poll`した順に渡す。`unconstrained`は、tokioが
+        // 順番を取らずに`Pending`を返すこと（協調的な譲り合い）を防ぐ
+        let mut turn = Box::pin(tokio::task::unconstrained(
+            self.file_lock.clone().lock_owned(),
+        ));
+        let guard = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::future::Future::poll(turn.as_mut(), cx) {
+                std::task::Poll::Ready(guard) => Some(guard),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await;
+        let rotation = self
+            .config
+            .rotation_enabled
+            .then_some((self.config.rotation_size, self.config.max_files));
+        let write = tokio::spawn(async move {
             // プロセスの中の順番は`file_lock`で、プロセスの間（Claude Desktopが
             // 起動する2つ等、同じファイルに書くもの）は`append_line`のファイルの
             // ロックで守る（#741）
-            let _guard = self.file_lock.lock().await;
-            let path = file_path.to_string();
-            let rotation = self
-                .config
-                .rotation_enabled
-                .then_some((self.config.rotation_size, self.config.max_files));
-            tokio::task::spawn_blocking(move || append_line(&path, &line, rotation))
-                .await
-                .map_err(|e| SecurityError::Configuration(format!("File write failed: {}", e)))??;
+            let _guard = match guard {
+                Some(guard) => guard,
+                None => turn.await,
+            };
+            // 終わる（失敗も含む）と、待ち件数を1つ戻す
+            let _place = place;
+            let written =
+                tokio::task::spawn_blocking(move || append_line(&path, &line, rotation)).await;
+            match written {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("Failed to write audit log to file: {}", e),
+                Err(e) => eprintln!("Failed to write audit log to file: {}", e),
+            }
+        });
+        if crate::mcp::before_audit_deadline(write).await.is_err() {
+            tracing::debug!(
+                "Audit log entry is still being written; returning the result before the time limit of the request"
+            );
         }
-        Ok(())
     }
 }
 
@@ -767,6 +826,132 @@ mod tests {
         let stats = logger.get_statistics().await;
         assert_eq!(stats.total_entries, 1);
         assert_eq!(stats.entries_by_level.get(&AuditLevel::Info), Some(&1));
+    }
+
+    /// ファイルのロックが空かなくても、要求の期限の前に戻り、記録は後で
+    /// 書かれる（#945）
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_log_returns_before_the_deadline_and_still_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log").display().to_string();
+        let logger = AuditLogger::new(AuditConfig {
+            enable_file_output: true,
+            log_file_path: Some(path.clone()),
+            ..AuditConfig::default()
+        });
+        // ほかのプロセスが持つロックの代わり
+        let lock = lock_file_options().open(lock_file_path(&path)).unwrap();
+        lock.lock().unwrap();
+
+        let limit = std::time::Duration::from_secs(1);
+        let finished = tokio::time::timeout(
+            limit,
+            crate::mcp::with_call_deadline(limit, async {
+                // 2件目は、プロセスの中の順番も待つ
+                for message in ["first", "second"] {
+                    let entry = AuditLogEntry::new(
+                        AuditLevel::Info,
+                        AuditCategory::DataAccess,
+                        message.to_string(),
+                    );
+                    logger.log(entry).await.unwrap();
+                }
+            }),
+        )
+        .await;
+        assert!(finished.is_ok(), "log() waited past the time limit");
+        assert!(!std::path::Path::new(&path).exists());
+
+        drop(lock);
+        let mut written = String::new();
+        for _ in 0..200 {
+            written = std::fs::read_to_string(&path).unwrap_or_default();
+            if written.lines().count() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        assert!(lines[0].contains("first"), "{written}");
+        assert!(lines[1].contains("second"), "{written}");
+    }
+
+    /// ファイルのロックを持たれたまま、期限を過ぎた要求が`count`件を続けて
+    /// 記録し、その後でロックが外れたときに、ファイルに書かれた記録の番号
+    async fn written_after_the_deadline(logger: &AuditLogger, count: usize) -> Vec<usize> {
+        let path = logger.file_path().unwrap().to_string();
+        let places = logger.pending_writes.available_permits();
+        let lock = lock_file_options().open(lock_file_path(&path)).unwrap();
+        lock.lock().unwrap();
+        let limit = std::time::Duration::from_millis(200);
+        crate::mcp::with_call_deadline(limit, async {
+            for n in 0..count {
+                let entry = AuditLogEntry::new(
+                    AuditLevel::Info,
+                    AuditCategory::DataAccess,
+                    format!("entry-{n}"),
+                );
+                logger.log(entry).await.unwrap();
+            }
+        })
+        .await;
+        drop(lock);
+        // 待っている書き込みがすべて終わる（件数がすべて戻る）まで
+        for _ in 0..1000 {
+            if logger.pending_writes.available_permits() == places {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                let message = entry["message"].as_str().unwrap();
+                message["entry-".len()..].parse().unwrap()
+            })
+            .collect()
+    }
+
+    fn file_logger(dir: &std::path::Path) -> AuditLogger {
+        AuditLogger::new(AuditConfig {
+            enable_file_output: true,
+            log_file_path: Some(dir.join("audit.log").display().to_string()),
+            ..AuditConfig::default()
+        })
+    }
+
+    /// 書き込みを待たずに続けて記録しても、呼んだ順に書く（PR #966のレビュー）
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_entries_after_the_deadline_keep_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let logger = file_logger(dir.path());
+        let written = written_after_the_deadline(&logger, 100).await;
+        assert_eq!(written, (0..100).collect::<Vec<_>>());
+    }
+
+    /// 書き込みを待つ記録の数に上限があり、終われば空く（PR #966のレビュー）
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_waiting_writes_are_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = file_logger(dir.path());
+        logger.pending_writes = Arc::new(Semaphore::new(3));
+        let written = written_after_the_deadline(&logger, 10).await;
+        assert_eq!(written, [0, 1, 2]);
+        // メモリには、すべて残る
+        assert_eq!(logger.get_all_entries().await.len(), 10);
+        // 空いた後は、また書ける
+        let entry = AuditLogEntry::new(
+            AuditLevel::Info,
+            AuditCategory::DataAccess,
+            "later".to_string(),
+        );
+        logger.log(entry).await.unwrap();
+        let text = std::fs::read_to_string(logger.file_path().unwrap()).unwrap();
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert_eq!(logger.pending_writes.available_permits(), 3);
     }
 
     /// どの記録にも、記録したプロセスのpidとinstanceが入る（#468）
