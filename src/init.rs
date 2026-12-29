@@ -809,15 +809,18 @@ impl Setup<'_> {
                     .parse::<toml::Table>()
                     .map_err(|_| "it is not valid TOML".to_string())
             })
-            // 知らない新しい版等、写せない設定は、選ばせる前に知らせる
-            // （PR #968のレビュー）
-            .and_then(|table| {
-                crate::config_migrate::upgrade_table(&mut table.clone())?;
-                Ok(table)
-            });
+            .map_err(|reason| (reason, false))
+            // 知らない新しい版等、写せない設定は、選ばせる前に知らせる。
+            // 平文の秘密が残ることは、写せなくても知らせる（PR #968のレビュー）
+            .and_then(
+                |table| match crate::config_migrate::upgrade_table(&mut table.clone()) {
+                    Ok(_) => Ok(table),
+                    Err(reason) => Err((reason, has_plaintext_secret(&table))),
+                },
+            );
         let table = match parsed {
             Ok(table) => table,
-            Err(reason) => {
+            Err((reason, plaintext)) => {
                 self.io.say(&format!(
                     "mcp-rs is registered with another config file: {path} ({}), but it cannot be read ({reason}), so nothing is copied from it.",
                     used_by.join(", ")
@@ -832,7 +835,7 @@ impl Setup<'_> {
                     return Ok(PreviousChoice::NotReplacing);
                 }
                 self.io.say("");
-                return Ok(PreviousChoice::LeaveOut(false));
+                return Ok(PreviousChoice::LeaveOut(plaintext));
             }
         };
         // 複数のWordPressのサイト（#640）。サイトを写す作りはまだ無いので
@@ -7238,17 +7241,23 @@ upload_allowed_dirs = [\"/data\"]
         let path = dir.path().join("newer.toml");
         std::fs::write(
             &path,
-            "config_version = 99\n[server]\nlog_level = \"info\"\n",
+            "config_version = 99\n[server]\nlog_level = \"info\"\n[database]\npassword = \"hunter2\"\n",
         )
         .unwrap();
         let store = MemoryStore::default();
-        let mut io = Script::new(&["n"]);
+        let mut io = Script::new(&["n", ""]);
         let mut setup = setup(&mut io, &store);
         let choice = setup
             .choose_previous(&path.display().to_string(), &[])
             .unwrap();
         assert!(matches!(choice, PreviousChoice::NotReplacing));
+        // 置き換えるときは、平文の秘密が残ることを伝える
+        let choice = setup
+            .choose_previous(&path.display().to_string(), &[])
+            .unwrap();
+        assert!(matches!(choice, PreviousChoice::LeaveOut(true)));
         let shown = io.shown.join("\n");
+        assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("for a newer mcp-rs"), "{shown}");
         assert!(!shown.contains("Copy these settings"), "{shown}");
     }

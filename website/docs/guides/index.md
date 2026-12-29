@@ -282,7 +282,7 @@ mcp-rs config migrate             # update the config file
 ```
 
 - It updates the file given with `--config <path>`. Without it, the file in the environment variable `MCP_RS_CONFIG` if that is set, and otherwise `~/.config/mcp-rs/config.toml`. The output shows which file it is
-- The previous file is kept next to it as `<file>.bak-<time>`. Comments are kept, except those at the end of a line that is removed. Values are not shown
+- The previous file is kept next to it as `<file>.bak-<time>`. Comments are kept, except those at the end of a line that is removed, or inside a removed value of several lines (such as a list). Values are not shown
 - From version 1 to 2, what mcp-rs does with the file does not change. It removes settings that had no effect (`bind_addr` and `stdio` in `[server]`, `[transport.stdio]`, and the `[plugins]` table from v0.18.1 and earlier), and renames `transport_type` in `[transport]` to `type`. The address for HTTP mode is `addr` and `port` in `[transport.http]`
 - When `config_version` is newer than mcp-rs knows, mcp-rs does not start, and says to update it. mcp-rs v0.36.0 and earlier ignore `config_version`, and can read a version 2 file
 - mcp-rs v1.x will keep reading version 1 and 2

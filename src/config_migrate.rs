@@ -34,7 +34,7 @@ const HELP: &str = "Usage: mcp-rs config migrate [--config <path>] [--dry-run]
 Updates the config file to the current form (config_version = 2). Settings
 that have no effect are removed, and settings with an old name are renamed.
 What mcp-rs does with the file does not change. The previous file is kept as
-<file>.bak-<time>. Comments are kept, except on the lines that are removed.
+<file>.bak-<time>. Comments are kept, except inside the settings that are removed.
 Config files in an older form still work, and mcp-rs never changes them on its
 own.
 
