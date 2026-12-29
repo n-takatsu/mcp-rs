@@ -7,7 +7,8 @@
 //!
 //! 版を上げるときは、[`STEPS`]に1つ足す。各段は、同じ変更を2通りに行う:
 //! 値の表（[`toml::Table`]）への変更と、コメントを残したまま書き換える文字の
-//! 変更。書く前に、2つの結果が同じになることを確かめる。
+//! 変更。書く前に、2つの結果が同じになることを確かめる。名前の変更と削除
+//! だけの段（`leftovers`）は、新しい版に残った古い書き方にも当てはめる。
 //!
 //! 版2で変わったこと（動作は変わらない）:
 //! - 使っていなかった`[server]`の`bind_addr`・`stdio`、`[transport.stdio]`、
@@ -33,8 +34,9 @@ const HELP: &str = "Usage: mcp-rs config migrate [--config <path>] [--dry-run]
 Updates the config file to the current form (config_version = 2). Settings
 that have no effect are removed, and settings with an old name are renamed.
 What mcp-rs does with the file does not change. The previous file is kept as
-<file>.bak-<time>, and comments are kept. Config files in an older form still
-work, and mcp-rs never changes them on its own.
+<file>.bak-<time>. Comments are kept, except on the lines that are removed.
+Config files in an older form still work, and mcp-rs never changes them on its
+own.
 
 Options:
   --config <path>  Config file to update. Without it, MCP_RS_CONFIG or
@@ -64,13 +66,24 @@ impl Change {
 struct Step {
     /// この版から、次の版（`from + 1`）にする
     from: i64,
+    /// 名前の変更と削除だけの段。新しい版のファイルに古い書き方が残って
+    /// いても（手で書き足した等）、当てはめてよい。値の意味を変える段は`false`
+    leftovers: bool,
     table: fn(&mut toml::Table) -> Result<Vec<Change>, String>,
     text: fn(&str) -> Result<String, String>,
 }
 
+/// `version`の設定ファイルに当てはめる段
+fn steps_for(version: i64) -> impl Iterator<Item = &'static Step> {
+    STEPS
+        .iter()
+        .filter(move |step| step.leftovers || step.from >= version)
+}
+
 /// 移行の段。古い順に当てはめる
-const STEPS: [Step; 1] = [Step {
+static STEPS: [Step; 1] = [Step {
     from: 1,
+    leftovers: true,
     table: version_1_table,
     text: version_1_text,
 }];
@@ -82,8 +95,8 @@ const UNUSED_SERVER_KEYS: [(&str, &str); 2] = [
 ];
 
 /// 設定ファイルの版。読めない版（数でない・新しすぎる）はエラー
-pub(crate) fn version_of(table: &toml::Table) -> Result<i64, String> {
-    let version = match table.get(VERSION_KEY) {
+fn version_of(value: Option<&toml::Value>) -> Result<i64, String> {
+    let version = match value {
         None => return Ok(1),
         Some(toml::Value::Integer(version)) if *version >= 1 => *version,
         Some(_) => {
@@ -103,9 +116,9 @@ pub(crate) fn version_of(table: &toml::Table) -> Result<i64, String> {
 
 /// 今の版の形にし、版を書く。変えたものを返す
 pub(crate) fn upgrade_table(table: &mut toml::Table) -> Result<Vec<Change>, String> {
-    let version = version_of(table)?;
+    let version = version_of(table.get(VERSION_KEY))?;
     let mut changes = Vec::new();
-    for step in STEPS.iter().filter(|step| step.from >= version) {
+    for step in steps_for(version) {
         changes.extend((step.table)(table)?);
     }
     table.insert(
@@ -116,15 +129,22 @@ pub(crate) fn upgrade_table(table: &mut toml::Table) -> Result<Vec<Change>, Stri
 }
 
 /// 設定ファイルを読む前に、版を確かめる。古い書き方が残っていれば、その
-/// 知らせを返す。TOMLとして読めなければ`None`（理由は、読むときのエラーで出す）
+/// 知らせを返す。版を確かめられなければ、エラーにする
 pub(crate) fn check_content(content: &str, path: &str) -> Result<Option<String>, String> {
-    let Ok(mut table) = content
-        .trim_start_matches('\u{feff}')
-        .parse::<toml::Table>()
-    else {
+    // 版だけを読む。ほかの値がTOMLの表として読めなくても（64ビットに収まらない
+    // 整数等。mcp-rsが使わないキーなら、設定は読める）、版は確かめる
+    #[derive(serde::Deserialize)]
+    struct Version {
+        config_version: Option<toml::Value>,
+    }
+    let body = content.trim_start_matches('\u{feff}');
+    let version: Version = toml::from_str(body).map_err(|e| {
+        crate::config::with_config_hint(crate::config::describe_toml_error(&e, body), body)
+    })?;
+    version_of(version.config_version.as_ref())?;
+    let Ok(mut table) = body.parse::<toml::Table>() else {
         return Ok(None);
     };
-    version_of(&table)?;
     // `type`と`transport_type`の両方がある等は、読むときのエラーで出す
     let changes = upgrade_table(&mut table).unwrap_or_default();
     if changes.is_empty() {
@@ -145,7 +165,7 @@ struct Migration {
     content: String,
 }
 
-/// `content`を今の版にする。既に今の版なら`None`
+/// `content`を今の版にする。既に今の版で、古い書き方も無ければ`None`
 fn migrate(content: &str) -> Result<Option<Migration>, String> {
     // BOMは、残したまま書き換える
     let (bom, body) = match content.strip_prefix('\u{feff}') {
@@ -158,13 +178,13 @@ fn migrate(content: &str) -> Result<Option<Migration>, String> {
     let mut expected: toml::Table = body
         .parse()
         .map_err(|e| crate::config::describe_toml_error(&e, body))?;
-    let from = version_of(&expected)?;
-    if from == CURRENT_VERSION {
+    let from = version_of(expected.get(VERSION_KEY))?;
+    let changes = upgrade_table(&mut expected)?;
+    if from == CURRENT_VERSION && changes.is_empty() {
         return Ok(None);
     }
-    let changes = upgrade_table(&mut expected)?;
     let mut text = body.to_string();
-    for step in STEPS.iter().filter(|step| step.from >= from) {
+    for step in steps_for(from) {
         text = (step.text)(&text)?;
     }
     let text = write_version(&text)?;
@@ -283,10 +303,15 @@ fn version_1_text(content: &str) -> Result<String, String> {
             }
         }
     }
-    Ok(if inline_changed {
-        document.to_string()
+    if !inline_changed {
+        return Ok(text);
+    }
+    // `toml_edit`は、改行をLFにそろえて書く
+    let written = document.to_string();
+    Ok(if text.contains("\r\n") {
+        written.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
-        text
+        written
     })
 }
 
@@ -484,10 +509,14 @@ fn migrate_file(path: &Path, dry_run: bool) -> Result<String, Box<dyn std::error
     drop(lock);
 
     let mut lines = vec![format!(
-        "{} {} from version {} to {CURRENT_VERSION}:",
+        "{} {}{}:",
         if dry_run { "Would update" } else { "Updated" },
         path.display(),
-        migration.from
+        if migration.from == CURRENT_VERSION {
+            String::new()
+        } else {
+            format!(" from version {} to {CURRENT_VERSION}", migration.from)
+        }
     )];
     lines.extend(
         migration
@@ -495,7 +524,9 @@ fn migrate_file(path: &Path, dry_run: bool) -> Result<String, Box<dyn std::error
             .iter()
             .map(|change| format!("- {}", change.describe())),
     );
-    lines.push(format!("- write {VERSION_KEY} = {CURRENT_VERSION}"));
+    if migration.from != CURRENT_VERSION {
+        lines.push(format!("- write {VERSION_KEY} = {CURRENT_VERSION}"));
+    }
     lines.push(match backup {
         Some(backup) => format!("The previous file is kept as {}.", backup.display()),
         None => "Nothing was written (--dry-run).".to_string(),
@@ -592,6 +623,50 @@ url = "https://example.com"
     fn test_crlf_and_bom_are_kept() {
         let crlf = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
         assert_eq!(migrated(&crlf(OLD)), crlf(NEW));
+        // 1行の表からキーを消すときも（PR #968のレビュー）
+        let inline = "# a\n\nserver = { bind_addr = \"x\", log_level = \"info\" }\n\n# b\n[transport]\ntype = \"stdio\"\n";
+        assert_eq!(migrated(&crlf(inline)), crlf(&migrated(inline)));
+        assert!(!migrated(inline).contains('\r'));
+    }
+
+    /// 版2に残っている古い書き方も、知らせて直す（PR #968のレビュー）
+    #[test]
+    fn test_leftovers_in_the_current_version() {
+        let old =
+            "config_version = 2\n\n[transport]\ntransport_type = \"stdio\"\n\n[plugins]\na = 1\n";
+        let notice = check_content(old, "c.toml").unwrap().unwrap();
+        assert!(notice.contains("transport_type"), "{notice}");
+        let migration = migrate(old).unwrap().unwrap();
+        assert_eq!(
+            migration.content,
+            "config_version = 2\n\n[transport]\ntype = \"stdio\"\n\n"
+        );
+        assert!(migrate(&migration.content).unwrap().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, old).unwrap();
+        let shown = migrate_file(&path, false).unwrap();
+        assert!(shown.contains("to type"), "{shown}");
+        assert!(!shown.contains("from version"), "{shown}");
+        assert!(!shown.contains("write config_version"), "{shown}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), migration.content);
+    }
+
+    /// ほかの値がTOMLの表として読めなくても、版は確かめる（PR #968のレビュー）
+    #[test]
+    fn test_version_is_checked_even_if_another_value_cannot_be_read() {
+        let content = |version: &str| {
+            format!("config_version = {version}\nother = 9223372036854775808\n[server]\n")
+        };
+        for (version, expected) in [
+            ("3", "for a newer mcp-rs"),
+            ("9223372036854775808", "line 1, column 18"),
+        ] {
+            let error = check_content(&content(version), "c.toml").unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(check_content(&content("2"), "c.toml"), Ok(None));
     }
 
     #[test]

@@ -808,6 +808,12 @@ impl Setup<'_> {
                 text.trim_start_matches('\u{feff}')
                     .parse::<toml::Table>()
                     .map_err(|_| "it is not valid TOML".to_string())
+            })
+            // 知らない新しい版等、写せない設定は、選ばせる前に知らせる
+            // （PR #968のレビュー）
+            .and_then(|table| {
+                crate::config_migrate::upgrade_table(&mut table.clone())?;
+                Ok(table)
             });
         let table = match parsed {
             Ok(table) => table,
@@ -7222,6 +7228,43 @@ upload_allowed_dirs = [\"/data\"]
             shown.contains("which would be lost: [handlers.wordpress.sites.blog] upload_allowed_dirs. Remove it? [y/N]"),
             "{shown}"
         );
+    }
+
+    /// 知らない新しい版の設定ファイルは、写す選択肢を出さない（PR #968の
+    /// レビュー）
+    #[test]
+    fn test_previous_config_for_a_newer_version_is_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("newer.toml");
+        std::fs::write(
+            &path,
+            "config_version = 99\n[server]\nlog_level = \"info\"\n",
+        )
+        .unwrap();
+        let store = MemoryStore::default();
+        let mut io = Script::new(&["n"]);
+        let mut setup = setup(&mut io, &store);
+        let choice = setup
+            .choose_previous(&path.display().to_string(), &[])
+            .unwrap();
+        assert!(matches!(choice, PreviousChoice::NotReplacing));
+        let shown = io.shown.join("\n");
+        assert!(shown.contains("for a newer mcp-rs"), "{shown}");
+        assert!(!shown.contains("Copy these settings"), "{shown}");
+    }
+
+    /// 版2に残っている`transport_type`を写しても、`type`だけになる（PR #968の
+    /// レビュー）
+    #[test]
+    fn test_carry_over_toml_with_a_leftover_transport_type() {
+        let old: toml::Table =
+            "config_version = 2\n[transport]\ntransport_type = \"http\"\n[server]\nlog_level = \"info\"\n"
+                .parse()
+                .unwrap();
+        let table: toml::Table = carry_over_toml(&old, None).unwrap().parse().unwrap();
+        let transport = table["transport"].as_table().unwrap();
+        assert_eq!(transport["type"].as_str(), Some("stdio"));
+        assert!(!transport.contains_key("transport_type"));
     }
 
     /// 前の設定ファイルがTOMLでない・読めないときも、置き換える設定かを

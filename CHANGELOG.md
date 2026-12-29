@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   今の版は2で、書いていなければ版1とみなす。版1の設定ファイルも、今までどおり
   読める。起動のときに書き換えることはしない
   - `mcp-rs config migrate [--config <path>] [--dry-run]`で、版1の設定ファイルを
-    版2にする。控え（`.bak-<日時>`）を残し、コメントも残す。`--dry-run`なら、
-    何が変わるかを表示するだけ。設定の値は表示しない
+    版2にする。控え（`.bak-<日時>`）を残し、コメントも残す（消す行の
+    行末のものは除く）。`--dry-run`なら、何が変わるかを表示するだけ。設定の値は
+    表示しない
   - 版2では、使っていなかった設定（`[server]`の`bind_addr`・`stdio`、
     `[transport.stdio]`、v0.18.1以前の`[plugins]`のテーブル）を無くし、
     `[transport]`の`transport_type`を`type`にそろえた。mcp-rsの動作は変わらない
