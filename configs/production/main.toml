@@ -7,6 +7,8 @@
 # Up to v0.23.0, this file had a "filesystem handler" and other sections
 # that mcp-rs did not read (#557). There is no filesystem handler in mcp-rs.
 
+config_version = 2
+
 [server]
 log_level = "info"
 

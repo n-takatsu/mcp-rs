@@ -8,6 +8,8 @@
 # Up to v0.23.0, this file had a "filesystem handler", [security], [logging],
 # and keys under [transport.http] that mcp-rs did not read (#557).
 
+config_version = 2
+
 [server]
 log_level = "info"
 

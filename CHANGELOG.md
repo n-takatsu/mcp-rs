@@ -7,8 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **設定ファイルの版（`config_version`）と、`mcp-rs config migrate`**（#658）。
+  今の版は2で、書いていなければ版1とみなす。版1の設定ファイルも、今までどおり
+  読める。起動のときに書き換えることはしない
+  - `mcp-rs config migrate [--config <path>] [--dry-run]`で、版1の設定ファイルを
+    版2にする。控え（`.bak-<日時>`）を残し、コメントも残す（消す行の
+    行末と、消す複数行の値の中のものは除く）。`--dry-run`なら、何が変わるかを
+    表示するだけ。設定の値は表示しない
+  - 版2では、使っていなかった設定（`[server]`の`bind_addr`・`stdio`、
+    `[transport.stdio]`、v0.18.1以前の`[plugins]`のテーブル）を無くし、
+    `[transport]`の`transport_type`を`type`にそろえた。mcp-rsの動作は変わらない
+  - 古い書き方が残っていれば、ログ・`mcp-rs check`・`mcp_rs_status`で知らせる
+  - `config_version`がmcp-rsの知らない新しい版なら、起動せず、mcp-rsの更新を
+    案内する
+  - `mcp-rs init`が書く設定ファイルと、`configs/`の設定の例を、版2にした
+
 ### Changed
 
+- 効果の無かった環境変数`BIND_ADDR`・`MCP_STDIO`を読まない（#658）。HTTPモードで
+  待ち受けるアドレスは、`[transport.http]`の`addr`・`port`に書く
+- ライブラリとして使う場合: `ServerConfig`の`bind_addr`・`stdio`を無くした。
+  `StatusInfo`に`config_notice`を足した（#658）
 - `packaging/winget/make-manifest.ps1`が、winget-pkgsが求める形式（スキーマ
   1.28.0）でmanifestを作る（#634）
 

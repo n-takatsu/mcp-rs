@@ -3,6 +3,8 @@
 # Up to v0.23.0, this file did not load ([transport] was missing, and
 # requests_per_second was 10.0, #557).
 
+config_version = 2
+
 [server]
 log_level = "info"
 

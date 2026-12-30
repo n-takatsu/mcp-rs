@@ -84,6 +84,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // 設定ファイルを今の版の形にする（#658）。サーバーは起動しない
+    if args.get(1).map(String::as_str) == Some(mcp_rs::config_migrate::SUBCOMMAND) {
+        if let Err(e) = mcp_rs::config_migrate::run(&args[2..]) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // 設定を確かめる（#565）。サーバーは起動しない
     if args.get(1).map(String::as_str) == Some(mcp_rs::check::SUBCOMMAND) {
         match mcp_rs::check::run(&args[2..]).await {
@@ -166,6 +175,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{message}. Starting without a config file: only the mcp_rs_status tool is available"
         ),
         None => info!("✅ 設定読み込み完了"),
+    }
+    // 古い書き方（#658）。書き換えずに、更新のしかたを知らせる
+    if let Some(notice) = &config.config_notice {
+        tracing::warn!("{notice}");
     }
 
     // どちらのモードも、ハンドラー（WordPress・プラグイン）を登録した
@@ -449,6 +462,7 @@ async fn build_server(
         mode: if http_mode { "http" } else { "stdio" }.to_string(),
         config_file: config.config_file.clone(),
         missing_config_file: config.missing_config_file.clone(),
+        config_notice: config.config_notice.clone(),
         started_at: mcp_rs::mcp::process_started_at(),
         handler_failures: startup_failures,
         plugin_failures,

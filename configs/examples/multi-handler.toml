@@ -15,6 +15,8 @@
 # Up to v0.23.0, this file showed a format that mcp-rs never read
 # ([handlers.<any name>] with type = "...", #557).
 
+config_version = 2
+
 [server]
 log_level = "info"
 

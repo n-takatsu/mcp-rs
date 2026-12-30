@@ -29,8 +29,6 @@ curl https://your-site.com/wp-json/wp/v2/posts
 ## mcp-config.toml
 
 [server]
-bind_addr = "127.0.0.1:8080"
-stdio = false
 log_level = "info"
 
 [handlers.wordpress]

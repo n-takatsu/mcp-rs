@@ -11,6 +11,8 @@
 # filesystem handler in mcp-rs: to let the AI client read files, add an MCP
 # filesystem server as a plugin ([[plugins]], see configs/examples/multi-handler.toml).
 
+config_version = 2
+
 [server]
 log_level = "warn"
 

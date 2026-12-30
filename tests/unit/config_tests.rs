@@ -7,8 +7,7 @@ use mcp_rs::config::{McpConfig, TransportConfig};
 #[tokio::test]
 async fn test_config_creation() {
     let config = McpConfig::default();
-    assert!(config.server.bind_addr.is_some());
-    assert_eq!(config.server.bind_addr.unwrap(), "127.0.0.1:8080");
+    assert_eq!(config.server.log_level.as_deref(), Some("info"));
 }
 
 #[tokio::test]

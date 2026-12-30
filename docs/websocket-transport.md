@@ -14,7 +14,7 @@ In the configuration file:
 
 ```toml
 [transport]
-transport_type = "http"
+type = "http"
 
 [transport.http]
 enable_websocket_upgrade = true

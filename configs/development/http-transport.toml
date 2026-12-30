@@ -6,6 +6,8 @@
 # "filesystem handler", [logging], and keys under [transport.http] that
 # mcp-rs did not read (#557).
 
+config_version = 2
+
 [server]
 log_level = "debug"
 

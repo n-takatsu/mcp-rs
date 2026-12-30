@@ -2,9 +2,9 @@
 #
 # ログローテーションと削除ポリシーの設定例を示します
 
+config_version = 2
+
 [server]
-bind_addr = "127.0.0.1:8081"
-stdio = false
 log_level = "info"
 
 # ログ保持ポリシー設定
@@ -23,7 +23,7 @@ count = 10    # countポリシー用：10ファイル保持
 size_mb = 100 # sizeポリシー用：100MB制限
 
 [transport]
-transport_type = "http"
+type = "http"
 
 [transport.http]
 addr = "127.0.0.1"

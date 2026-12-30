@@ -80,6 +80,7 @@ Usage:
   mcp-rs [--config <path>]
   mcp-rs {init} [--config <path>]
   mcp-rs {check} [--config <path>] [--offline]
+  mcp-rs {config} migrate [--config <path>] [--dry-run]
   mcp-rs {keyring} set|show|delete <name>
   mcp-rs {credentials}
   mcp-rs --version
@@ -111,6 +112,10 @@ Commands:
                    Check the config file without an MCP client: whether it
                    loads, the WordPress credentials and sign-in, and where
                    the logs are written (run with --help for details)
+  {config} migrate [--config <path>] [--dry-run]
+                   Update a config file in an older form to the current one,
+                   keeping comments and a backup copy (run with --help for
+                   details)
   {keyring} set|show|delete <name>
                    Keep the WordPress username and Application Password in
                    the OS credential store, for `keyring = \"<name>\"` in the
@@ -139,6 +144,7 @@ Commands:
 ",
         version = version_text(),
         check = crate::check::SUBCOMMAND,
+        config = crate::config_migrate::SUBCOMMAND,
         init = crate::init::SUBCOMMAND,
         uninstall = crate::uninstall::SUBCOMMAND,
         credentials = crate::security::credential_tool::SUBCOMMAND,
