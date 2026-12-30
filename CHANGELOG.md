@@ -35,10 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **zbusを6.10.0に上げる**（RUSTSEC-2026-0740、#969）。Linuxで、OSの資格情報ストア
-  （Secret Service）を使うとき、同じPCの別のプログラムが送ったメッセージで、
-  D-Busの接続が切れたり、メモリーを大量に使ったりすることがあった。Windowsと
-  macOSのmcp-rsには入っていない
+- **zbusを6.10.0に上げる**（RUSTSEC-2026-0740、#969）。Linuxと、FreeBSD等の
+  そのほかのUnix（macOSを除く）で、OSの資格情報ストア（Secret Service）を使う
+  とき、同じPCの別のプログラムが送ったメッセージで、D-Busの接続が切れたり、
+  メモリーを大量に使ったりすることがあった。WindowsとmacOSのmcp-rsには
+  入っていない
 
 ### Fixed
 
