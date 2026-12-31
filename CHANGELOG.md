@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-31
+
 ### Added
 
 - **設定ファイルの版（`config_version`）と、`mcp-rs config migrate`**（#658）。
