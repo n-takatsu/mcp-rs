@@ -1,7 +1,7 @@
 # 🗺️ mcp-rs プロジェクト ロードマップ
 
-> **最終更新**: 2026年12月28日
-> **バージョン**: v1.27
+> **最終更新**: 2026年12月31日
+> **バージョン**: v1.28
 > **ステータス**: アクティブ開発中
 
 ## 🎯 プロジェクト概要
@@ -37,6 +37,7 @@ mcp-rsは、Rustで書いたModel Context Protocol (MCP) サーバーです。Cl
 | v0.34.0 | 2026-12-26 | プラグイン: Redirection・ACF・WooCommerceのプラグイン（#789）、Mastodonのプラグイン（#840）、プラグインの信頼度と、署名した信頼の一覧、リリースに付けるプラグインの実行ファイル（#844）、ほかのサイトへのリンクの確認（#895）、手元のWordPressと`debug.log`の読み取り（#839）、WordPressのツールをまとめる（#926）、古いツール名16個をなくす（#914）、長い一括処理とHTTPの期限（#916）、v0.32.0からの変更のレビューの指摘（#910）、v0.33.0からの変更のレビューの指摘（#946） |
 | v0.35.0 | 2026-12-27 | ツールの数を絞る: 使う人だけが要るWordPressのツールを、設定の`tool_groups`で出す（既定で一覧に出るツールは38個から23個。#949）、v0.34.0で予告した古いツール名24個をなくす（#951） |
 | v0.36.0 | 2026-12-28 | wingetで配る準備とzbusの脆弱性の修正: winget用のzipと、wingetで入れたmcp-rsの見分け（#634の準備。申請はリリースの後）、zbusの脆弱性RUSTSEC-2026-0724（#959）、すべてのファイルを付けてからリリースを公開する（#955） |
+| v0.37.0 | 2026-12-31 | 設定ファイルの版と、Windowsの起動とzbusの脆弱性の修正: 設定ファイルの版と`mcp-rs config migrate`（#658）、Visual C++のランタイムが無いWindowsでの起動（#964）、zbusの脆弱性RUSTSEC-2026-0740（#969）、v0.33.0からの変更のレビューで後に回した指摘（#945） |
 
 ---
 
@@ -70,22 +71,15 @@ MCPのクライアント（Claude Desktop・Claude Code等）から使える機�
 
 ### 🔜 v0.36.0（[マイルストーン](https://github.com/n-takatsu/mcp-rs/milestone/15)）
 
-見つけて入れてもらう。v0.36.0は2026-12-28に出した。残りは外部の審査を待つので、待つ間にv0.37.0を進める。
+見つけて入れてもらう。v0.36.0は2026-12-28に出した。残りは外部の審査を待つ。
 
-- #634 wingetで配る（#578の続き。外部の審査が要る。winget用のzipを付けたv0.36.0で申請する）
+- #634 wingetで配る（#578の続き。外部の審査が要る。winget用のzipを付けたv0.36.0で申請した。審査待ち）
 
 #669（Claude Desktopの拡張機能の公式ディレクトリへの申請）は、ディレクトリが`.mcpb`の申請を受け付けなくなったので、行わない（2026-12-27）。受付が再開したら見直す。`.mcpb`は、リリースに付け続ける。
 
-### 🧱 v0.37.0（[マイルストーン](https://github.com/n-takatsu/mcp-rs/milestone/16)）
-
-設定を固める。v1.0.0の後は、設定ファイルの形を変えにくくなるので、その前に行う。
-
-- #658 設定ファイルの版と、`mcp-rs config migrate`（互換性の無い変更のときに設定ファイルを更新する）
-- #945 v0.33.0からの変更のレビューで後に回した指摘
-
 ### 📦 v1.0.0（2027年6月頃、[マイルストーン](https://github.com/n-takatsu/mcp-rs/milestone/3)）
 
-v0.37.0の後、v1.0.0までは、安定化と、実際に使って見つかった問題の修正に充てる。新しい機能は足さない。
+v0.37.0は2026-12-31に出した。v1.0.0までは、安定化と、実際に使って見つかった問題の修正に充てる。新しい機能は足さない。
 
 - #449 sqlxが対応したらRUSTSEC-2026-0459（同梱のSQLiteの脆弱性）の無視を外す（sqlxの対応待ち）
 
@@ -110,9 +104,8 @@ v0.37.0の後、v1.0.0までは、安定化と、実際に使って見つかっ�
 ## 📋 GitHub Issues
 
 - [Milestone v0.36.0](https://github.com/n-takatsu/mcp-rs/milestone/15) - 見つけて入れてもらう
-- [Milestone v0.37.0](https://github.com/n-takatsu/mcp-rs/milestone/16) - 設定を固める
 - [Milestone v1.0.0](https://github.com/n-takatsu/mcp-rs/milestone/3) - 安定化（v0.37.0より後）
-- 完了: [v0.35.0](https://github.com/n-takatsu/mcp-rs/milestone/14)（ツールの数を絞る）・[v0.34.0](https://github.com/n-takatsu/mcp-rs/milestone/13)（プラグイン）・[v0.33.0](https://github.com/n-takatsu/mcp-rs/milestone/12)（WordPressの強化）・[v0.32.0](https://github.com/n-takatsu/mcp-rs/milestone/11)（プラグイン）・[v0.31.0](https://github.com/n-takatsu/mcp-rs/milestone/10)（データベース）・[v0.30.0](https://github.com/n-takatsu/mcp-rs/milestone/9)（本体の強化（WordPress・MCP・導入））・[v0.29.0](https://github.com/n-takatsu/mcp-rs/milestone/8)（導入を簡単にする（続き）と使いやすさ）・[v0.27.0](https://github.com/n-takatsu/mcp-rs/milestone/6)（セキュリティの強化）・[v0.28.0](https://github.com/n-takatsu/mcp-rs/milestone/7)（MCPの新しい版）・[Epic #41](https://github.com/n-takatsu/mcp-rs/issues/41)（HTTPモードの認可・ツールの権限・監査ログ）
+- 完了: [v0.37.0](https://github.com/n-takatsu/mcp-rs/milestone/16)（設定を固める）・[v0.35.0](https://github.com/n-takatsu/mcp-rs/milestone/14)（ツールの数を絞る）・[v0.34.0](https://github.com/n-takatsu/mcp-rs/milestone/13)（プラグイン）・[v0.33.0](https://github.com/n-takatsu/mcp-rs/milestone/12)（WordPressの強化）・[v0.32.0](https://github.com/n-takatsu/mcp-rs/milestone/11)（プラグイン）・[v0.31.0](https://github.com/n-takatsu/mcp-rs/milestone/10)（データベース）・[v0.30.0](https://github.com/n-takatsu/mcp-rs/milestone/9)（本体の強化（WordPress・MCP・導入））・[v0.29.0](https://github.com/n-takatsu/mcp-rs/milestone/8)（導入を簡単にする（続き）と使いやすさ）・[v0.27.0](https://github.com/n-takatsu/mcp-rs/milestone/6)（セキュリティの強化）・[v0.28.0](https://github.com/n-takatsu/mcp-rs/milestone/7)（MCPの新しい版）・[Epic #41](https://github.com/n-takatsu/mcp-rs/issues/41)（HTTPモードの認可・ツールの権限・監査ログ）
 
 ## 📚 ドキュメント
 

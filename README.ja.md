@@ -4,7 +4,7 @@ AIに頼んで、WordPressのサイトを運営できます。mcp-rsは、Claude
 
 > 📖 **[日本語](README.ja.md)** | **[English](README.md)**
 
-[![Version](https://img.shields.io/badge/Version-v0.36.0-blue)](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.36.0)
+[![Version](https://img.shields.io/badge/Version-v0.37.0-blue)](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.37.0)
 ![Implementation](https://img.shields.io/badge/WordPress_Tools-37_Available-green)
 ![License](https://img.shields.io/badge/License-MIT%2FApache--2.0-green)
 

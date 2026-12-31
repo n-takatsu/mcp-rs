@@ -87,7 +87,7 @@ mcp-rs init
 
 Update with `scoop update mcp-rs` or `brew upgrade mcp-rs`, then restart the clients. `mcp-rs init` registers a path that stays the same across updates: Scoop's `apps\mcp-rs\current` folder, and Homebrew's `opt/mcp-rs/bin/mcp-rs` (not the folder of one version under `Cellar`, which an update removes). With Scoop, the log folder (`logs` next to mcp-rs) is kept across updates. The bucket and the tap follow new releases automatically, usually within a day.
 
-winget is not available yet. mcp-rs will be submitted to winget with v0.36.0 or later ([#634](https://github.com/n-takatsu/mcp-rs/issues/634)).
+winget is not available yet. mcp-rs v0.36.0 has been submitted to winget and is waiting for its review ([#634](https://github.com/n-takatsu/mcp-rs/issues/634)).
 
 ### By hand {#install-by-hand}
 
@@ -126,7 +126,7 @@ mkdir -p ~/.mcp-rs/bin && cp $name/mcp-rs ~/.mcp-rs/bin/ &&
 ~/.mcp-rs/bin/mcp-rs --version
 ```
 
-On Windows, v0.36.0 and earlier need the Visual C++ runtime, which most PCs already have. If Windows says that `VCRUNTIME140.dll` was not found, update mcp-rs to a later version, or install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+On Windows, v0.36.0 and earlier need the Visual C++ runtime, which most PCs already have. If Windows says that `VCRUNTIME140.dll` was not found, update mcp-rs to v0.37.0 or later, or install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
 
 The files are not signed:
 
@@ -195,7 +195,7 @@ Why not environment variables: Claude Desktop passes MCP servers only a fixed se
 Create `~/.config/mcp-rs/config.toml` (or another file, passed with `--config`):
 
 ```toml
-config_version = 2      # the form of this file (after v0.36.0; older versions ignore it)
+config_version = 2      # the form of this file (v0.37.0 and later; older versions ignore it)
 
 [transport]
 type = "stdio"          # "http" for HTTP mode
@@ -274,7 +274,7 @@ copilot mcp add mcp-rs -- "C:/Users/you/.mcp-rs/bin/mcp-rs.exe" --config C:/User
 
 ### Update an older config file {#config-migrate}
 
-After v0.36.0, `config_version` at the top of the config file gives the version of its form. The current one is 2, and a file without it is version 1. Files in version 1 still work as before: mcp-rs never changes them on its own. When a file still has settings in the old form, the log, `mcp-rs check` and `mcp_rs_status` say which ones, and how to update them:
+From v0.37.0, `config_version` at the top of the config file gives the version of its form. The current one is 2, and a file without it is version 1. Files in version 1 still work as before: mcp-rs never changes them on its own. When a file still has settings in the old form, the log, `mcp-rs check` and `mcp_rs_status` say which ones, and how to update them:
 
 ```bash
 mcp-rs config migrate --dry-run   # show what would change

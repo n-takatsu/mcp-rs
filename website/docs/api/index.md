@@ -186,7 +186,7 @@ mcp-rs v0.28.0 and later also accept version `2026-07-28`, which has no `initial
     },
     "serverInfo": {
       "name": "mcp-rs",
-      "version": "0.36.0",
+      "version": "0.37.0",
       "description": "Rust implementation of the Model Context Protocol (MCP) server for WordPress and other tools",
       "websiteUrl": "https://n-takatsu.github.io/mcp-rs/",
       "icons": [
@@ -258,11 +258,11 @@ Lists available tools.
 mcp-rs always provides the read-only tool `mcp_rs_status` (first in `tools/list`), with or without WordPress and plugins. It returns text such as:
 
 ```text
-mcp-rs 0.36.0
+mcp-rs 0.37.0
 Mode: stdio
 Protocol version: 2025-11-25 (legacy)
 Supported protocol versions: 2026-07-28, 2025-11-25, 2025-06-18, 2024-11-05
-Update check: 0.36.0 is the latest release
+Update check: 0.37.0 is the latest release
 OS: windows (x86_64)
 Process ID: 12345
 Instance: 12345-20261109T093000
@@ -280,7 +280,7 @@ Handlers and plugins that failed to start:
 - `Log` is the log file in use. mcp-rs writes the log to `logs` in the folder of the executable, or, when it cannot write there (for example, when installed in `C:\Program Files\MCP-rs`), to the user folder (`%USERPROFILE%\.mcp-rs\logs` on Windows, `$XDG_STATE_HOME/mcp-rs/logs` or `~/.local/state/mcp-rs/logs` elsewhere). `fallback: <reason>` is added only when it could write to neither and used another folder
 - The date in the log file name is the local date, and a new file starts at midnight local time (older versions used the UTC date). The times inside the log are also in local time. When a running mcp-rs moves to the next day's file, the new file starts with a `=== mcp-rs … continued at … / pid … / instance … ===` line
 - Claude Desktop may start two mcp-rs processes for one entry in `claude_desktop_config.json`. This is how Claude Desktop works, not a problem with your mcp-rs settings. Both processes write to the same log file; each line has `[pid …]` (Windows reuses process IDs, so read it together with the latest `=== mcp-rs … started … / pid … ===` or `continued` line above it with the same `pid`; with two processes, the latest such line of any `pid` may belong to the other one), and startup messages such as the WordPress connection check appear once per process. This is normal
-- When the config file still has settings in an old form, `Config file note` lists them and shows the `mcp-rs config migrate` command to update them (after v0.36.0; see [Update an older config file]({{ site.baseurl }}/docs/guides/#config-migrate)). Like the other details, it is shown only to callers that may use every tool
+- When the config file still has settings in an old form, `Config file note` lists them and shows the `mcp-rs config migrate` command to update them (v0.37.0 and later; see [Update an older config file]({{ site.baseurl }}/docs/guides/#config-migrate)). Like the other details, it is shown only to callers that may use every tool
 - When mcp-rs started without a config file (STDIO mode, v0.30.0 and later), `Config file` says so and how to create one, for example ``none. no config file: run `mcp-rs init` to create C:\Users\me\.config\mcp-rs\config.toml, or pass one with --config <absolute path>, then restart mcp-rs (or the client). Until then, only mcp_rs_status is available``
 - Passwords, API keys, tokens, and environment variable values are not included
 - In HTTP mode, a caller who is not authenticated (no `auth_enabled` and no `[transport.http.oauth]`) gets the version only, so that file paths are not shown to everyone on the network. Authenticated callers also see `Caller: api_key:<name>` (or `oauth:<client>`)
@@ -574,7 +574,7 @@ For example, `resources/read` with `"uri": "wordpress://post/123"`. A missing it
 
 ## Version Information
 
-- **Current Version**: v0.36.0
+- **Current Version**: v0.37.0
 - **Phase 1**: MySQL (Complete)
 - **Phase 2**: PostgreSQL (Complete)
 - **Last Updated**: 2025-11-23
