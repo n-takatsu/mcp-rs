@@ -434,7 +434,7 @@ pub(crate) fn plugin_entries(
             .map(|value| value.as_inline_table().map(|t| t as &dyn TableLike))
             .collect()),
         Some(Item::Table(_)) => Err(
-            "the config file has [plugins] (a table, from v0.18.1 and earlier), which mcp-rs ignores. Write each plugin as [[plugins]]"
+            "the config file has [plugins] (a table, from v0.18.1 and earlier), which mcp-rs ignores. Remove it with mcp-rs config migrate --config <path of this config file>, then write each plugin as [[plugins]]"
                 .to_string(),
         ),
         Some(_) => Err("plugins in the config file is not a list of [[plugins]]".to_string()),

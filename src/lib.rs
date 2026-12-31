@@ -13,6 +13,7 @@
 pub mod check;
 pub mod cli_args;
 pub mod config;
+pub mod config_migrate;
 pub mod database_keyring;
 pub mod egress_proxy;
 pub mod error;

@@ -5,6 +5,8 @@
 # several sites or plugins, choose your own config file in the extension's
 # settings instead (it is passed as MCP_RS_CONFIG and replaces this file).
 
+config_version = 2
+
 [server]
 
 [transport]

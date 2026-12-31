@@ -4,6 +4,44 @@
 
 Our project follows a detailed 0.01 increment versioning strategy to provide granular tracking of development progress and feature implementation.
 
+## 📝 v0.37.0 - 設定ファイルの版と、Windowsの起動とzbusの脆弱性の修正
+
+**Release Date:** 2026-12-31
+**Focus:** 設定ファイルに版を付け、古い書き方を新しくするコマンドを足す。Visual C++のランタイムが無いWindowsでも起動できるようにし、Linux等で使う部品`zbus`の脆弱性を直す。今の設定ファイルは、直さなくてもそのまま使える
+
+### ⚠️ 互換性
+
+- **環境変数`BIND_ADDR`・`MCP_STDIO`を読まない**（#658）: 今までも効果は無かった。
+  HTTPモードで待ち受けるアドレスは、`[transport.http]`の`addr`・`port`に書く
+- **ライブラリとして使う場合**: `ServerConfig`の`bind_addr`・`stdio`を無くし、
+  `StatusInfo`に`config_notice`を足した
+
+### 🔒 セキュリティ
+
+- **zbusを6.10.0に上げる**（RUSTSEC-2026-0740、#969）: Linuxと、FreeBSD等の
+  そのほかのUnix（macOSを除く）で、OSの資格情報ストア（Secret Service）を使う
+  とき、同じPCの別のプログラムが送ったメッセージで、D-Busの接続が切れたり、
+  メモリーを大量に使ったりすることがあった。該当するなら、更新する。Windowsと
+  macOSのmcp-rsには、この部品は入っていない
+
+### ⚙️ 設定
+
+- **`mcp-rs config migrate`**（#658）: 設定ファイルの古い書き方を、新しい書き方
+  （版2）にする。控えを残し、`--dry-run`なら、何が変わるかを表示するだけ。
+  古い書き方が残っていれば、ログ・`mcp-rs check`・`mcp_rs_status`で知らせる。
+  mcp-rsが設定ファイルを自分から書き換えることはない
+
+### 🔧 修正
+
+- **Visual C++のランタイムが無いWindowsで起動できない不具合を直した**（#964）:
+  「Visual C++ 再頒布可能パッケージ」を別に入れなくてよい
+- **HTTPモードで、期限の直前に監査ログを待って、ツールの結果の代わりに408が
+  返ることがある不具合を直した**（#945）
+- **リンクの確認で、`&copy;`等を含むURLを、違うURLとして確かめる不具合を直した**
+  （#945）
+
+詳しくは[CHANGELOG](CHANGELOG.md)を参照。
+
 ## 📝 v0.36.0 - wingetで配る準備とzbusの脆弱性の修正
 
 **Release Date:** 2026-12-28

@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-31
+
+### Added
+
+- **設定ファイルの版（`config_version`）と、`mcp-rs config migrate`**（#658）。
+  今の版は2で、書いていなければ版1とみなす。版1の設定ファイルも、今までどおり
+  読める。起動のときに書き換えることはしない
+  - `mcp-rs config migrate [--config <path>] [--dry-run]`で、版1の設定ファイルを
+    版2にする。控え（`.bak-<日時>`）を残し、コメントも残す（消す行の
+    行末と、消す複数行の値の中のものは除く）。`--dry-run`なら、何が変わるかを
+    表示するだけ。設定の値は表示しない
+  - 版2では、使っていなかった設定（`[server]`の`bind_addr`・`stdio`、
+    `[transport.stdio]`、v0.18.1以前の`[plugins]`のテーブル）を無くし、
+    `[transport]`の`transport_type`を`type`にそろえた。mcp-rsの動作は変わらない
+  - 古い書き方が残っていれば、ログ・`mcp-rs check`・`mcp_rs_status`で知らせる
+  - `config_version`がmcp-rsの知らない新しい版なら、起動せず、mcp-rsの更新を
+    案内する
+  - `mcp-rs init`が書く設定ファイルと、`configs/`の設定の例を、版2にした
+
+### Changed
+
+- 効果の無かった環境変数`BIND_ADDR`・`MCP_STDIO`を読まない（#658）。HTTPモードで
+  待ち受けるアドレスは、`[transport.http]`の`addr`・`port`に書く
+- ライブラリとして使う場合: `ServerConfig`の`bind_addr`・`stdio`を無くした。
+  `StatusInfo`に`config_notice`を足した（#658）
+- `packaging/winget/make-manifest.ps1`が、winget-pkgsが求める形式（スキーマ
+  1.28.0）でmanifestを作る（#634）
+
+### Security
+
+- **zbusを6.10.0に上げる**（RUSTSEC-2026-0740、#969）。Linuxと、FreeBSD等の
+  そのほかのUnix（macOSを除く）で、OSの資格情報ストア（Secret Service）を使う
+  とき、同じPCの別のプログラムが送ったメッセージで、D-Busの接続が切れたり、
+  メモリーを大量に使ったりすることがあった。WindowsとmacOSのmcp-rsには
+  入っていない
+
+### Fixed
+
+- HTTPモードで、監査ログのファイルをほかのプロセスが使っていて書けない間に
+  要求の期限（`response_timeout_seconds`）が来ると、ツールの結果（一括の処理で
+  変えた項目・試していない項目の一覧等）の代わりに408が返ることがあった
+  （#945）。書き込みを待つのを期限の直前でやめて、結果を返す。書き込みは、
+  その後も続ける（ファイルを5秒待っても使えないとき等は、今までどおり、標準
+  エラーに知らせて、その記録はファイルに書かない）。書き込みを待つ記録は1,000件
+  まで。期限を短くしたときに起きやすかった
+- `check_external_links`と`check_post_structure`が、`href`の`&copy;`・`&eacute;`等の
+  名前付きの文字参照を戻さず、ブラウザーが開くURLと違うURLを確かめていた
+  （#945）。HTMLの仕様にある名前をすべて戻す（`;`の無いものは除く）。題名等の
+  表示でも同じ
+- Visual C++のランタイム（`VCRUNTIME140.dll`）が無いWindowsで、mcp-rsと
+  `plugins/`のプラグインを起動できなかった（#964）。ランタイムを実行ファイルに
+  組み込むので、「Visual C++ 再頒布可能パッケージ」は要らない。ソースから
+  作るときも同じ
+
 ## [0.36.0] - 2026-12-28
 
 ### Added

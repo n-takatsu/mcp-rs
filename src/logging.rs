@@ -1879,8 +1879,6 @@ mod tests {
         let server_config = crate::config::ServerConfig {
             check_updates: None,
             reload_plugins: None,
-            bind_addr: None,
-            stdio: None,
             log_level: Some("debug".to_string()),
             log_retention: None,
             log_module: None,

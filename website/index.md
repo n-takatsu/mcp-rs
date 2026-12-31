@@ -95,7 +95,16 @@ See [Database Integration](docs/database/) for the settings.
 
 ## Current Status
 
-## ✅ Recently Completed (v0.36.0)
+## ✅ Recently Completed (v0.37.0)
+
+A version for the config file, and fixes for Windows and Linux. There is nothing to change in your config: files in the old form still work. On Linux, update if you keep passwords in the OS credential store. See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.37.0).
+
+- **⚙️ Updating an older config file**: [`mcp-rs config migrate`](docs/guides/#config-migrate) rewrites settings in an old form, keeps a backup, and shows the changes first with `--dry-run`. mcp-rs never changes the file on its own
+- **🪟 Windows without the Visual C++ runtime**: mcp-rs and its plugins now start there, with nothing else to install
+- **🔒 Security update of `zbus`** (Linux and other Unix, not macOS): Another program on the same PC could cut the D-Bus connection that mcp-rs uses to read the credential store, or use up memory (RUSTSEC-2026-0740)
+- **🔧 Fixes**: Over HTTP, waiting for the audit log no longer replaces the result of a tool with a 408, and the link checks read `&copy;` and other named characters in URLs correctly
+
+## ✅ v0.36.0
 
 Safer and easier installs. There is nothing to change in your config. On Linux, update if you keep passwords in the OS credential store. See the [release notes](https://github.com/n-takatsu/mcp-rs/releases/tag/v0.36.0).
 

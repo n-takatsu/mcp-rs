@@ -87,7 +87,7 @@ mcp-rs init
 
 Update with `scoop update mcp-rs` or `brew upgrade mcp-rs`, then restart the clients. `mcp-rs init` registers a path that stays the same across updates: Scoop's `apps\mcp-rs\current` folder, and Homebrew's `opt/mcp-rs/bin/mcp-rs` (not the folder of one version under `Cellar`, which an update removes). With Scoop, the log folder (`logs` next to mcp-rs) is kept across updates. The bucket and the tap follow new releases automatically, usually within a day.
 
-winget is not available yet. mcp-rs will be submitted to winget with v0.36.0 or later ([#634](https://github.com/n-takatsu/mcp-rs/issues/634)).
+winget is not available yet. mcp-rs v0.36.0 has been submitted to winget and is waiting for its review ([#634](https://github.com/n-takatsu/mcp-rs/issues/634)).
 
 ### By hand {#install-by-hand}
 
@@ -125,6 +125,8 @@ tar -xzf $name.tar.gz &&
 mkdir -p ~/.mcp-rs/bin && cp $name/mcp-rs ~/.mcp-rs/bin/ &&
 ~/.mcp-rs/bin/mcp-rs --version
 ```
+
+On Windows, v0.36.0 and earlier need the Visual C++ runtime, which most PCs already have. If Windows says that `VCRUNTIME140.dll` was not found, update mcp-rs to v0.37.0 or later, or install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)
 
 The files are not signed:
 
@@ -193,6 +195,8 @@ Why not environment variables: Claude Desktop passes MCP servers only a fixed se
 Create `~/.config/mcp-rs/config.toml` (or another file, passed with `--config`):
 
 ```toml
+config_version = 2      # the form of this file (v0.37.0 and later; older versions ignore it)
+
 [transport]
 type = "stdio"          # "http" for HTTP mode
 
@@ -267,6 +271,21 @@ copilot mcp add mcp-rs -- "C:/Users/you/.mcp-rs/bin/mcp-rs.exe" --config C:/User
 - Do not register mcp-rs with credentials in a workspace `.mcp.json` or `.github/mcp.json`. They live in the repository folder and can be committed (`.github/mcp.json` is meant to be)
 - After registering, restart VS Code and start a new chat. Check with `copilot mcp list`, or ask the chat to call `mcp_rs_status`
 - If mcp-rs does not start, the chat only says it cannot find the tool. The reason is in the Copilot CLI log, `~/.copilot/logs/process-*.log`: look for `MCP server connection failed`, which includes the error from mcp-rs. `mcp-rs check --config <path>` shows the same error in a terminal
+
+### Update an older config file {#config-migrate}
+
+From v0.37.0, `config_version` at the top of the config file gives the version of its form. The current one is 2, and a file without it is version 1. Files in version 1 still work as before: mcp-rs never changes them on its own. When a file still has settings in the old form, the log, `mcp-rs check` and `mcp_rs_status` say which ones, and how to update them:
+
+```bash
+mcp-rs config migrate --dry-run   # show what would change
+mcp-rs config migrate             # update the config file
+```
+
+- It updates the file given with `--config <path>`. Without it, the file in the environment variable `MCP_RS_CONFIG` if that is set, and otherwise `~/.config/mcp-rs/config.toml`. The output shows which file it is
+- The previous file is kept next to it as `<file>.bak-<time>`. Comments are kept, except those at the end of a line that is removed, or inside a removed value of several lines (such as a list). Values are not shown
+- From version 1 to 2, what mcp-rs does with the file does not change. It removes settings that had no effect (`bind_addr` and `stdio` in `[server]`, `[transport.stdio]`, and the `[plugins]` table from v0.18.1 and earlier), and renames `transport_type` in `[transport]` to `type`. The address for HTTP mode is `addr` and `port` in `[transport.http]`
+- When `config_version` is newer than mcp-rs knows, mcp-rs does not start, and says to update it. mcp-rs v0.36.0 and earlier ignore `config_version`, and can read a version 2 file
+- mcp-rs v1.x will keep reading version 1 and 2
 
 ## 4. Check {#check}
 

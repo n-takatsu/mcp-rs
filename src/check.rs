@@ -285,6 +285,7 @@ fn check_config(path: Option<&str>, report: &mut Report) -> Option<(McpConfig, b
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "(environment variables only)".to_string());
                 report.push(Status::Ok, "config file", file);
+                note_old_form(&config, report);
                 // ほかのユーザーが読めるかは、`--config`無しでも見る（#705。
                 // `init`が既定で書く設定ファイルは、`--config`無しで読む）
                 if let Some(warning) = config.config_file.as_deref().and_then(readable_by_others) {
@@ -322,6 +323,7 @@ fn check_config(path: Option<&str>, report: &mut Report) -> Option<(McpConfig, b
         .map(|p| p.display().to_string())
         .unwrap_or(path);
     report.push(Status::Ok, "config file", shown.clone());
+    note_old_form(&config, report);
     if let Some(warning) = readable_by_others(Path::new(&shown)) {
         report.push(Status::Warn, "config file permissions", warning);
     }
@@ -365,6 +367,13 @@ fn check_config(path: Option<&str>, report: &mut Report) -> Option<(McpConfig, b
         report.push(Status::Error, "HTTP API keys", e.to_string());
     }
     Some((config, credentials_ok))
+}
+
+/// 設定ファイルに古い書き方が残っていれば、更新のしかたを知らせる（#658）
+fn note_old_form(config: &McpConfig, report: &mut Report) {
+    if let Some(notice) = &config.config_notice {
+        report.push(Status::Warn, "config file form", notice.clone());
+    }
 }
 
 /// 項目の名前。ほかのサイトがあれば、サイトの名前を付ける（#640）

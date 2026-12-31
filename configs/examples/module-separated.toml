@@ -2,9 +2,9 @@
 #
 # 本番運用を想定したログ分離とパフォーマンス最適化設定
 
+config_version = 2
+
 [server]
-bind_addr = "127.0.0.1:8081"
-stdio = false
 log_level = "info"
 
 # ログ保持ポリシー設定
@@ -36,7 +36,7 @@ separation = "separated" # モジュール別ファイル分離（開発中）
 #   └── 上記モジュール別ログ（詳細情報）
 
 [transport]
-transport_type = "http"
+type = "http"
 
 [transport.http]
 addr = "127.0.0.1"

@@ -1,0 +1,8 @@
+# Windowsでは、Visual C++のランタイム（VCRUNTIME140.dll等）を実行ファイルに
+# 組み込む（#964）。組み込まないと、「Visual C++ 再頒布可能パッケージ」が
+# 入っていないPCで、mcp-rsが起動できない。plugins/の下のプラグインを作るときも、
+# この設定が効く。
+#
+# 環境変数RUSTFLAGSを設定すると、この設定は使われない（Cargoの仕様）
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
