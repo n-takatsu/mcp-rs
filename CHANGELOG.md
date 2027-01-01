@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **zbusを6.12.0に上げる**（RUSTSEC-2026-0752、#974、#975）。D-Busでサービスを
+  提供するプログラムが、応答しなくなることがある脆弱性の修正。mcp-rsは、Linux等で
+  OSの資格情報ストア（Secret Service）を呼び出すためだけにzbusを使い、サービスを
+  提供しないので、影響は受けない
+
 ## [0.37.0] - 2026-12-31
 
 ### Added
