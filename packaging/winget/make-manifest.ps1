@@ -61,6 +61,7 @@ PackageLocale: en-US
 Publisher: n-takatsu
 PublisherUrl: https://github.com/n-takatsu
 PublisherSupportUrl: $repo/issues
+PrivacyUrl: https://n-takatsu.github.io/mcp-rs/docs/privacy/
 PackageName: mcp-rs
 PackageUrl: https://n-takatsu.github.io/mcp-rs/
 License: MIT OR Apache-2.0
