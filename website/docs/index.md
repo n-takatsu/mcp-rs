@@ -25,6 +25,7 @@ MCP-RS is a Model Context Protocol (MCP) server written in Rust. MCP clients suc
 - **[Security]({{ site.baseurl }}/docs/security/)** - Credentials, HTTP authentication, tool limits, TLS, audit log
 - **[API Reference]({{ site.baseurl }}/docs/api/)** - MCP methods and `mcp_rs_status`
 - **[Architecture]({{ site.baseurl }}/docs/architecture/)** - How a request travels through mcp-rs
+- **[Privacy Policy]({{ site.baseurl }}/docs/privacy/)** - What mcp-rs stores on your machine, and what it sends to whom
 
 ## Contributing
 
